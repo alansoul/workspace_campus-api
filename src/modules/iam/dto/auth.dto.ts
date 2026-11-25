@@ -25,6 +25,11 @@ export class RequestOtpDto {
     message: 'Purpose must be LOGIN, REGISTER, RESET_PASSWORD, or LINK_CAMPUS.',
   })
   purpose?: 'LOGIN' | 'REGISTER' | 'RESET_PASSWORD' | 'LINK_CAMPUS';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  turnstileToken?: string;
 }
 
 export class VerifyOtpDto {
@@ -78,6 +83,11 @@ export class VerifyAndRegisterDto {
   @IsOptional()
   @MaxLength(50, { message: 'Branch must not exceed 50 characters.' })
   branch?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  turnstileToken?: string;
 }
 
 export class LoginDto {
