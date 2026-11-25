@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET (web) /api/auth/callback'
+name: 'GET (web) api auth callback'
 method: GET
 url: '{{webUrl}}/api/auth/callback'
 order: 1000

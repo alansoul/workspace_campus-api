@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /chat/files/:filename'
+name: 'GET chat files :filename'
 method: GET
 url: '{{baseUrl}}/chat/files/:filename'
 order: 8000

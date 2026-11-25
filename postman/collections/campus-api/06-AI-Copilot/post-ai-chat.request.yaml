@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /ai/chat'
+name: 'POST ai chat'
 method: POST
 url: '{{baseUrl}}/ai/chat'
 order: 1000

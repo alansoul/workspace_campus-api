@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /freelance/gigs'
+name: 'POST freelance gigs'
 method: POST
 url: '{{baseUrl}}/freelance/gigs'
 order: 2000

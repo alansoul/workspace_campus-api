@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /freelance/gigs'
+name: 'GET freelance gigs'
 method: GET
 url: '{{baseUrl}}/freelance/gigs'
 order: 1000

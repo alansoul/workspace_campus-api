@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /chat/livekit/token'
+name: 'GET chat livekit token'
 method: GET
 url: '{{baseUrl}}/chat/livekit/token?room=test-room'
 order: 1000
