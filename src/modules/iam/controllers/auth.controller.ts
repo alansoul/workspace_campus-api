@@ -13,9 +13,10 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 import { Throttle } from '@nestjs/throttler';
 import { AuthService } from '../services/auth.service.js';
+import { TurnstileService } from '../services/turnstile.service.js';
 import {
   RequestOtpDto,
   VerifyOtpDto,
@@ -51,7 +52,18 @@ function sanitizeFrontendUrl(rawUrl?: string): string {
 
 @Controller(['auth', 'iam'])
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly turnstileService: TurnstileService,
+  ) {}
+
+  private extractClientIp(req: Request): string | undefined {
+    const forwarded = req.headers['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.length > 0) {
+      return forwarded.split(',')[0].trim();
+    }
+    return req.ip;
+  }
 
   @Get('resolve-domain')
   @HttpCode(HttpStatus.OK)
@@ -103,7 +115,19 @@ export class AuthController {
   @Post(['request-otp', 'otp/request'])
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
-  requestOtp(@Body() dto: RequestOtpDto) {
+  async requestOtp(@Req() req: Request, @Body() dto: RequestOtpDto) {
+    const actionMap: Record<string, string> = {
+      REGISTER: 'signup',
+      LOGIN: 'otp_login',
+      RESET_PASSWORD: 'forgot_password',
+      LINK_CAMPUS: 'otp_request',
+    };
+    const action = actionMap[dto.purpose || ''] || 'otp_request';
+    await this.turnstileService.verifyToken(
+      dto.turnstileToken,
+      action,
+      this.extractClientIp(req),
+    );
     return this.authService.requestOtp(dto);
   }
 
@@ -235,9 +259,15 @@ export class AuthController {
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   @HttpCode(HttpStatus.CREATED)
   async verifyAndRegister(
+    @Req() req: Request,
     @Body() dto: VerifyAndRegisterDto,
     @Res({ passthrough: true }) res: Response,
   ) {
+    await this.turnstileService.verifyToken(
+      dto.turnstileToken,
+      'signup',
+      this.extractClientIp(req),
+    );
     const { accessToken, token: _token, ...safeData } =
       await this.authService.verifyAndRegister(dto);
 
