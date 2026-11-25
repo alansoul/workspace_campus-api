@@ -1,0 +1,20 @@
+$kind: http-request
+name: 'POST /chat/upload'
+method: POST
+url: '{{baseUrl}}/chat/upload'
+order: 7000
+auth:
+  type: noauth
+body:
+  type: formdata
+  content:
+    - key: note
+      type: text
+      value: 'probe'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Upload endpoint reachable without 5xx (400 expected when no file)', () => {
+        pm.expect([200, 201, 400]).to.include(pm.response.code);
+      });
