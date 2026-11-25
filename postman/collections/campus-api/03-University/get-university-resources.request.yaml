@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /university/resources'
+name: 'GET university resources'
 method: GET
 url: '{{baseUrl}}/university/resources'
 order: 26000

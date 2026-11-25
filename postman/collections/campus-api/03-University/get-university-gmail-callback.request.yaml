@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /university/auth/google-gmail/callback'
+name: 'GET university auth google-gmail callback'
 method: GET
 url: '{{baseUrl}}/university/auth/google-gmail/callback?code=mock_dev_code&state=test'
 order: 3000

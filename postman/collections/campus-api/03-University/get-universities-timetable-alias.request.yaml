@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /universities/timetable (Alias)'
+name: 'GET universities timetable (Alias)'
 method: GET
 url: '{{baseUrl}}/universities/timetable?branch=CSE&semester=1&universityId=iiitnr'
 order: 23000

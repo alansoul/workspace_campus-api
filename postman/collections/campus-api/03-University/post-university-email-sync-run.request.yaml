@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /university/email-sync/run'
+name: 'POST university email-sync run'
 method: POST
 url: '{{baseUrl}}/university/email-sync/run'
 order: 4000
