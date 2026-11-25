@@ -1,0 +1,14 @@
+$kind: http-request
+name: 'GET /api (Health & Hello)'
+method: GET
+url: '{{baseUrl}}'
+order: 1000
+auth:
+  type: noauth
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Responds with 200 OK', () => {
+        pm.response.to.have.status(200);
+      });
