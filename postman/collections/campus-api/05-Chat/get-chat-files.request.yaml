@@ -1,0 +1,17 @@
+$kind: http-request
+name: 'GET /chat/files/:filename'
+method: GET
+url: '{{baseUrl}}/chat/files/:filename'
+order: 8000
+auth:
+  type: noauth
+pathVariables:
+  - key: filename
+    value: 'nonexistent.png'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('File endpoint returns 200 or 404', () => {
+        pm.expect([200, 404]).to.include(pm.response.code);
+      });

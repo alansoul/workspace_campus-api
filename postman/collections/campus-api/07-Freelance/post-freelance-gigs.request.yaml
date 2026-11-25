@@ -1,0 +1,32 @@
+$kind: http-request
+name: 'POST /freelance/gigs'
+method: POST
+url: '{{baseUrl}}/freelance/gigs'
+order: 2000
+headers:
+  - key: Content-Type
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "title": "Test Gig",
+      "description": "Need help with React",
+      "budget": 100,
+      "category": "Web"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      const token = pm.environment.get('authToken');
+      if (token) {
+        pm.test('Authenticated request does not fail with 401 or 5xx', () => {
+          pm.expect(pm.response.code).to.not.equal(401);
+          pm.expect(pm.response.code).to.be.below(500);
+        });
+      } else {
+        pm.test('Unauthenticated request is rejected with 401', () => {
+          pm.response.to.have.status(401);
+        });
+      }

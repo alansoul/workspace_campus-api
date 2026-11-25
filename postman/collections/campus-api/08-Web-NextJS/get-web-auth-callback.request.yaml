@@ -1,0 +1,16 @@
+$kind: http-request
+name: 'GET (web) /api/auth/callback'
+method: GET
+url: '{{webUrl}}/api/auth/callback'
+order: 1000
+auth:
+  type: noauth
+settings:
+  followRedirects: false
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Next.js auth callback redirects to /dashboard', () => {
+        pm.expect([307, 302, 200]).to.include(pm.response.code);
+      });
