@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /auth/otp/request (Alias)'
+name: 'POST auth otp request (Alias)'
 method: POST
 url: '{{baseUrl}}/auth/otp/request'
 order: 6000

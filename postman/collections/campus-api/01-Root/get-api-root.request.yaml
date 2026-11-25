@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /api (Health & Hello)'
+name: 'GET api (Health & Hello)'
 method: GET
 url: '{{baseUrl}}'
 order: 1000

@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /auth/request-otp'
+name: 'POST auth request-otp'
 method: POST
 url: '{{baseUrl}}/auth/request-otp'
 order: 5000

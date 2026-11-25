@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'PATCH /auth/me'
+name: 'PATCH auth me'
 method: PATCH
 url: '{{baseUrl}}/auth/me'
 order: 16000

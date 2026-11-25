@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /auth/verify-otp'
+name: 'POST auth verify-otp'
 method: POST
 url: '{{baseUrl}}/auth/verify-otp'
 order: 7000

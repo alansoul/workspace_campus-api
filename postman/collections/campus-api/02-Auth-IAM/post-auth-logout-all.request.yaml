@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /auth/logout-all'
+name: 'POST auth logout-all'
 method: POST
 url: '{{baseUrl}}/auth/logout-all'
 order: 20000

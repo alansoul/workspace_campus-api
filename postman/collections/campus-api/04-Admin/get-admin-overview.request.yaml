@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /admin/overview'
+name: 'GET admin overview'
 method: GET
 url: '{{baseUrl}}/admin/overview'
 order: 1000

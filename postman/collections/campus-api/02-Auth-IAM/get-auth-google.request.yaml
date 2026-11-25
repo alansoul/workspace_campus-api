@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /auth/google (OAuth Redirect)'
+name: 'GET auth google (OAuth Redirect)'
 method: GET
 url: '{{baseUrl}}/auth/google'
 order: 3000
