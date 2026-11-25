@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /chat/upload'
+name: 'POST chat upload'
 method: POST
 url: '{{baseUrl}}/chat/upload'
 order: 7000

@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /chat/direct'
+name: 'GET chat direct'
 method: GET
 url: '{{baseUrl}}/chat/direct'
 order: 5000

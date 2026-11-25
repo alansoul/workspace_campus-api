@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /chat/channels/:channelId/messages'
+name: 'GET chat channels :channelId messages'
 method: GET
 url: '{{baseUrl}}/chat/channels/:channelId/messages?limit=10'
 order: 4000

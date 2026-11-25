@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /copilot/chat'
+name: 'POST copilot chat'
 method: POST
 url: '{{baseUrl}}/copilot/chat'
 order: 3000
