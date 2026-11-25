@@ -127,7 +127,7 @@ importers:
         specifier: ^3.4.2
         version: 3.9.9
       prisma:
-        specifier: ^6.4.0
+        specifier: ^6.19.3
         version: 6.19.3(typescript@6.0.3)
       source-map-support:
         specifier: ^0.5.21
