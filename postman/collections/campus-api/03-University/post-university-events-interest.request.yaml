@@ -1,0 +1,32 @@
+$kind: http-request
+name: 'POST /university/events/:id/interest'
+method: POST
+url: '{{baseUrl}}/university/events/:id/interest'
+order: 11000
+headers:
+  - key: Content-Type
+    value: 'application/json'
+pathVariables:
+  - key: id
+    value: '{{testEventId}}'
+body:
+  type: json
+  content: |-
+    {
+      "interested": true
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      const token = pm.environment.get('authToken');
+      if (token) {
+        pm.test('Authenticated request does not fail with 401 or 5xx', () => {
+          pm.expect(pm.response.code).to.not.equal(401);
+          pm.expect(pm.response.code).to.be.below(500);
+        });
+      } else {
+        pm.test('Unauthenticated request is rejected with 401', () => {
+          pm.response.to.have.status(401);
+        });
+      }

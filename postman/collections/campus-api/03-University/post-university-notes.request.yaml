@@ -1,0 +1,33 @@
+$kind: http-request
+name: 'POST /university/notes'
+method: POST
+url: '{{baseUrl}}/university/notes'
+order: 19000
+headers:
+  - key: Content-Type
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "title": "Probe Note",
+      "subject": "CS101",
+      "semester": 1,
+      "branch": "CSE",
+      "fileUrl": "https://example.com/note.pdf"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      const token = pm.environment.get('authToken');
+      if (token) {
+        pm.test('Authenticated request does not fail with 401 or 5xx', () => {
+          pm.expect(pm.response.code).to.not.equal(401);
+          pm.expect(pm.response.code).to.be.below(500);
+        });
+      } else {
+        pm.test('Unauthenticated request is rejected with 401', () => {
+          pm.response.to.have.status(401);
+        });
+      }

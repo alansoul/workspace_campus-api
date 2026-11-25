@@ -1,0 +1,31 @@
+$kind: http-request
+name: 'POST /university/claim'
+method: POST
+url: '{{baseUrl}}/university/claim'
+order: 6000
+auth:
+  type: noauth
+headers:
+  - key: Content-Type
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "name": "Test University",
+      "shortCode": "TESTUNI",
+      "domains": [
+        "testuni.edu"
+      ],
+      "contactName": "Test Admin",
+      "contactEmail": "admin@testuni.edu",
+      "password": "TestPassword123!",
+      "otp": "000000"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('No 5xx server error', () => {
+        pm.expect(pm.response.code).to.be.below(500);
+      });

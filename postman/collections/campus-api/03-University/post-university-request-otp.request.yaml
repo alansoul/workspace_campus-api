@@ -1,0 +1,26 @@
+$kind: http-request
+name: 'POST /university/request-otp'
+method: POST
+url: '{{baseUrl}}/university/request-otp'
+order: 5000
+auth:
+  type: noauth
+headers:
+  - key: Content-Type
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "email": "admin@testuni.edu",
+      "domains": [
+        "testuni.edu"
+      ]
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('No 5xx server error', () => {
+        pm.expect(pm.response.code).to.be.below(500);
+      });
