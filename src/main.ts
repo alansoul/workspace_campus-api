@@ -1,6 +1,7 @@
 import 'dotenv/config'; // Top-level import for ESM
 import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module.js';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
@@ -8,7 +9,9 @@ import express from 'express';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter.js';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  // Trust the upstream Render/Cloudflare proxy so req.ip & ThrottlerGuard use real client IPs
+  app.set('trust proxy', 1);
   app.useGlobalFilters(new HttpExceptionFilter());
 
   // Safe ESM body-parser limit (uses default express import)
