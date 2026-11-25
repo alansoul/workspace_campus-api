@@ -1,0 +1,30 @@
+$kind: http-request
+name: 'POST /university/practicals'
+method: POST
+url: '{{baseUrl}}/university/practicals'
+order: 31000
+headers:
+  - key: Content-Type
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "title": "Lab 1",
+      "subject": "CS101"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      const token = pm.environment.get('authToken');
+      if (token) {
+        pm.test('Authenticated request does not fail with 401 or 5xx', () => {
+          pm.expect(pm.response.code).to.not.equal(401);
+          pm.expect(pm.response.code).to.be.below(500);
+        });
+      } else {
+        pm.test('Unauthenticated request is rejected with 401', () => {
+          pm.response.to.have.status(401);
+        });
+      }

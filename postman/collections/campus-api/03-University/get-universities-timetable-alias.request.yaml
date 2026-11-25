@@ -1,0 +1,21 @@
+$kind: http-request
+name: 'GET /universities/timetable (Alias)'
+method: GET
+url: '{{baseUrl}}/universities/timetable?branch=CSE&semester=1&universityId=iiitnr'
+order: 23000
+auth:
+  type: noauth
+queryParams:
+  - key: branch
+    value: 'CSE'
+  - key: semester
+    value: '1'
+  - key: universityId
+    value: 'iiitnr'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Responds with 200 OK', () => {
+        pm.response.to.have.status(200);
+      });
