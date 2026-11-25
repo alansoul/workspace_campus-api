@@ -1,0 +1,70 @@
+flowchart LR
+  App["AppModule<br/>(ThrottlerGuard: 50 req/min)"]
+
+  subgraph IAM["IamModule"]
+    AuthCtrl["AuthController<br/>/api/auth/*"]
+    AuthSvc["AuthService"]
+    OtpSvc["OtpService"]
+    MailSvc["MailService"]
+    PwdSvc["PasswordService"]
+    JwtGuard["JwtAuthGuard & RolesGuard"]
+    Strategies["GoogleStrategy & GitHubStrategy"]
+  end
+
+  subgraph UNI["UniversityModule"]
+    UniCtrl["UniversityController<br/>/api/university/*"]
+    AdminCtrl["AdminController<br/>/api/admin/*"]
+    UniSvc["UniversityService"]
+    GmailSvc["GoogleGmailService"]
+    SyncSvc["CampusEmailSyncService"]
+  end
+
+  subgraph CHAT["ChatModule"]
+    ChatCtrl["ChatController<br/>/api/chat/*"]
+    ChatGw["ChatGateway<br/>(Socket.IO)"]
+    ChatSvc["ChatService"]
+  end
+
+  subgraph FREELANCE["FreelanceModule"]
+    FreeCtrl["FreelanceController<br/>/api/freelance/*"]
+    FreeSvc["FreelanceService"]
+  end
+
+  subgraph AI["AiModule & CopilotModule"]
+    AiCtrl["AiController<br/>/api/ai/*"]
+    AiSvc["AiService, PromptService, EmbeddingsService"]
+    CopCtrl["CopilotController<br/>/api/copilot/chat"]
+    CopSvc["CopilotService"]
+  end
+
+  Prisma["PrismaService<br/>(PostgreSQL)"]
+
+  App --> IAM
+  App --> UNI
+  App --> CHAT
+  App --> FREELANCE
+  App --> AI
+
+  AuthCtrl --> AuthSvc
+  AuthSvc --> OtpSvc
+  AuthSvc --> MailSvc
+  AuthSvc --> PwdSvc
+  AuthCtrl --> Strategies
+  AuthSvc --> Prisma
+
+  UniCtrl --> UniSvc
+  AdminCtrl --> UniSvc
+  UniCtrl --> GmailSvc
+  UniCtrl --> SyncSvc
+  UniSvc --> Prisma
+
+  ChatCtrl --> ChatSvc
+  ChatGw --> ChatSvc
+  ChatSvc --> Prisma
+
+  FreeCtrl --> FreeSvc
+  FreeSvc --> Prisma
+
+  AiCtrl --> AiSvc
+  CopCtrl --> CopSvc
+  CopSvc --> Prisma
