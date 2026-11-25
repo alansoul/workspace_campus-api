@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /auth/refresh'
+name: 'POST auth refresh'
 method: POST
 url: '{{baseUrl}}/auth/refresh'
 order: 13000

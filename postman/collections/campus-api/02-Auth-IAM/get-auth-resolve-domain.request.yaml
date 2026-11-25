@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /auth/resolve-domain'
+name: 'GET auth resolve-domain'
 method: GET
 url: '{{baseUrl}}/auth/resolve-domain?email={{testEmail}}'
 order: 1000

@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /auth/campus/unlink'
+name: 'POST auth campus unlink'
 method: POST
 url: '{{baseUrl}}/auth/campus/unlink'
 order: 19000

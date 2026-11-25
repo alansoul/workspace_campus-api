@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /iam/resolve-domain (Alias)'
+name: 'GET iam resolve-domain (Alias)'
 method: GET
 url: '{{baseUrl}}/iam/resolve-domain?domain=iiitnr.edu.in'
 order: 2000

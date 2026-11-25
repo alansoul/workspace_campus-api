@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /auth/campus/link/request'
+name: 'POST auth campus link request'
 method: POST
 url: '{{baseUrl}}/auth/campus/link/request'
 order: 17000
