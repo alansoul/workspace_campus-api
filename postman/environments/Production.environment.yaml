@@ -1,0 +1,41 @@
+name: Production
+values:
+  - key: baseUrl
+    value: 'https://workspace-campus-api.onrender.com/api'
+    enabled: true
+    type: default
+    description: Render production NestJS API base URL
+  - key: webUrl
+    value: 'https://workspace-campus-web.vercel.app'
+    enabled: true
+    type: default
+    description: Vercel production Next.js web app URL
+  - key: authToken
+    value: ''
+    enabled: true
+    type: secret
+    description: JWT access token for authenticated requests
+  - key: testEmail
+    value: 'probe@example.com'
+    enabled: true
+    type: default
+  - key: testPassword
+    value: 'InvalidProbePass123!'
+    enabled: true
+    type: secret
+  - key: testEventId
+    value: '00000000-0000-0000-0000-000000000000'
+    enabled: true
+    type: default
+  - key: testAssignmentId
+    value: '00000000-0000-0000-0000-000000000000'
+    enabled: true
+    type: default
+  - key: testPracticalId
+    value: '00000000-0000-0000-0000-000000000000'
+    enabled: true
+    type: default
+  - key: testChannelId
+    value: '00000000-0000-0000-0000-000000000000'
+    enabled: true
+    type: default
