@@ -53,6 +53,17 @@ model User {
   batch           Int?
   rollNumber      String?
   avatarUrl       String?
+
+    // Student profile
+  bio         String?  @db.Text
+  phone       String?
+  semester    Int?
+  section     String?
+  cgpa        Float?
+  skills      String[] @default([])
+  githubUrl   String?
+  linkedinUrl String?
+  
   role            Role          @default(STUDENT)
   status          AccountStatus @default(ACTIVE)
   isEmailVerified Boolean       @default(false)
