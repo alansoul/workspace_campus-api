@@ -1,0 +1,14 @@
+$kind: http-request
+name: 'POST /auth/logout'
+method: POST
+url: '{{baseUrl}}/auth/logout'
+order: 14000
+auth:
+  type: noauth
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Responds with 200 OK', () => {
+        pm.response.to.have.status(200);
+      });

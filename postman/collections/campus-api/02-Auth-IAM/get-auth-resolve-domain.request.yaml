@@ -1,0 +1,17 @@
+$kind: http-request
+name: 'GET /auth/resolve-domain'
+method: GET
+url: '{{baseUrl}}/auth/resolve-domain?email={{testEmail}}'
+order: 1000
+auth:
+  type: noauth
+queryParams:
+  - key: email
+    value: '{{testEmail}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('No 5xx server error', () => {
+        pm.expect(pm.response.code).to.be.below(500);
+      });

@@ -1,0 +1,19 @@
+$kind: http-request
+name: 'GET /admin/overview'
+method: GET
+url: '{{baseUrl}}/admin/overview'
+order: 1000
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      const token = pm.environment.get('authToken');
+      if (token) {
+        pm.test('Admin endpoint responds 200 or 403 (role-guarded)', () => {
+          pm.expect([200, 403]).to.include(pm.response.code);
+        });
+      } else {
+        pm.test('Unauthenticated admin request is rejected with 401', () => {
+          pm.response.to.have.status(401);
+        });
+      }

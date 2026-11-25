@@ -1,0 +1,17 @@
+$kind: http-request
+name: 'POST /auth/refresh'
+method: POST
+url: '{{baseUrl}}/auth/refresh'
+order: 13000
+auth:
+  type: noauth
+headers:
+  - key: x-refresh-token
+    value: 'invalid_probe_token'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('No 5xx server error', () => {
+        pm.expect(pm.response.code).to.be.below(500);
+      });

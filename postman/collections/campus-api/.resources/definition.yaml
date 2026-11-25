@@ -1,0 +1,8 @@
+$kind: collection
+name: Campus API
+description: Complete Postman v3 collection covering every HTTP endpoint and method in campus-api and campus-web.
+auth:
+  type: bearer
+  credentials:
+    - key: token
+      value: '{{authToken}}'

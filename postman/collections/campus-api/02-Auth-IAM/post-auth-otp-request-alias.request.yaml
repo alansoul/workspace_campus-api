@@ -1,0 +1,24 @@
+$kind: http-request
+name: 'POST /auth/otp/request (Alias)'
+method: POST
+url: '{{baseUrl}}/auth/otp/request'
+order: 6000
+auth:
+  type: noauth
+headers:
+  - key: Content-Type
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "email": "{{testEmail}}",
+      "purpose": "LOGIN"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('No 5xx server error', () => {
+        pm.expect(pm.response.code).to.be.below(500);
+      });
