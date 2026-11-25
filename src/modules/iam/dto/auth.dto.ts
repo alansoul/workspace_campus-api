@@ -8,6 +8,9 @@ import {
   Matches,
   MaxLength,
   MinLength,
+  IsArray,
+  ArrayMaxSize,
+  IsUrl,
 } from 'class-validator';
 
 export class RequestOtpDto {
@@ -139,4 +142,39 @@ export class ResetPasswordDto {
   @MinLength(8, { message: 'Password must be at least 8 characters long.' })
   @MaxLength(128, { message: 'Password must not exceed 128 characters.' })
   newPassword!: string;
+}
+
+export class UpdateProfileDto {
+  @IsOptional()
+  @IsString()
+  @MinLength(2)
+  @MaxLength(100)
+  fullName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  bio?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  phone?: string | null;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(30)
+  @IsString({ each: true })
+  @MaxLength(40, { each: true })
+  skills?: string[];
+
+  @IsOptional()
+  @IsUrl({ require_protocol: true })
+  @MaxLength(255)
+  githubUrl?: string | null;
+
+  @IsOptional()
+  @IsUrl({ require_protocol: true })
+  @MaxLength(255)
+  linkedinUrl?: string | null;
 }

@@ -5,6 +5,7 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Patch,
   Post,
   Query,
   Req,
@@ -24,6 +25,7 @@ import {
   ResetPasswordDto,
   LinkCampusRequestDto,
   LinkCampusVerifyDto,
+  UpdateProfileDto,
 } from '../dto/auth.dto.js';
 import { JwtAuthGuard } from '../guards/jwt-auth.guard.js';
 import { CurrentUser } from '../decorators/current-user.decorator.js';
@@ -244,13 +246,38 @@ export class AuthController {
     return safeData;
   }
 
-  @Get('me')
+     @Get('me')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
   async getProfile(@CurrentUser() user: AuthenticatedUser) {
-    const profile = await this.authService.getProfile(user.sub, user.email);
+    const profile = await this.authService.getProfile(
+      user.sub,
+      user.email,
+    );
+
     return { user: profile };
   }
+
+  @Patch('me')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async updateProfile(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: UpdateProfileDto,
+  ) {
+    const profile = await this.authService.updateProfile(
+      user.sub,
+      dto,
+      user.email,
+    );
+
+    return {
+      message: 'Profile updated successfully.',
+      user: profile,
+    };
+  }
+
+  
 
   @Post('refresh')
   @HttpCode(HttpStatus.OK)

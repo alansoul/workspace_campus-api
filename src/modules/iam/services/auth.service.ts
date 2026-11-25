@@ -18,6 +18,7 @@ import {
   LoginDto,
   SetPasswordDto,
   ResetPasswordDto,
+  UpdateProfileDto,
 } from '../dto/auth.dto.js';
 import { MailService } from './mail.service.js';
 
@@ -650,38 +651,111 @@ export class AuthService {
   }
 
   async getProfile(userId: string, sessionEmail?: string) {
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      include: {
-        university: { select: { id: true, name: true, shortCode: true } },
-      },
-    });
+  const user = await this.prisma.user.findUnique({
+    where: { id: userId },
+    include: {
+      university: { select: { id: true, name: true, shortCode: true } },
+    },
+  });
 
-    if (!user) throw new UnauthorizedException('User no longer exists.');
+  if (!user) throw new UnauthorizedException('User no longer exists.');
 
-    // Show the exact email they used to sign in (either Gmail or linked institutional email)
-    const activeLoginEmail =
-      sessionEmail &&
-      (sessionEmail === user.email || sessionEmail === user.institutionalEmail)
-        ? sessionEmail
-        : user.email;
+  // Preserve the email used for the current login session.
+  const activeLoginEmail =
+    sessionEmail &&
+    (sessionEmail === user.email || sessionEmail === user.institutionalEmail)
+      ? sessionEmail
+      : user.email;
 
-    return {
-      id: user.id,
-      email: activeLoginEmail,
-      primaryEmail: user.email,
-      username: user.username,
-      fullName: user.fullName,
-      name: user.fullName,
-      branch: user.branch || null,
-      role: user.role,
-      universityId: user.universityId,
-      universityName: user.university ? user.university.name : null,
-      institutionalEmail: user.institutionalEmail ?? null,
-      isEmailVerified: user.isEmailVerified,
-      accountType: user.universityId ? 'INSTITUTIONAL' : 'INDIVIDUAL',
-    };
+  return {
+    id: user.id,
+    email: activeLoginEmail,
+    primaryEmail: user.email,
+    username: user.username,
+
+    // Basic profile
+    fullName: user.fullName,
+    name: user.fullName,
+    avatarUrl: user.avatarUrl,
+    bio: user.bio,
+    phone: user.phone,
+
+    // Academic information
+    branch: user.branch || null,
+    batch: user.batch,
+    rollNumber: user.rollNumber,
+    semester: user.semester,
+    section: user.section,
+    cgpa: user.cgpa,
+
+    // Professional information
+    skills: user.skills,
+    githubUrl: user.githubUrl,
+    linkedinUrl: user.linkedinUrl,
+
+    // Institution and account information
+    role: user.role,
+    universityId: user.universityId,
+    universityName: user.university?.name ?? null,
+    institutionalEmail: user.institutionalEmail ?? null,
+    isEmailVerified: user.isEmailVerified,
+    accountType: user.universityId ? 'INSTITUTIONAL' : 'INDIVIDUAL',
+  };
+}
+
+  async updateProfile(
+  userId: string,
+  dto: UpdateProfileDto,
+  sessionEmail?: string,
+) {
+  const data: Prisma.UserUpdateInput = {
+    ...(dto.fullName !== undefined && {
+      fullName: dto.fullName.trim(),
+    }),
+
+    ...(dto.bio !== undefined && {
+      bio: dto.bio?.trim() || null,
+    }),
+
+    ...(dto.phone !== undefined && {
+      phone: dto.phone?.trim() || null,
+    }),
+
+    ...(dto.skills !== undefined && {
+      skills: [
+        ...new Set(
+          dto.skills
+            .map((skill) => skill.trim())
+            .filter(Boolean),
+        ),
+      ],
+    }),
+
+    ...(dto.githubUrl !== undefined && {
+      githubUrl: dto.githubUrl?.trim() || null,
+    }),
+
+    ...(dto.linkedinUrl !== undefined && {
+      linkedinUrl: dto.linkedinUrl?.trim() || null,
+    }),
+  };
+
+  if (Object.keys(data).length === 0) {
+    throw new BadRequestException('No profile fields provided.');
   }
+
+  if (dto.fullName !== undefined && !dto.fullName.trim()) {
+    throw new BadRequestException('Full name cannot be empty.');
+  }
+
+  await this.prisma.user.update({
+    where: { id: userId },
+    data,
+  });
+
+  // Return the updated profile using the same response structure as GET /me.
+  return this.getProfile(userId, sessionEmail);
+}
 
   async unlinkCampus(userId: string) {
     const updated = await this.prisma.user.update({
