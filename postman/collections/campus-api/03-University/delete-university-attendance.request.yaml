@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'DELETE /university/attendance/:subjectName'
+name: 'DELETE university attendance :subjectName'
 method: DELETE
 url: '{{baseUrl}}/university/attendance/:subjectName'
 order: 17000

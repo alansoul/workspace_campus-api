@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'GET /university/events'
+name: 'GET university events'
 method: GET
 url: '{{baseUrl}}/university/events'
 order: 9000

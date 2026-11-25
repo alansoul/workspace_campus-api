@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /university/request-otp'
+name: 'POST university request-otp'
 method: POST
 url: '{{baseUrl}}/university/request-otp'
 order: 5000

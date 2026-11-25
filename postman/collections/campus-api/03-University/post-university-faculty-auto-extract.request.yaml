@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /university/faculty/auto-extract'
+name: 'POST university faculty auto-extract'
 method: POST
 url: '{{baseUrl}}/university/faculty/auto-extract'
 order: 27000

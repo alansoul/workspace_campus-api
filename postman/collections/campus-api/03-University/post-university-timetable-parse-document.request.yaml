@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'POST /university/timetable/parse-document'
+name: 'POST university timetable parse-document'
 method: POST
 url: '{{baseUrl}}/university/timetable/parse-document'
 order: 25000

@@ -1,5 +1,5 @@
 $kind: http-request
-name: 'PATCH /university/assignments/:id/status'
+name: 'PATCH university assignments :id status'
 method: PATCH
 url: '{{baseUrl}}/university/assignments/:id/status'
 order: 13000
