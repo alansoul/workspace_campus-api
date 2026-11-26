@@ -30,6 +30,16 @@ export class RequestOtpDto {
   @IsString()
   @MaxLength(2048)
   turnstileToken?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1024)
+  nativeChallengeToken?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  nativeChallengeSolution?: string;
 }
 
 export class VerifyOtpDto {
@@ -88,6 +98,16 @@ export class VerifyAndRegisterDto {
   @IsString()
   @MaxLength(2048)
   turnstileToken?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1024)
+  nativeChallengeToken?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  nativeChallengeSolution?: string;
 }
 
 export class LoginDto {
