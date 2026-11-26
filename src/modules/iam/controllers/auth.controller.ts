@@ -12,7 +12,7 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
-import { AuthGuard } from '@nestjs/passport';
+import { JwtService } from '@nestjs/jwt';
 import type { Request, Response } from 'express';
 import { Throttle } from '@nestjs/throttler';
 import { AuthService } from '../services/auth.service.js';
@@ -29,6 +29,10 @@ import {
   UpdateProfileDto,
 } from '../dto/auth.dto.js';
 import { JwtAuthGuard } from '../guards/jwt-auth.guard.js';
+import {
+  GoogleAuthGuard,
+  isAllowedNativeRedirectUri,
+} from '../guards/google-auth.guard.js';
 import { CurrentUser } from '../decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../guards/jwt-auth.guard.js';
 
@@ -55,6 +59,7 @@ export class AuthController {
   constructor(
     private readonly authService: AuthService,
     private readonly turnstileService: TurnstileService,
+    private readonly jwtService: JwtService,
   ) {}
 
   private extractClientIp(req: Request): string | undefined {
@@ -63,6 +68,56 @@ export class AuthController {
       return forwarded.split(',')[0].trim();
     }
     return req.ip;
+  }
+
+  private async verifyBotOrNativeChallenge(
+    req: Request,
+    action: string,
+    turnstileToken?: string,
+    nativeChallengeToken?: string,
+    nativeChallengeSolution?: string,
+  ): Promise<void> {
+    const clientIp = this.extractClientIp(req);
+    const hasBrowserOrigin = Boolean(
+      req.headers.origin || req.headers.referer,
+    );
+
+    // Web requests and any caller supplying a Turnstile token must pass Cloudflare siteverify
+    if (turnstileToken || hasBrowserOrigin) {
+      await this.turnstileService.verifyToken(turnstileToken, action, clientIp);
+      return;
+    }
+
+    // Native mobile/desktop callers prove humanity invisibly via single-use signed server challenge
+    if (nativeChallengeToken && nativeChallengeSolution) {
+      await this.authService.verifyNativeOtpChallenge(
+        nativeChallengeToken,
+        nativeChallengeSolution,
+        clientIp,
+      );
+      return;
+    }
+
+    await this.turnstileService.verifyToken(undefined, action, clientIp);
+  }
+
+  private resolveNativeRedirect(rawState?: string): string | null {
+    if (!rawState) return null;
+    try {
+      const payload = this.jwtService.verify<{
+        type?: string;
+        redirectUri?: string;
+      }>(rawState);
+      if (
+        payload.type === 'google-native-oauth' &&
+        isAllowedNativeRedirectUri(payload.redirectUri)
+      ) {
+        return payload.redirectUri;
+      }
+    } catch {
+      return null;
+    }
+    return null;
   }
 
   @Get('resolve-domain')
@@ -76,21 +131,29 @@ export class AuthController {
 
   // 🌐 GOOGLE OAUTH: Step 1 - Redirect user to Google consent screen
   @Get('google')
-  @UseGuards(AuthGuard('google'))
+  @UseGuards(GoogleAuthGuard)
   googleAuth() {}
 
   // 🌐 GOOGLE OAUTH: Step 2 - Callback after user approves
-  // 🌐 GOOGLE OAUTH: Step 2 - Callback after user approves
   @Get('google/callback')
-  @UseGuards(AuthGuard('google'))
+  @UseGuards(GoogleAuthGuard)
   async googleAuthCallback(@Req() req: any, @Res() res: Response) {
     const frontendUrl = sanitizeFrontendUrl(process.env.FRONTEND_URL);
+    const nativeRedirect = this.resolveNativeRedirect(
+      typeof req.query?.state === 'string' ? req.query.state : undefined,
+    );
 
     try {
       const result = await this.authService.handleGoogleOAuthLogin(req.user);
 
       // Set cookie on the backend domain
       res.cookie('token', result.accessToken, COOKIE_OPTIONS);
+
+      if (nativeRedirect) {
+        const nativeUrl = new URL(nativeRedirect);
+        nativeUrl.searchParams.set('token', result.accessToken);
+        return res.redirect(nativeUrl.toString());
+      }
 
       // Route through the frontend Next.js cookie bridge to set the cookie on vercel.app
       const targetUrl = new URL('/api/auth/callback', frontendUrl);
@@ -106,10 +169,22 @@ export class AuthController {
     } catch (err: unknown) {
       const msg =
         err instanceof Error ? err.message : 'Google authentication failed';
+      if (nativeRedirect) {
+        const errUrl = new URL(nativeRedirect);
+        errUrl.searchParams.set('error', msg);
+        return res.redirect(errUrl.toString());
+      }
       return res.redirect(
         `${frontendUrl}/login?error=${encodeURIComponent(msg)}`,
       );
     }
+  }
+
+  @Get('otp/challenge')
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
+  @HttpCode(HttpStatus.OK)
+  getNativeOtpChallenge(@Req() req: Request) {
+    return this.authService.issueNativeOtpChallenge(this.extractClientIp(req));
   }
 
   @Post(['request-otp', 'otp/request'])
@@ -123,10 +198,12 @@ export class AuthController {
       LINK_CAMPUS: 'otp_request',
     };
     const action = actionMap[dto.purpose || ''] || 'otp_request';
-    await this.turnstileService.verifyToken(
-      dto.turnstileToken,
+    await this.verifyBotOrNativeChallenge(
+      req,
       action,
-      this.extractClientIp(req),
+      dto.turnstileToken,
+      dto.nativeChallengeToken,
+      dto.nativeChallengeSolution,
     );
     return this.authService.requestOtp(dto);
   }
@@ -263,10 +340,12 @@ export class AuthController {
     @Body() dto: VerifyAndRegisterDto,
     @Res({ passthrough: true }) res: Response,
   ) {
-    await this.turnstileService.verifyToken(
-      dto.turnstileToken,
+    await this.verifyBotOrNativeChallenge(
+      req,
       'signup',
-      this.extractClientIp(req),
+      dto.turnstileToken,
+      dto.nativeChallengeToken,
+      dto.nativeChallengeSolution,
     );
     const { accessToken, token: _token, ...safeData } =
       await this.authService.verifyAndRegister(dto);

@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   InternalServerErrorException,
   UnauthorizedException,
@@ -25,6 +26,25 @@ import { MailService } from './mail.service.js';
 type UserWithRelations = Prisma.UserGetPayload<{
   include: { university: true; password: true };
 }>;
+
+export interface DomainResolutionResult {
+  allowed: boolean;
+  isRegistered: boolean;
+  domain?: string;
+  isGmail?: boolean;
+  isUniversity?: boolean;
+  universityName?: string | null;
+  university?: {
+    id: string;
+    name: string;
+    shortCode: string;
+  } | null;
+  error?: string;
+  accountExists?: boolean;
+  hasPassword?: boolean;
+  isUniversityAdmin?: boolean;
+  accountRole?: string | null;
+}
 
 @Injectable()
 export class AuthService {
@@ -55,7 +75,7 @@ export class AuthService {
    * CORE DOMAIN LOGIC
    * Accepts either full email ("rohan@nancy.edu.in") or domain ("nancy.edu.in")
    */
-  async resolveDomain(emailOrDomain: string) {
+  async resolveDomain(emailOrDomain: string): Promise<DomainResolutionResult> {
     const normalized = emailOrDomain.toLowerCase().trim();
     const domain = normalized.includes('@')
       ? normalized.split('@')[1]?.trim()
@@ -71,6 +91,9 @@ export class AuthService {
 
     // RULE 1: Gmail = individual (never attach a default university)
     if (domain === 'gmail.com') {
+      const accountInfo = normalized.includes('@')
+        ? await this.getSafeAccountFlags(normalized)
+        : undefined;
       return {
         allowed: true,
         isRegistered: true,
@@ -79,6 +102,7 @@ export class AuthService {
         isUniversity: false,
         universityName: null,
         university: null,
+        ...accountInfo,
       };
     }
 
@@ -101,6 +125,10 @@ export class AuthService {
       };
     }
 
+    const accountInfo = normalized.includes('@')
+      ? await this.getSafeAccountFlags(normalized)
+      : undefined;
+
     return {
       allowed: true,
       isRegistered: true,
@@ -113,7 +141,89 @@ export class AuthService {
         name: domainRecord.university.name,
         shortCode: domainRecord.university.shortCode,
       },
+      ...accountInfo,
     };
+  }
+
+  private async getSafeAccountFlags(normalizedEmail: string) {
+    const existing = await this.findUserByAnyEmail(normalizedEmail);
+    return {
+      accountExists: Boolean(existing),
+      hasPassword: Boolean(existing?.password),
+      isUniversityAdmin: existing?.role === 'ADMIN',
+      accountRole: existing?.role ?? null,
+    };
+  }
+
+  async issueNativeOtpChallenge(clientIp?: string) {
+    const jti = crypto.randomUUID();
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const difficulty = 3;
+    const challengeToken = await this.jwtService.signAsync(
+      {
+        type: 'native-otp-challenge',
+        jti,
+        nonce,
+        ip: clientIp || null,
+      },
+      { expiresIn: '2m' },
+    );
+
+    return { challengeToken, nonce, difficulty };
+  }
+
+  async verifyNativeOtpChallenge(
+    challengeToken: string | undefined,
+    solution: string | undefined,
+    clientIp?: string,
+  ): Promise<void> {
+    if (!challengeToken || !solution || solution.length > 64) {
+      throw new ForbiddenException(
+        'Human verification failed. Please complete the verification check.',
+      );
+    }
+
+    let payload: {
+      type?: string;
+      jti?: string;
+      nonce?: string;
+      ip?: string | null;
+    };
+    try {
+      payload = await this.jwtService.verifyAsync(challengeToken);
+    } catch {
+      throw new ForbiddenException(
+        'Security challenge expired. Please try again.',
+      );
+    }
+
+    if (
+      payload.type !== 'native-otp-challenge' ||
+      !payload.jti ||
+      !payload.nonce
+    ) {
+      throw new ForbiddenException('Invalid security challenge.');
+    }
+
+    if (payload.ip && clientIp && payload.ip !== clientIp) {
+      throw new ForbiddenException('Client IP changed. Please try again.');
+    }
+
+    const digest = crypto
+      .createHash('sha256')
+      .update(`${payload.nonce}:${solution}`)
+      .digest('hex');
+
+    if (!digest.startsWith('000')) {
+      throw new ForbiddenException('Invalid security challenge proof.');
+    }
+
+    const fresh = await this.otpService.consumeNativeChallenge(payload.jti);
+    if (!fresh) {
+      throw new ForbiddenException(
+        'Security challenge already used. Please try again.',
+      );
+    }
   }
 
   async requestOtp(dto: RequestOtpDto) {

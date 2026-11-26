@@ -42,8 +42,27 @@ export class OtpService {
   async generateAndSaveOtp(email: string, purpose?: string): Promise<string> {
     const normalizedEmail = email.toLowerCase().trim();
     const key = `otp:${normalizedEmail}`;
+    const cooldownKey = `otp_cooldown:${normalizedEmail}`;
     const otp = crypto.randomInt(100000, 999999).toString();
     const ttlSeconds = 600; // 10 minutes
+    const cooldownSeconds = 25;
+
+    // Enforce per-email resend cooldown to prevent abuse across web and native clients
+    if (this.redis) {
+      const activeCooldown = await this.redis.get(cooldownKey);
+      if (activeCooldown) {
+        throw new BadRequestException(
+          'Please wait a few seconds before requesting another verification code.',
+        );
+      }
+    } else {
+      const existingCooldown = this.inMemoryFallback.get(cooldownKey);
+      if (existingCooldown && existingCooldown.expiresAt > Date.now()) {
+        throw new BadRequestException(
+          'Please wait a few seconds before requesting another verification code.',
+        );
+      }
+    }
 
     // 1. Rate-limit and persist in Redis / Fallback Store
     if (this.redis) {
@@ -54,6 +73,7 @@ export class OtpService {
         );
       }
       await this.redis.set(key, { code: otp, attempts: 0 }, { ex: ttlSeconds });
+      await this.redis.set(cooldownKey, '1', { ex: cooldownSeconds });
     } else {
       const existing = this.inMemoryFallback.get(key);
       if (
@@ -68,6 +88,11 @@ export class OtpService {
       this.inMemoryFallback.set(key, {
         code: otp,
         expiresAt: Date.now() + ttlSeconds * 1000,
+        attempts: 0,
+      });
+      this.inMemoryFallback.set(cooldownKey, {
+        code: '1',
+        expiresAt: Date.now() + cooldownSeconds * 1000,
         attempts: 0,
       });
     }
@@ -174,4 +199,27 @@ async consumePasswordSetupVerified(email: string): Promise<boolean> {
   this.inMemoryFallback.delete(key);
   return true;
 }
+
+  /**
+   * Atomically marks a native challenge JTI as used to prevent replay.
+   */
+  async consumeNativeChallenge(jti: string, ttlSeconds = 180): Promise<boolean> {
+    const key = `native_challenge:${jti}`;
+    if (this.redis) {
+      const alreadyUsed = await this.redis.get(key);
+      if (alreadyUsed) return false;
+      await this.redis.set(key, '1', { ex: ttlSeconds });
+      return true;
+    }
+    const existing = this.inMemoryFallback.get(key);
+    if (existing && existing.expiresAt > Date.now()) {
+      return false;
+    }
+    this.inMemoryFallback.set(key, {
+      code: '1',
+      expiresAt: Date.now() + ttlSeconds * 1000,
+      attempts: 0,
+    });
+    return true;
+  }
 }
