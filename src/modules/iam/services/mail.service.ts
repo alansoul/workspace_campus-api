@@ -46,12 +46,17 @@ export class MailService {
     }
 
     // 2. Intelligent Delivery Routing:
-    // If using the resend.dev sandbox, route to account owner to prevent 403 errors.
-    // In production with a verified domain, deliver directly to the university recipient.
+    // In development with the resend.dev sandbox domain, optionally route to a
+    // DEV_OVERRIDE_EMAIL so only the developer receives test OTPs.
+    // In production (NODE_ENV=production) ALWAYS deliver to the actual recipient —
+    // the resend.dev sandbox domain is blocked from sending to arbitrary addresses,
+    // so configure EMAIL_FROM with a verified custom domain on Render.
     const isSandbox = this.fromEmail.includes('resend.dev');
-    const recipient = isSandbox
-      ? process.env.DEV_OVERRIDE_EMAIL || 'alansoul796@gmail.com'
-      : email;
+    const isDevEnv = process.env.NODE_ENV !== 'production';
+    const recipient =
+      isSandbox && isDevEnv && process.env.DEV_OVERRIDE_EMAIL
+        ? process.env.DEV_OVERRIDE_EMAIL
+        : email;
 
     const htmlContent = `
     <!DOCTYPE html>
@@ -114,10 +119,15 @@ export class MailService {
 
       if (error) {
         this.logger.error(`❌ Resend Error: ${error.message} (Status: ${error.name})`);
+        if (process.env.NODE_ENV === 'production') {
+          throw new Error(`Email delivery failed: ${error.message}`);
+        }
         return false;
       }
 
-      this.logger.log(`✉️ Email delivered successfully to ${recipient} (Resend ID: ${data?.id})`);
+      this.logger.log(
+        `✉️ Email delivered to ${recipient}${recipient !== email ? ` [DEV OVERRIDE — actual: ${email}]` : ''} (Resend ID: ${data?.id})`,
+      );
       return true;
     } catch (err: unknown) {
       this.logger.error(`❌ Dispatch exception for ${email}:`, err);

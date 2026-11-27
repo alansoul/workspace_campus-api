@@ -112,8 +112,10 @@ export class OtpService {
       );
       if (this.redis) {
         await this.redis.del(key);
+        await this.redis.del(cooldownKey);
       } else {
         this.inMemoryFallback.delete(key);
+        this.inMemoryFallback.delete(cooldownKey);
       }
       throw new InternalServerErrorException(
         'Failed to deliver verification email. Please try again.',

@@ -21,7 +21,6 @@ import {
   ResetPasswordDto,
   UpdateProfileDto,
 } from '../dto/auth.dto.js';
-import { MailService } from './mail.service.js';
 
 type UserWithRelations = Prisma.UserGetPayload<{
   include: { university: true; password: true };
@@ -53,7 +52,6 @@ export class AuthService {
     private readonly passwordService: PasswordService,
     private readonly otpService: OtpService,
     private readonly jwtService: JwtService,
-    private readonly mailService: MailService,
   ) {}
 
   /**
@@ -270,9 +268,6 @@ export class AuthService {
       normalizedEmail,
       purpose,
     );
-
-    // ✉️ DISPATCH REAL EMAIL VIA RESEND
-    await this.mailService.sendVerificationOtp(normalizedEmail, otp);
 
     const shouldExposeDevOtp =
       process.env.EXPOSE_DEV_OTP === 'true' &&
@@ -564,8 +559,7 @@ export class AuthService {
       );
     }
 
-    const otp = await this.otpService.generateAndSaveOtp(normalized, 'LINK_CAMPUS');
-    await this.mailService.sendVerificationOtp(normalized, otp);
+    await this.otpService.generateAndSaveOtp(normalized, 'LINK_CAMPUS');
 
     return {
       message: `Verification code sent to ${normalized}`,
