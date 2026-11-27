@@ -1,0 +1,160 @@
+import { describe, it, expect, vi } from 'vitest';
+import { ForbiddenException, NotFoundException, BadRequestException } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { ChatGateway } from '../../../src/modules/chat/chat.gateway.js';
+import { ChatService } from '../../../src/modules/chat/chat.service.js';
+import { ChatController } from '../../../src/modules/chat/chat.controller.js';
+import { UniversityService } from '../../../src/modules/university/services/university.service.js';
+
+describe('Security Hardening Verification', () => {
+  it('ChatGateway disconnects unauthenticated sockets and blocks spoofed delete_message/sendMessage', async () => {
+    const jwtService = new JwtService({ secret: 'test-secret' });
+    const chatServiceMock = {
+      assertChannelAccess: vi.fn().mockResolvedValue(undefined),
+      createMessage: vi.fn(),
+      deleteMessage: vi.fn(),
+    };
+
+    const gateway = new ChatGateway(jwtService, chatServiceMock as any);
+    (gateway as any).server = { emit: vi.fn(), to: vi.fn(() => ({ emit: vi.fn() })) };
+
+    const unauthSocket: any = {
+      id: 'sock-1',
+      handshake: { headers: {}, auth: {} },
+      data: {},
+      disconnect: vi.fn(),
+      emit: vi.fn(),
+      join: vi.fn(),
+    };
+
+    await gateway.handleConnection(unauthSocket);
+    expect(unauthSocket.disconnect).toHaveBeenCalledWith(true);
+
+    // Spoofed user:register without handshake JWT is rejected
+    const regResult = gateway.handleExplicitRegister(unauthSocket);
+    expect(regResult).toEqual({ error: 'Unauthorized' });
+
+    // sendMessage without authenticated client.data.user never calls createMessage
+    await gateway.handleMessage(unauthSocket, {
+      channelId: 'chan-1',
+      content: 'spoofed',
+    });
+    expect(unauthSocket.emit).toHaveBeenCalledWith('error', {
+      message: 'Authentication required to post messages.',
+    });
+    expect(chatServiceMock.createMessage).not.toHaveBeenCalled();
+
+    // delete_message without verified client.data.user returns Unauthorized
+    const delResult = await gateway.handleDeleteMessage(unauthSocket, {
+      messageId: 'msg-1',
+      channelId: 'chan-1',
+      mode: 'HARD',
+    });
+    expect(delResult).toEqual({
+      error: 'Unauthorized: Authenticated session required.',
+    });
+    expect(chatServiceMock.deleteMessage).not.toHaveBeenCalled();
+  });
+
+  it('ChatService.deleteMessage ignores client-claimed ADMIN role when DB says STUDENT', async () => {
+    const prismaMock = {
+      chatMessage: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'msg-1',
+          senderId: 'other-user',
+          channelId: 'chan-1',
+        }),
+        delete: vi.fn(),
+      },
+      user: {
+        findUnique: vi.fn().mockResolvedValue({
+          role: 'STUDENT',
+          email: 'student@iiitnr.edu.in',
+          status: 'ACTIVE',
+        }),
+      },
+    };
+
+    const service = new ChatService(prismaMock as any);
+    await expect(
+      service.deleteMessage(
+        'msg-1',
+        { sub: 'attacker-id', role: 'ADMIN', email: 'student@iiitnr.edu.in' },
+        'HARD',
+      ),
+    ).rejects.toThrow(BadRequestException);
+    expect(prismaMock.chatMessage.delete).not.toHaveBeenCalled();
+  });
+
+  it('ChatService.assertChannelAccess blocks non-members from private DMs', async () => {
+    const prismaMock = {
+      channel: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'dm-1',
+          isDirect: true,
+          createdById: 'user-a',
+          members: [],
+        }),
+      },
+    };
+    const service = new ChatService(prismaMock as any);
+
+    await expect(service.assertChannelAccess('dm-1', 'intruder')).rejects.toThrow(
+      ForbiddenException,
+    );
+  });
+
+  it('ChatController.getFile rejects directory traversal filenames', () => {
+    const controller = new ChatController({} as any);
+    const statusMock = vi.fn().mockReturnValue({ send: vi.fn() });
+    const res: any = { status: statusMock };
+
+    controller.getFile('../.env', res);
+    expect(statusMock).toHaveBeenCalledWith(400);
+  });
+
+  it('UniversityService enforces strict tenant isolation on timetable, exams, and practicals', async () => {
+    const prismaMock = {
+      timetable: { findFirst: vi.fn().mockResolvedValue(null) },
+      exam: { findMany: vi.fn().mockResolvedValue([]) },
+      practical: {
+        findMany: vi.fn().mockResolvedValue([]),
+        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+      },
+    };
+
+    const service = new UniversityService(
+      prismaMock as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+
+    await service.getTimetable('CSE', 3, 'uni-abc');
+    expect(prismaMock.timetable.findFirst).toHaveBeenCalledTimes(1);
+    expect(prismaMock.timetable.findFirst).toHaveBeenCalledWith({
+      where: { branch: 'CSE', semester: 3, universityId: 'uni-abc' },
+      orderBy: { updatedAt: 'desc' },
+    });
+
+    await service.getExams('uni-abc');
+    expect(prismaMock.exam.findMany).toHaveBeenCalledWith({
+      where: { universityId: 'uni-abc' },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    await service.getPracticals('uni-abc');
+    expect(prismaMock.practical.findMany).toHaveBeenCalledWith({
+      where: { universityId: 'uni-abc' },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    await expect(
+      service.togglePracticalComplete('prac-99', true, 'uni-abc'),
+    ).rejects.toThrow(NotFoundException);
+    expect(prismaMock.practical.updateMany).toHaveBeenCalledWith({
+      where: { id: 'prac-99', universityId: 'uni-abc' },
+      data: { completed: true },
+    });
+  });
+});

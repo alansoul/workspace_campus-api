@@ -9,13 +9,14 @@ import {
   UploadedFile,
   Res,
   BadRequestException,
+  UnauthorizedException,
   UseGuards,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import multer from 'multer';
-import { extname, join } from 'path';
+import { basename, extname, resolve, sep } from 'path';
 import { existsSync, mkdirSync } from 'fs';
 import type { Response } from 'express';
 import { AccessToken } from 'livekit-server-sdk';
@@ -25,10 +26,45 @@ import { CurrentUser } from '../iam/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../iam/guards/jwt-auth.guard.js';
 import { CreateChannelDto, StartDirectChatDto } from './dto/chat.dto.js';
 
-const uploadDir = './uploads';
+const uploadDir = resolve(process.cwd(), 'uploads');
 if (!existsSync(uploadDir)) {
   mkdirSync(uploadDir, { recursive: true });
 }
+
+const ALLOWED_EXTENSIONS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.gif',
+  '.pdf',
+  '.mp4',
+  '.webm',
+  '.txt',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+]);
+
+const ALLOWED_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'application/pdf',
+  'video/mp4',
+  'video/webm',
+  'text/plain',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+]);
 
 @Controller('chat')
 export class ChatController {
@@ -43,11 +79,20 @@ export class ChatController {
   async getLiveKitToken(
     @CurrentUser() user: AuthenticatedUser,
     @Query('room') room: string,
-    @Query('userId') queryUserId?: string,
-    @Query('username') queryUsername?: string,
   ) {
     if (!room) {
       throw new BadRequestException('Room query parameter is required.');
+    }
+
+    if (!user?.sub) {
+      throw new UnauthorizedException('Authenticated user identity required.');
+    }
+
+    if (room.startsWith('campus-')) {
+      const channelId = room.slice('campus-'.length);
+      if (channelId) {
+        await this.chatService.assertChannelAccess(channelId, user.sub);
+      }
     }
 
     const apiKey = process.env.LIVEKIT_API_KEY;
@@ -59,18 +104,15 @@ export class ChatController {
       );
     }
 
-    // Prioritize cryptographically verified token claims over query parameters
-    const identity = user?.sub || queryUserId || `user_${Math.random().toString(36).substring(2, 9)}`;
-    const name = user?.fullName || queryUsername || user?.email?.split('@')[0] || 'Campus Peer';
+    const identity = user.sub;
+    const name = user.fullName || user.email?.split('@')[0] || 'Campus Peer';
 
-    // Create an authenticated access token valid for 4 hours
     const at = new AccessToken(apiKey, apiSecret, {
       identity,
       name,
       ttl: '4h',
     });
 
-    // Grant full call permissions: join, publish audio/video, subscribe, and screen share
     at.addGrant({
       room,
       roomJoin: true,
@@ -84,23 +126,20 @@ export class ChatController {
 
   @Get('channels')
   @UseGuards(JwtAuthGuard)
-  async getChannels(
-    @CurrentUser() user: AuthenticatedUser,
-    @Query('userId') queryUserId?: string,
-  ) {
-    const targetUserId = user?.sub || queryUserId || 'system';
-    return this.chatService.getUserChannels(targetUserId);
+  async getChannels(@CurrentUser() user: AuthenticatedUser) {
+    if (!user?.sub) {
+      throw new UnauthorizedException('Authenticated user identity required.');
+    }
+    return this.chatService.getUserChannels(user.sub);
   }
 
   @Get('direct')
   @UseGuards(JwtAuthGuard)
-  async getDirectChats(
-    @CurrentUser() user: AuthenticatedUser,
-    @Query('userId') queryUserId?: string,
-  ) {
-    const targetUserId = user?.sub || queryUserId;
-    if (!targetUserId) return [];
-    return this.chatService.getDirectConversations(targetUserId);
+  async getDirectChats(@CurrentUser() user: AuthenticatedUser) {
+    if (!user?.sub) {
+      throw new UnauthorizedException('Authenticated user identity required.');
+    }
+    return this.chatService.getDirectConversations(user.sub);
   }
 
   @Post('direct')
@@ -110,11 +149,10 @@ export class ChatController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: StartDirectChatDto,
   ) {
-    const senderId = user?.sub || dto.currentUserId;
-    if (!senderId) {
-      throw new BadRequestException('Sender identity could not be verified.');
+    if (!user?.sub) {
+      throw new UnauthorizedException('Sender identity could not be verified.');
     }
-    return this.chatService.startDirectChat(senderId, dto.friendEmail);
+    return this.chatService.startDirectChat(user.sub, dto.friendEmail);
   }
 
   @Post('channels')
@@ -124,38 +162,53 @@ export class ChatController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: CreateChannelDto,
   ) {
-    const creatorId = user?.sub || dto.userId;
-    if (!creatorId) {
-      throw new BadRequestException('User identity could not be verified.');
+    if (!user?.sub) {
+      throw new UnauthorizedException('User identity could not be verified.');
     }
-    return this.chatService.createChannel(creatorId, dto.name, dto.description);
+    return this.chatService.createChannel(user.sub, dto.name, dto.description);
   }
 
   @Get('channels/:channelId/messages')
   @UseGuards(JwtAuthGuard)
   async getMessages(
+    @CurrentUser() user: AuthenticatedUser,
     @Param('channelId') channelId: string,
     @Query('limit') limit?: string,
   ) {
-    return this.chatService.getMessages(channelId, limit ? parseInt(limit, 10) : 50);
+    if (!user?.sub) {
+      throw new UnauthorizedException('User identity required.');
+    }
+    return this.chatService.getMessages(
+      channelId,
+      user.sub,
+      limit ? parseInt(limit, 10) : 50,
+    );
   }
 
   /**
-   * 📤 FILE UPLOAD ENDPOINT
-   * Supports Images, Videos, PDFs, and Documents up to 100 MB
+   * 📤 FILE UPLOAD ENDPOINT (Authenticated + MIME/extension allowlisted)
    */
   @Post('upload')
+  @UseGuards(JwtAuthGuard)
   @UseInterceptors(
     FileInterceptor('file', {
       storage: multer.diskStorage({
         destination: uploadDir,
         filename: (_req, file, cb) => {
-          const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-          const ext = extname(file.originalname);
+          const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+          const ext = extname(file.originalname).toLowerCase();
           cb(null, `${uniqueSuffix}${ext}`);
         },
       }),
-      limits: { fileSize: 100 * 1024 * 1024 }, // 100 MB limit
+      limits: { fileSize: 100 * 1024 * 1024 },
+      fileFilter: (_req, file, cb) => {
+        const ext = extname(file.originalname).toLowerCase();
+        if (!ALLOWED_EXTENSIONS.has(ext) || !ALLOWED_MIME_TYPES.has(file.mimetype)) {
+          cb(new BadRequestException('Unsupported or unsafe file type.'), false);
+          return;
+        }
+        cb(null, true);
+      },
     }),
   )
   uploadFile(@UploadedFile() file: Express.Multer.File) {
@@ -187,18 +240,30 @@ export class ChatController {
   }
 
   /**
-   * 📥 SERVE UPLOADED MEDIA FILES
-   * Delivers static files with Cross-Origin headers to avoid CORS/CORP blocked previews
+   * 📥 SERVE UPLOADED MEDIA FILES (Authenticated + Path Traversal Protected)
    */
   @Get('files/:filename')
+  @UseGuards(JwtAuthGuard)
   getFile(@Param('filename') filename: string, @Res() res: Response) {
-    const filePath = join(process.cwd(), 'uploads', filename);
-    if (!existsSync(filePath)) {
+    const safeName = basename(filename);
+    if (!safeName || safeName !== filename || filename.includes('..')) {
+      return res.status(400).send('Invalid file name');
+    }
+
+    const filePath = resolve(uploadDir, safeName);
+    if (!filePath.startsWith(`${uploadDir}${sep}`) || !existsSync(filePath)) {
       return res.status(404).send('File not found');
     }
 
+    const ext = extname(safeName).toLowerCase();
+    const isSafeInline = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.pdf', '.mp4', '.webm'].includes(ext);
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', 'sandbox');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    if (!isSafeInline) {
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    }
     return res.sendFile(filePath);
   }
 }

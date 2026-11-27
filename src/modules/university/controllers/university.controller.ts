@@ -1,5 +1,6 @@
 // campus-api/src/modules/university/controllers/university.controller.ts
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete, // 🟢 Add Delete here
@@ -545,19 +546,23 @@ export class UniversityController {
 
   // 13. University Timetable Persistence & Real-time Live Broadcast
   @Get('timetable')
+  @UseGuards(JwtAuthGuard)
   async getTimetable(
+    @CurrentUser() user: AuthenticatedUser,
     @Query('branch') branch?: string,
     @Query('semester') semester?: string,
-    @Query('universityId') universityId?: string,
   ) {
+    if (!user?.universityId) {
+      throw new BadRequestException('Institutional university workspace required.');
+    }
+
     const selectedBranch = branch || 'CSE';
     const selectedSem = semester ? Number(semester) : 1;
-    const selectedUni = universityId || 'iiitnr';
 
     const timetable = await this.universityService.getTimetable(
       selectedBranch,
       selectedSem,
-      selectedUni,
+      user.universityId,
     );
 
     return timetable || { schedule: [], roomNo: '', effectiveDate: '' };
@@ -577,8 +582,11 @@ export class UniversityController {
       effectiveDate?: string;
     },
   ) {
-    // Bind strictly to verified session claims, discarding any client-provided universityId
-    const targetUniversityId = user.universityId || 'iiitnr';
+    if (!user?.universityId) {
+      throw new BadRequestException('Institutional university workspace required.');
+    }
+
+    const targetUniversityId = user.universityId;
 
     const saved = await this.universityService.saveTimetable({
       branch: dto.branch || 'CSE',
@@ -591,11 +599,13 @@ export class UniversityController {
 
     // Broadcast live event via Socket.IO strictly to the tenant room
     if (this.chatGateway?.server) {
-      this.chatGateway.server.emit('timetable:updated', {
-        branch: dto.branch || 'CSE',
-        semester: Number(dto.semester) || 1,
-        universityId: targetUniversityId,
-      });
+      this.chatGateway.server
+        .to(`university:${targetUniversityId}`)
+        .emit('timetable:updated', {
+          branch: dto.branch || 'CSE',
+          semester: Number(dto.semester) || 1,
+          universityId: targetUniversityId,
+        });
     }
 
     return { success: true, data: saved };
@@ -878,10 +888,18 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   @Patch('practicals/:id/complete')
   @UseGuards(JwtAuthGuard)
   togglePracticalComplete(
+    @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
     @Body() body: { completed: boolean },
   ) {
-    return this.universityService.togglePracticalComplete(id, body.completed);
+    if (!user?.universityId) {
+      throw new BadRequestException('Institutional university workspace required.');
+    }
+    return this.universityService.togglePracticalComplete(
+      id,
+      body.completed,
+      user.universityId,
+    );
   }
 
   

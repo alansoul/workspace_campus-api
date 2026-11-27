@@ -51,20 +51,40 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   async handleConnection(client: Socket) {
     try {
       const cookies = parseCookie(client.handshake.headers.cookie);
+      const authHeader = client.handshake.headers.authorization;
+      const bearerToken = authHeader?.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : undefined;
+
       const token =
-        client.handshake.auth?.token ||
+        (typeof client.handshake.auth?.token === 'string'
+          ? client.handshake.auth.token
+          : undefined) ||
+        bearerToken ||
         cookies['token'] ||
         cookies['access_token'] ||
         cookies['jwt'];
 
-      if (token) {
-        const userPayload = await this.jwtService.verifyAsync<AuthenticatedUser>(token).catch(() => null);
-        if (userPayload?.sub) {
-          this.registerUser(client, userPayload);
-        }
+      if (!token) {
+        this.logger.warn(`Rejected unauthenticated socket ${client.id}`);
+        client.disconnect(true);
+        return;
       }
+
+      const userPayload = await this.jwtService
+        .verifyAsync<AuthenticatedUser>(token)
+        .catch(() => null);
+
+      if (!userPayload?.sub) {
+        this.logger.warn(`Rejected socket ${client.id} with invalid JWT`);
+        client.disconnect(true);
+        return;
+      }
+
+      this.registerUser(client, userPayload);
     } catch (err) {
-      this.logger.warn(`Handshake warning: ${err}`);
+      this.logger.warn(`Handshake failed for socket ${client.id}: ${err}`);
+      client.disconnect(true);
     }
   }
 
@@ -80,6 +100,9 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     client.data.user = userObj;
     this.onlineUsers.set(userObj.sub, { socketId: client.id, user: userObj });
     client.join(`user:${userObj.sub}`);
+    if (userObj.universityId) {
+      client.join(`university:${userObj.universityId}`);
+    }
     this.logger.log(`Active user registered: ${userObj.fullName} (user:${userObj.sub}) on socket ${client.id}`);
     this.broadcastPresence();
   }
@@ -93,30 +116,33 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     this.server.emit('presence:sync', users);
   }
 
-  // Explicit registration from frontend to guarantee user room mapping across ports
+  // Confirms authenticated session only — never accepts spoofed userId payloads
   @SubscribeMessage('user:register')
-  handleExplicitRegister(
-    @ConnectedSocket() client: Socket,
-    @MessageBody() payload: { userId: string; fullName?: string; email?: string },
-  ) {
-    if (!payload?.userId) return;
-    const userObj: AuthenticatedUser = {
-      sub: payload.userId,
-      email: payload.email || `${payload.userId}@campus.local`,
-      fullName: payload.fullName || 'Campus Peer',
-      role: 'STUDENT',
-      universityId: 'iiitnr',
-    };
-    this.registerUser(client, userObj);
-    return { status: 'registered', userId: payload.userId };
+  handleExplicitRegister(@ConnectedSocket() client: Socket) {
+    const user = client.data.user as AuthenticatedUser | undefined;
+    if (!user?.sub) {
+      client.disconnect(true);
+      return { error: 'Unauthorized' };
+    }
+    return { status: 'registered', userId: user.sub };
   }
 
   @SubscribeMessage('joinChannel')
-  handleJoinChannel(@ConnectedSocket() client: Socket, @MessageBody() channelId: string) {
-    if (channelId) {
-      client.join(channelId);
+  async handleJoinChannel(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() channelId: string,
+  ) {
+    const user = client.data.user as AuthenticatedUser | undefined;
+    if (!user?.sub || !channelId) {
+      return { error: 'Unauthorized or invalid channel' };
     }
-    return { status: 'joined', channelId };
+    try {
+      await this.chatService.assertChannelAccess(channelId, user.sub);
+      client.join(channelId);
+      return { status: 'joined', channelId };
+    } catch (err: unknown) {
+      return { error: err instanceof Error ? err.message : 'Channel access denied' };
+    }
   }
 
   @SubscribeMessage('leaveChannel')
@@ -134,8 +160,6 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     payload: {
       channelId: string;
       content: string;
-      senderId?: string;
-      senderName?: string;
       fileUrl?: string;
       fileType?: string;
       fileName?: string;
@@ -143,26 +167,27 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     },
   ) {
     const user = client.data.user as AuthenticatedUser | undefined;
-
-    // Reject message spoofing: identity must originate from the authenticated session
-    const senderId = user?.sub || payload.senderId;
-    if (!senderId || senderId === 'anonymous') {
+    if (!user?.sub) {
       client.emit('error', { message: 'Authentication required to post messages.' });
       return;
     }
 
-    // Never trust client-sent senderName if verified token name exists
-    const senderName =
-      user?.fullName ||
-      user?.email?.split('@')[0] ||
-      payload.senderName ||
-      'Campus Peer';
+    if (!payload.channelId || (!payload.content?.trim() && !payload.fileUrl)) return;
 
-    if (!payload.content?.trim() && !payload.fileUrl) return;
+    try {
+      await this.chatService.assertChannelAccess(payload.channelId, user.sub);
+    } catch (err: unknown) {
+      client.emit('error', {
+        message: err instanceof Error ? err.message : 'Channel access denied.',
+      });
+      return;
+    }
+
+    const senderName = user.fullName || user.email?.split('@')[0] || 'Campus Peer';
 
     const message = await this.chatService.createMessage({
       channelId: payload.channelId,
-      senderId,
+      senderId: user.sub,
       senderName,
       content: payload.content?.trim() || '',
       fileUrl: payload.fileUrl,
@@ -183,30 +208,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       messageId: string;
       channelId: string;
       mode?: 'SOFT' | 'HARD';
-      userId?: string;
-      userEmail?: string;
-      userRole?: string;
     },
   ) {
     try {
-      // Prioritize verified session data to block role spoofing
-      const user = client.data.user
-        ? {
-            id: client.data.user.sub,
-            sub: client.data.user.sub,
-            email: client.data.user.email,
-            role: client.data.user.role,
-          }
-        : {
-            id: payload.userId,
-            sub: payload.userId,
-            email: payload.userEmail,
-            role: payload.userRole, // Validated against Neon DB inside chatService.deleteMessage
-          };
-
-      if (!user.id && !user.sub) {
-        return { error: 'Unauthorized: User identity not found.' };
+      const authenticated = client.data.user as AuthenticatedUser | undefined;
+      if (!authenticated?.sub) {
+        return { error: 'Unauthorized: Authenticated session required.' };
       }
+
+      const user = {
+        id: authenticated.sub,
+        sub: authenticated.sub,
+        email: authenticated.email,
+        role: authenticated.role,
+      };
 
       const result = await this.chatService.deleteMessage(
         payload.messageId,
@@ -214,7 +229,6 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         payload.mode || 'SOFT',
       );
 
-      // Broadcast real-time deletion across the channel
       this.server.to(payload.channelId).emit('message_deleted', {
         messageId: payload.messageId,
         channelId: payload.channelId,
@@ -235,16 +249,11 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @MessageBody() payload: { messageId: string; channelId: string; content: string },
   ) {
     try {
-      const user = client.data.user;
-      if (!user) return { error: 'Unauthorized' };
+      const user = client.data.user as AuthenticatedUser | undefined;
+      if (!user?.sub) return { error: 'Unauthorized' };
 
-      const result = await this.chatService.editMessage(
-        payload.messageId,
-        payload.content,
-        user,
-      );
+      await this.chatService.editMessage(payload.messageId, payload.content, user);
 
-      // Broadcast real-time edit to everyone in this channel
       this.server.to(payload.channelId).emit('message_edited', {
         messageId: payload.messageId,
         channelId: payload.channelId,
@@ -266,31 +275,32 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     payload: {
       channelId: string;
       offer?: RTCSessionDescriptionInit;
-      callerName: string;
-      callerId: string;
       targetUserId?: string;
       roomName?: string;
       isVideo: boolean;
     },
   ) {
+    const user = client.data.user as AuthenticatedUser | undefined;
+    if (!user?.sub) return;
+
     const callData = {
       fromSocketId: client.id,
       channelId: payload.channelId,
       offer: payload.offer || ({} as RTCSessionDescriptionInit),
-      callerName: payload.callerName,
-      callerId: payload.callerId,
+      callerName: user.fullName || user.email?.split('@')[0] || 'Campus Peer',
+      callerId: user.sub,
       roomName: payload.roomName || `campus-${payload.channelId}`,
       isVideo: payload.isVideo,
     };
 
-    // 1. Direct 1-to-1 call: Target recipient's individual user room
     if (payload.targetUserId) {
       this.server.to(`user:${payload.targetUserId}`).emit('call:incoming', callData);
       return;
     }
 
-    // 2. Channel call (#general): Broadcast workspace-wide so all peers get alerted
-    client.broadcast.emit('call:incoming', callData);
+    if (payload.channelId) {
+      client.to(payload.channelId).emit('call:incoming', callData);
+    }
   }
 
   @SubscribeMessage('call:answer')
@@ -303,10 +313,13 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       targetSocketId?: string;
     },
   ) {
+    const user = client.data.user as AuthenticatedUser | undefined;
+    if (!user?.sub) return;
+
     if (payload.targetSocketId) {
       client.to(payload.targetSocketId).emit('call:answered', payload);
-    } else {
-      client.broadcast.emit('call:answered', payload);
+    } else if (payload.channelId) {
+      client.to(payload.channelId).emit('call:answered', payload);
     }
   }
 
@@ -315,10 +328,13 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @ConnectedSocket() client: Socket,
     @MessageBody() payload?: { channelId?: string; targetSocketId?: string },
   ) {
+    const user = client.data.user as AuthenticatedUser | undefined;
+    if (!user?.sub) return;
+
     if (payload?.targetSocketId) {
       client.to(payload.targetSocketId).emit('call:rejected');
-    } else {
-      client.broadcast.emit('call:rejected');
+    } else if (payload?.channelId) {
+      client.to(payload.channelId).emit('call:rejected');
     }
   }
 
@@ -327,6 +343,11 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @ConnectedSocket() client: Socket,
     @MessageBody() payload?: { channelId?: string },
   ) {
-    client.broadcast.emit('call:ended');
+    const user = client.data.user as AuthenticatedUser | undefined;
+    if (!user?.sub) return;
+
+    if (payload?.channelId) {
+      client.to(payload.channelId).emit('call:ended');
+    }
   }
 }

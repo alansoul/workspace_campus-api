@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  NotFoundException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as crypto from 'crypto';
@@ -536,11 +537,14 @@ export class UniversityService {
       });
 
       if (!existing) {
+        if (!universityId) {
+          throw new BadRequestException('Institutional university workspace required.');
+        }
         // Persist default preset card scoped strictly to the student's authenticated university
         return await (this.prisma as any).assignment.create({
           data: {
             id,
-            universityId: universityId || 'iiitnr',
+            universityId,
             title:
               id === 'asg-1'
                 ? 'C Programming — Pointer Array Dynamic Allocation'
@@ -588,12 +592,12 @@ export class UniversityService {
   async deleteAttendance(universityId: string, studentId: string, subjectName: string) {
     return (this.prisma as any).attendanceRecord.deleteMany({
       where: {
+        universityId,
         studentId,
         subject: {
           equals: subjectName,
           mode: 'insensitive',
         },
-        OR: [{ universityId }, { universityId: 'iiitnr' }],
       },
     });
   }
@@ -804,31 +808,18 @@ export class UniversityService {
   // ==========================================
 
   async getTimetable(branch: string, semester: number, universityId?: string) {
-    const targetUni =
-      universityId && universityId !== 'null' && universityId !== 'undefined'
-        ? universityId
-        : 'iiitnr';
+    if (!universityId || universityId === 'null' || universityId === 'undefined') {
+      return { schedule: [], roomNo: '', effectiveDate: '' };
+    }
 
-    // 1. Try exact university + branch + semester match first
-    let record = await (this.prisma as any).timetable.findFirst({
+    const record = await (this.prisma as any).timetable.findFirst({
       where: {
         branch,
         semester: Number(semester),
-        OR: [{ universityId: targetUni }, { universityId: 'iiitnr' }],
+        universityId,
       },
       orderBy: { updatedAt: 'desc' },
     });
-
-    // 2. Fallback: If student/admin universityId format differs, return latest schedule for this branch & semester
-    if (!record) {
-      record = await (this.prisma as any).timetable.findFirst({
-        where: {
-          branch,
-          semester: Number(semester),
-        },
-        orderBy: { updatedAt: 'desc' },
-      });
-    }
 
     return record || { schedule: [], roomNo: '', effectiveDate: '' };
   }
@@ -841,10 +832,10 @@ export class UniversityService {
     effectiveDate?: string;
     universityId?: string;
   }) {
-    const universityId =
-      dto.universityId && dto.universityId !== 'null' && dto.universityId !== 'undefined'
-        ? dto.universityId
-        : 'iiitnr';
+    if (!dto.universityId || dto.universityId === 'null' || dto.universityId === 'undefined') {
+      throw new BadRequestException('Institutional university workspace required.');
+    }
+    const universityId = dto.universityId;
     const semester = Number(dto.semester);
 
     return (this.prisma as any).timetable.upsert({
@@ -876,11 +867,10 @@ export class UniversityService {
   // ==========================================
 
   async getExams(universityId: string) {
+    if (!universityId) return [];
     try {
       return await (this.prisma as any).exam.findMany({
-        where: {
-          OR: [{ universityId }, { universityId: 'iiitnr' }],
-        },
+        where: { universityId },
         orderBy: { createdAt: 'desc' },
       });
     } catch {
@@ -889,9 +879,12 @@ export class UniversityService {
   }
 
   async createExam(universityId: string, data: any) {
+    if (!universityId) {
+      throw new BadRequestException('Institutional university workspace required.');
+    }
     return (this.prisma as any).exam.create({
       data: {
-        universityId: universityId || 'iiitnr',
+        universityId,
         title: data.title,
         subject: data.subject,
         type: data.type || 'Mid-Sem',
@@ -904,11 +897,10 @@ export class UniversityService {
   }
 
   async getPracticals(universityId: string) {
+    if (!universityId) return [];
     try {
       return await (this.prisma as any).practical.findMany({
-        where: {
-          OR: [{ universityId }, { universityId: 'iiitnr' }],
-        },
+        where: { universityId },
         orderBy: { createdAt: 'desc' },
       });
     } catch {
@@ -917,9 +909,12 @@ export class UniversityService {
   }
 
   async createPractical(universityId: string, data: any) {
+    if (!universityId) {
+      throw new BadRequestException('Institutional university workspace required.');
+    }
     return (this.prisma as any).practical.create({
       data: {
-        universityId: universityId || 'iiitnr',
+        universityId,
         title: data.title,
         subject: data.subject,
         labName: data.labName || 'Lab 1',
@@ -931,10 +926,14 @@ export class UniversityService {
     });
   }
 
-  async togglePracticalComplete(id: string, completed: boolean) {
-    return (this.prisma as any).practical.updateMany({
-      where: { id },
+  async togglePracticalComplete(id: string, completed: boolean, universityId: string) {
+    const result = await (this.prisma as any).practical.updateMany({
+      where: { id, universityId },
       data: { completed },
     });
+    if (result?.count === 0) {
+      throw new NotFoundException('Practical not found in your university workspace.');
+    }
+    return result;
   }
 }
