@@ -121,6 +121,7 @@ export class AuthController {
   }
 
   @Get('resolve-domain')
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   resolveDomain(
     @Query('email') email?: string,

@@ -1,4 +1,10 @@
-import { Injectable, OnModuleInit, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  OnModuleInit,
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+} from '@nestjs/common';
 import { PrismaService } from '../../prisma.service.js';
 
 @Injectable()
@@ -155,7 +161,33 @@ export class ChatService implements OnModuleInit {
     });
   }
 
-  async getMessages(channelId: string, limit = 50) {
+  async assertChannelAccess(channelId: string, userId: string): Promise<void> {
+    if (!channelId || !userId) {
+      throw new ForbiddenException('Channel access denied.');
+    }
+
+    const channel = await (this.prisma as any).channel.findUnique({
+      where: { id: channelId },
+      include: { members: { where: { userId } } },
+    });
+
+    if (!channel) {
+      throw new NotFoundException('Channel not found.');
+    }
+
+    const isDefaultPublic = !channel.isDirect && channel.createdById === 'system';
+    const isCreator = channel.createdById === userId;
+    const isMember = Array.isArray(channel.members) && channel.members.length > 0;
+
+    if (!isDefaultPublic && !isCreator && !isMember) {
+      throw new ForbiddenException('You do not have access to this channel.');
+    }
+  }
+
+  async getMessages(channelId: string, userId?: string, limit = 50) {
+    if (userId) {
+      await this.assertChannelAccess(channelId, userId);
+    }
     return (this.prisma as any).chatMessage.findMany({
       where: { channelId },
       orderBy: { createdAt: 'asc' },
@@ -178,27 +210,27 @@ export class ChatService implements OnModuleInit {
   }
 
   /**
-   * Helper to verify if the requester has admin powers
-   * Checks token role, env variable, and database record
+   * Verifies admin powers strictly against the live database record.
+   * Never trusts unverified client-supplied role claims.
    */
   private async isUserAdmin(user: { id?: string; sub?: string; email?: string; role?: string }): Promise<boolean> {
-    // 1. Direct role check
-    if (user?.role === 'ADMIN' || user?.role === 'SUPERADMIN') return true;
-
-    // 2. Configured admin email check
     const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
-    const userEmail = user?.email?.trim().toLowerCase();
-    if (adminEmail && userEmail && userEmail === adminEmail) return true;
-
-    // 3. Database lookup fallback
     const userId = user?.sub || user?.id;
-    if (userId && (this.prisma as any).user) {
+    if (!userId) return false;
+
+    if ((this.prisma as any).user) {
       const dbUser = await (this.prisma as any).user.findUnique({
         where: { id: userId },
-        select: { role: true, email: true },
+        select: { role: true, email: true, status: true },
       });
-      if (dbUser?.role === 'ADMIN' || dbUser?.role === 'SUPERADMIN') return true;
-      if (adminEmail && dbUser?.email?.trim().toLowerCase() === adminEmail) return true;
+      if (!dbUser || (dbUser.status && dbUser.status !== 'ACTIVE')) return false;
+      if (dbUser.role === 'ADMIN' || dbUser.role === 'SUPER_ADMIN' || dbUser.role === 'SUPERADMIN') {
+        return true;
+      }
+      if (adminEmail && dbUser.email?.trim().toLowerCase() === adminEmail) {
+        return true;
+      }
+      return false;
     }
 
     return false;
