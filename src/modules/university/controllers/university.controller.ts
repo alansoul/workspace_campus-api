@@ -15,6 +15,7 @@ import {
   UseGuards,
   Optional,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { UniversityService } from '../services/university.service.js';
 import { CampusEmailSyncService } from '../services/campus-email-sync.service.js';
 import { JwtAuthGuard } from '../../iam/guards/jwt-auth.guard.js';
@@ -370,12 +371,14 @@ export class UniversityController {
 
   // 5. Authentication & Verification
   @Post('request-otp')
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   requestOtp(@Body() dto: RequestUniversityOtpDto) {
     return this.universityService.requestOtp(dto);
   }
 
   @Post('claim')
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
   @HttpCode(HttpStatus.CREATED)
   async claim(
     @Body() dto: ClaimUniversityDto,

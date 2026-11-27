@@ -38,7 +38,6 @@ describe('Native Auth Challenge & Account Resolution', () => {
       {} as any,
       otpServiceMock as any,
       jwtService,
-      {} as any,
     );
 
     const challenge = await service.issueNativeOtpChallenge('10.0.0.1');
@@ -101,7 +100,6 @@ describe('Native Auth Challenge & Account Resolution', () => {
       {} as any,
       {} as any,
       new JwtService({ secret: 'test' }),
-      {} as any,
     );
 
     const res = await service.resolveDomain('admin@iiitnr.edu.in');

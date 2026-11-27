@@ -1,0 +1,97 @@
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { MailService } from '../../../../src/modules/iam/services/mail.service.js';
+import { OtpService } from '../../../../src/modules/iam/services/otp.service.js';
+import { AuthService } from '../../../../src/modules/iam/services/auth.service.js';
+import { JwtService } from '@nestjs/jwt';
+
+describe('MailService & OtpService OTP delivery', () => {
+  const originalEnv = { ...process.env };
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
+    vi.restoreAllMocks();
+  });
+
+  it('always delivers OTP to actual recipient in production even with resend.dev sender', async () => {
+    process.env.NODE_ENV = 'production';
+    process.env.EMAIL_FROM = 'Northstar Workspace <onboarding@resend.dev>';
+    process.env.DEV_OVERRIDE_EMAIL = 'dev-only@example.com';
+    delete process.env.RESEND_API_KEY;
+
+    const mailService = new MailService();
+    const sendSpy = vi.fn().mockResolvedValue({ data: { id: 'msg-1' }, error: null });
+    (mailService as any).resend = { emails: { send: sendSpy } };
+
+    const ok = await mailService.sendVerificationOtp('student@iiitnr.edu.in', '654321');
+    expect(ok).toBe(true);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: 'student@iiitnr.edu.in',
+        subject: '654321 is your Northstar Workspace verification code',
+      }),
+    );
+  });
+
+  it('routes OTP to DEV_OVERRIDE_EMAIL only in non-production sandbox mode', async () => {
+    process.env.NODE_ENV = 'development';
+    process.env.EMAIL_FROM = 'Northstar Workspace <onboarding@resend.dev>';
+    process.env.DEV_OVERRIDE_EMAIL = 'dev-only@example.com';
+    delete process.env.RESEND_API_KEY;
+
+    const mailService = new MailService();
+    const sendSpy = vi.fn().mockResolvedValue({ data: { id: 'msg-2' }, error: null });
+    (mailService as any).resend = { emails: { send: sendSpy } };
+
+    const ok = await mailService.sendVerificationOtp('student@iiitnr.edu.in', '123456');
+    expect(ok).toBe(true);
+    expect(sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: 'dev-only@example.com',
+      }),
+    );
+  });
+
+  it('dispatches OTP email exactly once per requestOtp call and clears cooldown if delivery fails', async () => {
+    delete process.env.UPSTASH_REDIS_REST_URL;
+    delete process.env.UPSTASH_REDIS_REST_TOKEN;
+
+    const mailServiceMock = {
+      sendVerificationOtp: vi.fn().mockResolvedValue(true),
+    };
+    const otpService = new OtpService(mailServiceMock as any);
+
+    const prismaMock = {
+      universityDomain: { findFirst: vi.fn().mockResolvedValue(null) },
+      user: { findFirst: vi.fn().mockResolvedValue(null) },
+    };
+
+    const authService = new AuthService(
+      prismaMock as any,
+      {} as any,
+      otpService,
+      new JwtService({ secret: 'test' }),
+    );
+
+    await authService.requestOtp({
+      email: 'alice@gmail.com',
+      purpose: 'REGISTER',
+    });
+    expect(mailServiceMock.sendVerificationOtp).toHaveBeenCalledTimes(1);
+    expect(mailServiceMock.sendVerificationOtp).toHaveBeenCalledWith(
+      'alice@gmail.com',
+      expect.stringMatching(/^\d{6}$/),
+    );
+
+    // Failure rolls back OTP and cooldown so user can retry immediately
+    mailServiceMock.sendVerificationOtp.mockRejectedValueOnce(new Error('Resend 403'));
+    await expect(
+      otpService.generateAndSaveOtp('bob@gmail.com', 'REGISTER'),
+    ).rejects.toThrow('Failed to deliver verification email');
+
+    mailServiceMock.sendVerificationOtp.mockResolvedValueOnce(true);
+    await expect(
+      otpService.generateAndSaveOtp('bob@gmail.com', 'REGISTER'),
+    ).resolves.toMatch(/^\d{6}$/);
+  });
+});

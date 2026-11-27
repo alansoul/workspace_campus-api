@@ -14,7 +14,6 @@ import {
   CreateNoteDto,
   CreateQuestionDto,
 } from '../dto/university.dto.js';
-import { MailService } from '../../iam/services/mail.service.js';
 
 const BLOCKED_DOMAINS = new Set([
   'gmail.com',
@@ -65,7 +64,6 @@ export class UniversityService {
     private readonly passwordService: PasswordService,
     private readonly otpService: OtpService,
     private readonly jwtService: JwtService,
-    private readonly mailService: MailService,
   ) {}
 
   // ==========================================
@@ -119,11 +117,8 @@ export class UniversityService {
       throw new ConflictException('An account with this email already exists.');
     }
 
-    // 1. Generate and save the OTP
-    const otp = await this.otpService.generateAndSaveOtp(email);
-
-    // 2. Dispatch real email via Resend
-    await this.mailService.sendVerificationOtp(email, otp);
+    // Generate, save, and dispatch single-use OTP via MailService inside OtpService
+    await this.otpService.generateAndSaveOtp(email, 'UNIVERSITY_CLAIM');
 
     return {
       message: `Verification code sent to ${email}`,
