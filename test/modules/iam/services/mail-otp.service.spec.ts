@@ -38,6 +38,8 @@ describe('MailService & OtpService OTP delivery', () => {
     process.env.EMAIL_FROM = 'Northstar Workspace <onboarding@resend.dev>';
     process.env.DEV_OVERRIDE_EMAIL = 'dev-only@example.com';
     delete process.env.RESEND_API_KEY;
+    delete process.env.GMAIL_USER;
+    delete process.env.GMAIL_APP_PASSWORD;
 
     const mailService = new MailService();
     const sendSpy = vi.fn().mockResolvedValue({ data: { id: 'msg-2' }, error: null });
@@ -48,6 +50,28 @@ describe('MailService & OtpService OTP delivery', () => {
     expect(sendSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         to: 'dev-only@example.com',
+      }),
+    );
+  });
+
+  it('delivers directly to any user via Gmail SMTP without custom domain or Resend sandbox override', async () => {
+    process.env.NODE_ENV = 'production';
+    process.env.GMAIL_USER = 'northstar.sender@gmail.com';
+    process.env.GMAIL_APP_PASSWORD = 'abcd efgh ijkl mnop';
+    process.env.EMAIL_FROM = 'Northstar Workspace <onboarding@resend.dev>';
+
+    const mailService = new MailService();
+    const smtpSpy = vi.fn().mockResolvedValue({ messageId: 'smtp-1' });
+    (mailService as any).smtpTransporter = { sendMail: smtpSpy };
+
+    const ok = await mailService.sendVerificationOtp('otheruser@gmail.com', '789012');
+    expect(ok).toBe(true);
+    expect(smtpSpy).toHaveBeenCalledTimes(1);
+    expect(smtpSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        from: 'Northstar Workspace <northstar.sender@gmail.com>',
+        to: 'otheruser@gmail.com',
+        subject: '789012 is your Northstar Workspace verification code',
       }),
     );
   });

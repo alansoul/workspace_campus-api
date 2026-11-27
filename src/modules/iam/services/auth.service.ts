@@ -90,7 +90,7 @@ export class AuthService {
     // RULE 1: Gmail = individual (never attach a default university)
     if (domain === 'gmail.com') {
       const accountInfo = normalized.includes('@')
-        ? await this.getSafeAccountFlags(normalized)
+        ? await this.getSafeAccountFlags(normalized, false)
         : undefined;
       return {
         allowed: true,
@@ -124,7 +124,7 @@ export class AuthService {
     }
 
     const accountInfo = normalized.includes('@')
-      ? await this.getSafeAccountFlags(normalized)
+      ? await this.getSafeAccountFlags(normalized, true)
       : undefined;
 
     return {
@@ -143,12 +143,15 @@ export class AuthService {
     };
   }
 
-  private async getSafeAccountFlags(normalizedEmail: string) {
+  private async getSafeAccountFlags(
+    normalizedEmail: string,
+    isUniversity: boolean,
+  ) {
     const existing = await this.findUserByAnyEmail(normalizedEmail);
     return {
       accountExists: Boolean(existing),
       hasPassword: Boolean(existing?.password),
-      isUniversityAdmin: existing?.role === 'ADMIN',
+      isUniversityAdmin: Boolean(isUniversity && existing?.role === 'ADMIN'),
       accountRole: existing?.role ?? null,
     };
   }
