@@ -1,9 +1,12 @@
-import { Module } from '@nestjs/common';
+import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
 import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
+import { SentryModule } from '@sentry/nestjs/setup';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { PrismaService } from './prisma.service.js';
+import { RequestLoggerMiddleware } from './common/middleware/request-logger.middleware.js';
+import { HealthController } from './modules/health/health.controller.js';
 import { IamModule } from './modules/iam/iam.module.js';
 import { UniversityModule } from './modules/university/university.module.js';
 import { FreelanceModule } from './modules/freelance/freelance.module.js';
@@ -13,6 +16,7 @@ import { CopilotModule } from './modules/copilot/copilot.module.js';
 
 @Module({
   imports: [
+    SentryModule.forRoot(),
     ThrottlerModule.forRoot([{
       ttl: 60000, // 1 minute window
       limit: 50,  // max 50 requests per minute globally
@@ -24,7 +28,7 @@ import { CopilotModule } from './modules/copilot/copilot.module.js';
     AiModule,
     CopilotModule,
   ],
-  controllers: [AppController],
+  controllers: [AppController, HealthController],
   providers: [
     AppService,
     PrismaService,
@@ -35,4 +39,8 @@ import { CopilotModule } from './modules/copilot/copilot.module.js';
   ],
   exports: [PrismaService],
 })
-export class AppModule {}
+export class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer.apply(RequestLoggerMiddleware).forRoutes('*');
+  }
+}

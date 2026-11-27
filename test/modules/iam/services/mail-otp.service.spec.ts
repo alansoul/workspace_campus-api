@@ -17,6 +17,10 @@ describe('MailService & OtpService OTP delivery', () => {
     process.env.EMAIL_FROM = 'Northstar Workspace <onboarding@resend.dev>';
     process.env.DEV_OVERRIDE_EMAIL = 'dev-only@example.com';
     delete process.env.RESEND_API_KEY;
+    delete process.env.BREVO_API_KEY;
+    delete process.env.GMAIL_WEBHOOK_URL;
+    delete process.env.GMAIL_USER;
+    delete process.env.GMAIL_APP_PASSWORD;
 
     const mailService = new MailService();
     const sendSpy = vi.fn().mockResolvedValue({ data: { id: 'msg-1' }, error: null });
@@ -38,6 +42,8 @@ describe('MailService & OtpService OTP delivery', () => {
     process.env.EMAIL_FROM = 'Northstar Workspace <onboarding@resend.dev>';
     process.env.DEV_OVERRIDE_EMAIL = 'dev-only@example.com';
     delete process.env.RESEND_API_KEY;
+    delete process.env.BREVO_API_KEY;
+    delete process.env.GMAIL_WEBHOOK_URL;
     delete process.env.GMAIL_USER;
     delete process.env.GMAIL_APP_PASSWORD;
 
@@ -117,5 +123,48 @@ describe('MailService & OtpService OTP delivery', () => {
     await expect(
       otpService.generateAndSaveOtp('bob@gmail.com', 'REGISTER'),
     ).resolves.toMatch(/^\d{6}$/);
+  });
+
+  it('prefers Brevo HTTPS API (port 443) over SMTP so Render Free Tier never times out', async () => {
+    process.env.NODE_ENV = 'production';
+    process.env.BREVO_API_KEY = 'xkeysib-test';
+    process.env.BREVO_FROM_EMAIL = 'northstar.sender@gmail.com';
+    process.env.GMAIL_USER = 'northstar.sender@gmail.com';
+    process.env.GMAIL_APP_PASSWORD = 'abcd efgh';
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(
+        new Response(JSON.stringify({ messageId: 'brevo-1' }), { status: 201 }),
+      );
+
+    const mailService = new MailService();
+    const ok = await mailService.sendVerificationOtp('other@gmail.com', '246810');
+    expect(ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://api.brevo.com/v3/smtp/email',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    expect(mailService.getTransportStatus().activeProvider).toBe('brevo-https');
+  });
+
+  it('falls back to Resend HTTPS API when SMTP times out on blocked Render ports', async () => {
+    process.env.NODE_ENV = 'production';
+    process.env.GMAIL_USER = 'northstar.sender@gmail.com';
+    process.env.GMAIL_APP_PASSWORD = 'abcd efgh';
+    delete process.env.BREVO_API_KEY;
+    delete process.env.GMAIL_WEBHOOK_URL;
+    delete process.env.RESEND_API_KEY;
+
+    const mailService = new MailService();
+    (mailService as any).smtpTransporter = {
+      sendMail: vi.fn().mockRejectedValue(new Error('Connection timeout')),
+    };
+    const resendSpy = vi.fn().mockResolvedValue({ data: { id: 'resend-fallback' }, error: null });
+    (mailService as any).resend = { emails: { send: resendSpy } };
+
+    const ok = await mailService.sendVerificationOtp('alansoul796@gmail.com', '135790');
+    expect(ok).toBe(true);
+    expect(resendSpy).toHaveBeenCalledTimes(1);
   });
 });
