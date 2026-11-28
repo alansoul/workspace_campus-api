@@ -3,6 +3,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import nodemailer from 'nodemailer';
 import type { Transporter } from 'nodemailer';
 import { Resend } from 'resend';
+import { maskEmail } from '../../../common/security/security-audit.service.js';
 
 function parseEmailAddress(raw: string): { name: string; email: string } {
   const match = raw.match(/^\s*(?:"?([^"<]+)"?\s*)?<([^>]+)>\s*$/);
@@ -152,8 +153,14 @@ export class MailService {
   ): Promise<boolean> {
     const orgTitle = universityName || 'Northstar Workspace';
 
-    // 1. Audit log: Always record to secure backend terminal
-    this.logger.log(`🔑 [SECURITY AUDIT] OTP for ${email}: ${otp}`);
+    // 1. Audit log: never expose plaintext OTPs in production logs
+    const allowPlaintextDevOtp =
+      process.env.NODE_ENV !== 'production' && !process.env.RENDER;
+    this.logger.log(
+      allowPlaintextDevOtp
+        ? `🔑 [DEV_MAIL_OTP] OTP for ${maskEmail(email)}: ${otp}`
+        : `🔐 [MAIL_AUDIT] Dispatching verification OTP to ${maskEmail(email)}`,
+    );
 
     if (
       !this.brevoApiKey &&
@@ -254,16 +261,16 @@ export class MailService {
           html: htmlContent,
         });
         this.logger.log(
-          `✉️ Email delivered via SMTP to ${recipient} (Message ID: ${info.messageId})`,
+          `✉️ Email delivered via SMTP to ${maskEmail(recipient)} (Message ID: ${info.messageId})`,
         );
         return true;
       } catch (err: unknown) {
         this.logger.error(
-          `❌ SMTP dispatch failed for ${email} (Render Free Tier blocks ports 465/587 — configure BREVO_API_KEY, GMAIL_WEBHOOK_URL, or verified Resend EMAIL_FROM):`,
+          `❌ SMTP dispatch failed for ${maskEmail(email)} (Render Free Tier blocks ports 465/587 — configure BREVO_API_KEY, GMAIL_WEBHOOK_URL, or verified Resend EMAIL_FROM):`,
           err,
         );
         if (this.resend) {
-          this.logger.warn(`↩️ Falling back to Resend HTTPS API for ${email}...`);
+          this.logger.warn(`↩️ Falling back to Resend HTTPS API for ${maskEmail(email)}...`);
           return this.sendViaResend(email, recipient, subject, textContent, htmlContent);
         }
         if (process.env.NODE_ENV === 'production') {
@@ -312,7 +319,7 @@ export class MailService {
 
     const data = (await response.json().catch(() => ({}))) as { messageId?: string };
     this.logger.log(
-      `✉️ Email delivered via Brevo HTTPS API to ${recipient} (Message ID: ${data.messageId || 'ok'})`,
+      `✉️ Email delivered via Brevo HTTPS API to ${maskEmail(recipient)} (Message ID: ${data.messageId || 'ok'})`,
     );
     return true;
   }
@@ -341,7 +348,7 @@ export class MailService {
       throw new Error(`Gmail webhook delivery failed (${response.status}): ${body}`);
     }
 
-    this.logger.log(`✉️ Email delivered via HTTPS Gmail Webhook to ${recipient}`);
+    this.logger.log(`✉️ Email delivered via HTTPS Gmail Webhook to ${maskEmail(recipient)}`);
     return true;
   }
 
@@ -376,11 +383,11 @@ export class MailService {
       }
 
       this.logger.log(
-        `✉️ Email delivered via Resend to ${recipient}${recipient !== originalEmail ? ` [DEV OVERRIDE — actual: ${originalEmail}]` : ''} (Resend ID: ${data?.id})`,
+        `✉️ Email delivered via Resend to ${maskEmail(recipient)}${recipient !== originalEmail ? ` [DEV OVERRIDE — actual: ${maskEmail(originalEmail)}]` : ''} (Resend ID: ${data?.id})`,
       );
       return true;
     } catch (err: unknown) {
-      this.logger.error(`❌ Dispatch exception for ${originalEmail}:`, err);
+      this.logger.error(`❌ Dispatch exception for ${maskEmail(originalEmail)}:`, err);
       throw err;
     }
   }

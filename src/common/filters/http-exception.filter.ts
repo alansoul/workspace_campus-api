@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import * as Sentry from '@sentry/nestjs';
 import { Request, Response } from 'express';
+import { SecurityAuditService } from '../security/security-audit.service.js';
 
 @Catch()
 export class HttpExceptionFilter implements ExceptionFilter {
@@ -31,7 +32,30 @@ export class HttpExceptionFilter implements ExceptionFilter {
           ? (res as { message: string | string[] }).message
           : res;
     } else if (exception instanceof Error) {
-      message = exception.message;
+      message =
+        process.env.NODE_ENV === 'production'
+          ? 'Internal server error'
+          : exception.message;
+    }
+
+    if (status === HttpStatus.UNAUTHORIZED) {
+      SecurityAuditService.recordEvent({
+        type: 'AUTH_FAILURE',
+        ip: request.ip,
+        route: request.url,
+      });
+    } else if (status === HttpStatus.FORBIDDEN) {
+      SecurityAuditService.recordEvent({
+        type: 'ACCESS_DENIED',
+        ip: request.ip,
+        route: request.url,
+      });
+    } else if (status === HttpStatus.TOO_MANY_REQUESTS) {
+      SecurityAuditService.recordEvent({
+        type: 'RATE_LIMITED',
+        ip: request.ip,
+        route: request.url,
+      });
     }
 
     if (status >= 500) {
