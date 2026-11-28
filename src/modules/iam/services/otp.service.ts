@@ -112,7 +112,7 @@ export class OtpService {
       await this.mailService.sendVerificationOtp(normalizedEmail, otp);
     } catch (err) {
       this.logger.error(
-        `Failed to deliver OTP email to ${normalizedEmail}`,
+        `Failed to deliver OTP email to ${maskEmail(normalizedEmail)}`,
         err,
       );
       if (this.redis) {

@@ -314,6 +314,11 @@ export class MailService {
 
     if (!response.ok) {
       const body = await response.text().catch(() => '');
+      if (response.status === 401 && body.includes('authorised_ips')) {
+        this.logger.error(
+          '🔒 Brevo blocked this server IP. Disable "Authorized IPs" at https://app.brevo.com/security/authorised_ips for dynamic Render Free Tier hosting.',
+        );
+      }
       throw new Error(`Brevo delivery failed (${response.status}): ${body}`);
     }
 
