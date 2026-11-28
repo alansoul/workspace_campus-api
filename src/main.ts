@@ -1,4 +1,5 @@
 import 'dotenv/config'; // Top-level import for ESM
+import './instrument.js'; // Sentry instrumentation must initialize before NestJS
 import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';

@@ -4,20 +4,56 @@ import nodemailer from 'nodemailer';
 import type { Transporter } from 'nodemailer';
 import { Resend } from 'resend';
 
+function parseEmailAddress(raw: string): { name: string; email: string } {
+  const match = raw.match(/^\s*(?:"?([^"<]+)"?\s*)?<([^>]+)>\s*$/);
+  if (match) {
+    return {
+      name: (match[1] || 'Northstar Workspace').trim(),
+      email: match[2].trim(),
+    };
+  }
+  return { name: 'Northstar Workspace', email: raw.trim() };
+}
+
 @Injectable()
 export class MailService {
   private readonly logger = new Logger(MailService.name);
   private readonly resend: Resend | null = null;
   private readonly smtpTransporter: Transporter | null = null;
+  private readonly brevoApiKey: string | null = null;
+  private readonly brevoSenderEmail: string | null = null;
+  private readonly gmailWebhookUrl: string | null = null;
+  private readonly gmailWebhookSecret: string | null = null;
+  private readonly hasVerifiedResendDomain: boolean = false;
   private readonly fromEmail: string;
 
   constructor() {
+    const brevoKey = process.env.BREVO_API_KEY?.trim();
+    const webhookUrl = process.env.GMAIL_WEBHOOK_URL?.trim();
+    const webhookSecret = process.env.GMAIL_WEBHOOK_SECRET?.trim();
     const smtpHost = process.env.SMTP_HOST?.trim();
     const smtpUser = process.env.SMTP_USER?.trim();
     const smtpPass = process.env.SMTP_PASS?.trim();
     const gmailUser = process.env.GMAIL_USER?.trim();
     const gmailPass = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, '').trim();
     const resendKey = process.env.RESEND_API_KEY?.trim();
+
+    if (brevoKey) {
+      this.brevoApiKey = brevoKey;
+      const rawBrevoFrom =
+        process.env.BREVO_FROM_EMAIL?.trim() ||
+        (process.env.EMAIL_FROM && !process.env.EMAIL_FROM.includes('resend.dev')
+          ? parseEmailAddress(process.env.EMAIL_FROM).email
+          : gmailUser || smtpUser || '');
+      this.brevoSenderEmail = rawBrevoFrom || null;
+      this.logger.log('✅ MailService initialized Brevo HTTPS API (port 443)');
+    }
+
+    if (webhookUrl) {
+      this.gmailWebhookUrl = webhookUrl;
+      this.gmailWebhookSecret = webhookSecret || null;
+      this.logger.log('✅ MailService initialized HTTPS Gmail Webhook bridge');
+    }
 
     if (smtpHost && smtpUser && smtpPass) {
       const port = Number(process.env.SMTP_PORT || 465);
@@ -29,43 +65,85 @@ export class MailService {
         port,
         secure,
         auth: { user: smtpUser, pass: smtpPass },
+        connectionTimeout: 6000,
+        greetingTimeout: 6000,
+        socketTimeout: 8000,
       });
-      this.fromEmail =
-        process.env.EMAIL_FROM || `Northstar Workspace <${smtpUser}>`;
-      this.logger.log(`✅ MailService initialized with SMTP (${smtpHost})`);
-      return;
-    }
-
-    if (gmailUser && gmailPass) {
+      this.logger.log(`✅ MailService configured SMTP (${smtpHost}:${port})`);
+    } else if (gmailUser && gmailPass) {
       this.smtpTransporter = nodemailer.createTransport({
         host: 'smtp.gmail.com',
         port: 465,
         secure: true,
         auth: { user: gmailUser, pass: gmailPass },
+        connectionTimeout: 6000,
+        greetingTimeout: 6000,
+        socketTimeout: 8000,
       });
-      this.fromEmail =
-        process.env.EMAIL_FROM && !process.env.EMAIL_FROM.includes('resend.dev')
-          ? process.env.EMAIL_FROM
-          : `Northstar Workspace <${gmailUser}>`;
-      this.logger.log(`✅ MailService initialized with Gmail SMTP (${gmailUser})`);
-      return;
+      this.logger.log(`✅ MailService configured Gmail SMTP (${gmailUser})`);
     }
 
     if (resendKey) {
       this.resend = new Resend(resendKey);
-      this.logger.log('✅ MailService initialized with Resend');
-    } else {
-      this.logger.warn(
-        '⚠️ No GMAIL_USER/GMAIL_APP_PASSWORD, SMTP_*, or RESEND_API_KEY found. OTPs will be logged to console only.',
-      );
+      this.logger.log('✅ MailService initialized Resend HTTPS API');
     }
 
-    this.fromEmail =
-      process.env.EMAIL_FROM || 'Northstar Workspace <onboarding@resend.dev>';
+    const customFrom = process.env.EMAIL_FROM?.trim();
+    const hasVerifiedCustomFrom = Boolean(customFrom && !customFrom.includes('resend.dev'));
+    this.hasVerifiedResendDomain = Boolean(resendKey && hasVerifiedCustomFrom);
+    if (hasVerifiedCustomFrom) {
+      this.fromEmail = customFrom!;
+    } else if (this.brevoSenderEmail) {
+      this.fromEmail = `Northstar Workspace <${this.brevoSenderEmail}>`;
+    } else if (gmailUser) {
+      this.fromEmail = `Northstar Workspace <${gmailUser}>`;
+    } else if (smtpUser) {
+      this.fromEmail = `Northstar Workspace <${smtpUser}>`;
+    } else {
+      this.fromEmail = customFrom || 'Northstar Workspace <onboarding@resend.dev>';
+    }
+
+    if (
+      !this.brevoApiKey &&
+      !this.gmailWebhookUrl &&
+      !this.smtpTransporter &&
+      !this.resend
+    ) {
+      this.logger.warn(
+        '⚠️ No BREVO_API_KEY, GMAIL_WEBHOOK_URL, SMTP_*, or RESEND_API_KEY found. OTPs will be logged to console only.',
+      );
+    }
+  }
+
+  getTransportStatus() {
+    const configuredProviders: string[] = [];
+    if (this.brevoApiKey) configuredProviders.push('brevo-https');
+    if (this.gmailWebhookUrl) configuredProviders.push('gmail-webhook-https');
+    if (this.resend) configuredProviders.push('resend-https');
+    if (this.smtpTransporter) configuredProviders.push('smtp');
+
+    const activeProvider = this.brevoApiKey
+      ? 'brevo-https'
+      : this.gmailWebhookUrl
+        ? 'gmail-webhook-https'
+        : this.hasVerifiedResendDomain
+          ? 'resend-https'
+          : this.smtpTransporter
+            ? 'smtp'
+            : this.resend
+              ? 'resend-sandbox'
+              : 'console-only';
+
+    return {
+      activeProvider,
+      configuredProviders,
+      fromEmail: this.fromEmail,
+    };
   }
 
   /**
-   * Dispatches branded single-use verification OTP emails via SMTP/Gmail or Resend.
+   * Dispatches single-use verification OTP emails prioritizing HTTPS APIs (port 443,
+   * never blocked by Render Free Tier) before falling back to short-timeout SMTP.
    */
   async sendVerificationOtp(
     email: string,
@@ -77,21 +155,27 @@ export class MailService {
     // 1. Audit log: Always record to secure backend terminal
     this.logger.log(`🔑 [SECURITY AUDIT] OTP for ${email}: ${otp}`);
 
-    if (!this.smtpTransporter && !this.resend) {
+    if (
+      !this.brevoApiKey &&
+      !this.gmailWebhookUrl &&
+      !this.smtpTransporter &&
+      !this.resend
+    ) {
       this.logger.warn(
         `Email dispatch skipped for ${email} (No mail provider configured). Use OTP from terminal.`,
       );
       return false;
     }
 
-    // 2. Intelligent Delivery Routing:
-    // SMTP / Gmail SMTP always delivers directly to every actual recipient without needing a custom domain.
-    // Resend sandbox (onboarding@resend.dev) can only override in non-production dev when DEV_OVERRIDE_EMAIL is set.
     const isDevEnv = process.env.NODE_ENV !== 'production';
-    const isResendSandbox =
-      !this.smtpTransporter && this.fromEmail.includes('resend.dev');
+    const usingResendSandboxOnly =
+      !this.brevoApiKey &&
+      !this.gmailWebhookUrl &&
+      !this.smtpTransporter &&
+      this.fromEmail.includes('resend.dev');
+
     const recipient =
-      isResendSandbox && isDevEnv && process.env.DEV_OVERRIDE_EMAIL
+      usingResendSandboxOnly && isDevEnv && process.env.DEV_OVERRIDE_EMAIL
         ? process.env.DEV_OVERRIDE_EMAIL
         : email;
 
@@ -148,6 +232,18 @@ export class MailService {
     const subject = `${otp} is your ${orgTitle} verification code`;
     const textContent = `${otp} is your ${orgTitle} verification code. This code expires in 10 minutes.`;
 
+    if (this.brevoApiKey) {
+      return this.sendViaBrevo(recipient, subject, textContent, htmlContent);
+    }
+
+    if (this.gmailWebhookUrl) {
+      return this.sendViaWebhook(recipient, subject, textContent, htmlContent);
+    }
+
+    if (this.hasVerifiedResendDomain && this.resend) {
+      return this.sendViaResend(email, recipient, subject, textContent, htmlContent);
+    }
+
     if (this.smtpTransporter) {
       try {
         const info = await this.smtpTransporter.sendMail({
@@ -162,7 +258,14 @@ export class MailService {
         );
         return true;
       } catch (err: unknown) {
-        this.logger.error(`❌ SMTP dispatch exception for ${email}:`, err);
+        this.logger.error(
+          `❌ SMTP dispatch failed for ${email} (Render Free Tier blocks ports 465/587 — configure BREVO_API_KEY, GMAIL_WEBHOOK_URL, or verified Resend EMAIL_FROM):`,
+          err,
+        );
+        if (this.resend) {
+          this.logger.warn(`↩️ Falling back to Resend HTTPS API for ${email}...`);
+          return this.sendViaResend(email, recipient, subject, textContent, htmlContent);
+        }
         if (process.env.NODE_ENV === 'production') {
           throw err instanceof Error
             ? err
@@ -172,9 +275,90 @@ export class MailService {
       }
     }
 
+    return this.sendViaResend(email, recipient, subject, textContent, htmlContent);
+  }
+
+  private async sendViaBrevo(
+    recipient: string,
+    subject: string,
+    textContent: string,
+    htmlContent: string,
+  ): Promise<boolean> {
+    const sender = this.brevoSenderEmail
+      ? { name: 'Northstar Workspace', email: this.brevoSenderEmail }
+      : parseEmailAddress(this.fromEmail);
+
+    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+        'api-key': this.brevoApiKey!,
+      },
+      body: JSON.stringify({
+        sender,
+        to: [{ email: recipient }],
+        subject,
+        textContent,
+        htmlContent,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!response.ok) {
+      const body = await response.text().catch(() => '');
+      throw new Error(`Brevo delivery failed (${response.status}): ${body}`);
+    }
+
+    const data = (await response.json().catch(() => ({}))) as { messageId?: string };
+    this.logger.log(
+      `✉️ Email delivered via Brevo HTTPS API to ${recipient} (Message ID: ${data.messageId || 'ok'})`,
+    );
+    return true;
+  }
+
+  private async sendViaWebhook(
+    recipient: string,
+    subject: string,
+    text: string,
+    html: string,
+  ): Promise<boolean> {
+    const response = await fetch(this.gmailWebhookUrl!, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        secret: this.gmailWebhookSecret || undefined,
+        to: recipient,
+        subject,
+        text,
+        html,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+
+    if (!response.ok) {
+      const body = await response.text().catch(() => '');
+      throw new Error(`Gmail webhook delivery failed (${response.status}): ${body}`);
+    }
+
+    this.logger.log(`✉️ Email delivered via HTTPS Gmail Webhook to ${recipient}`);
+    return true;
+  }
+
+  private async sendViaResend(
+    originalEmail: string,
+    recipient: string,
+    subject: string,
+    textContent: string,
+    htmlContent: string,
+  ): Promise<boolean> {
+    const resendFrom = this.fromEmail.includes('resend.dev')
+      ? this.fromEmail
+      : process.env.EMAIL_FROM || 'Northstar Workspace <onboarding@resend.dev>';
+
     try {
       const { data, error } = await this.resend!.emails.send({
-        from: this.fromEmail,
+        from: resendFrom,
         to: recipient,
         subject,
         text: textContent,
@@ -192,11 +376,11 @@ export class MailService {
       }
 
       this.logger.log(
-        `✉️ Email delivered via Resend to ${recipient}${recipient !== email ? ` [DEV OVERRIDE — actual: ${email}]` : ''} (Resend ID: ${data?.id})`,
+        `✉️ Email delivered via Resend to ${recipient}${recipient !== originalEmail ? ` [DEV OVERRIDE — actual: ${originalEmail}]` : ''} (Resend ID: ${data?.id})`,
       );
       return true;
     } catch (err: unknown) {
-      this.logger.error(`❌ Dispatch exception for ${email}:`, err);
+      this.logger.error(`❌ Dispatch exception for ${originalEmail}:`, err);
       throw err;
     }
   }

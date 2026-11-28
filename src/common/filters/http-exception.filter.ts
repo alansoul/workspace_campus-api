@@ -7,6 +7,7 @@ import {
   HttpStatus,
   Logger,
 } from '@nestjs/common';
+import * as Sentry from '@sentry/nestjs';
 import { Request, Response } from 'express';
 
 @Catch()
@@ -16,7 +17,8 @@ export class HttpExceptionFilter implements ExceptionFilter {
   catch(exception: unknown, host: ArgumentsHost) {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
-    const request = ctx.getRequest<Request>();
+    const request = ctx.getRequest<Request & { requestId?: string }>();
+    const requestId = request.requestId;
 
     let status = HttpStatus.INTERNAL_SERVER_ERROR;
     let message: string | object = 'Internal server error';
@@ -32,16 +34,28 @@ export class HttpExceptionFilter implements ExceptionFilter {
       message = exception.message;
     }
 
-    // Only log critical 500 server crashes to terminal (ignore expected 401/404s)
     if (status >= 500) {
       this.logger.error(
-        `💥 [${request.method}] ${request.url} - Error: ${JSON.stringify(message)}`,
+        `💥 [${requestId || '-'}] [${request.method}] ${request.url} - Error: ${JSON.stringify(message)}`,
       );
+      if (process.env.SENTRY_DSN) {
+        Sentry.captureException(exception, {
+          tags: {
+            requestId: requestId || 'none',
+            method: request.method,
+            statusCode: String(status),
+          },
+          extra: {
+            path: request.url,
+          },
+        });
+      }
     }
 
     response.status(status).json({
       statusCode: status,
       message,
+      requestId,
       timestamp: new Date().toISOString(),
       path: request.url,
     });
