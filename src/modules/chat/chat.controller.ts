@@ -25,6 +25,7 @@ import { JwtAuthGuard } from '../iam/guards/jwt-auth.guard.js';
 import { CurrentUser } from '../iam/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../iam/guards/jwt-auth.guard.js';
 import { CreateChannelDto, StartDirectChatDto } from './dto/chat.dto.js';
+import { SecurityAuditService } from '../../common/security/security-audit.service.js';
 
 const uploadDir = resolve(process.cwd(), 'uploads');
 if (!existsSync(uploadDir)) {
@@ -201,9 +202,15 @@ export class ChatController {
         },
       }),
       limits: { fileSize: 100 * 1024 * 1024 },
-      fileFilter: (_req, file, cb) => {
+      fileFilter: (req, file, cb) => {
         const ext = extname(file.originalname).toLowerCase();
         if (!ALLOWED_EXTENSIONS.has(ext) || !ALLOWED_MIME_TYPES.has(file.mimetype)) {
+          SecurityAuditService.recordEvent({
+            type: 'SUSPICIOUS_UPLOAD',
+            ip: req.ip,
+            route: '/api/chat/upload',
+            details: `ext=${ext || 'none'} mime=${file.mimetype}`,
+          });
           cb(new BadRequestException('Unsupported or unsafe file type.'), false);
           return;
         }

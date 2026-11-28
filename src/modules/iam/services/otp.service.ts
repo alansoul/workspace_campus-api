@@ -7,6 +7,7 @@ import {
 import { Redis } from '@upstash/redis';
 import * as crypto from 'crypto';
 import { MailService } from './mail.service.js';
+import { maskEmail } from '../../../common/security/security-audit.service.js';
 
 interface OtpRecord {
   code: string;
@@ -97,9 +98,13 @@ export class OtpService {
       });
     }
 
-    // 2. Audit log for local & staging traceability
+    // 2. Audit log without exposing plaintext OTPs in production
+    const allowPlaintextDevOtp =
+      process.env.NODE_ENV !== 'production' && !process.env.RENDER;
     this.logger.log(
-      `🔑 [AUTH_AUDIT] OTP for ${normalizedEmail} (${purpose || 'AUTH'}): ${otp}`,
+      allowPlaintextDevOtp
+        ? `🔑 [DEV_OTP] OTP for ${maskEmail(normalizedEmail)} (${purpose || 'AUTH'}): ${otp}`
+        : `🔐 [AUTH_AUDIT] OTP issued for ${maskEmail(normalizedEmail)} (${purpose || 'AUTH'})`,
     );
 
     // 3. Dispatch transactional email via MailService
