@@ -239,50 +239,76 @@ export class MailService {
     const subject = `${otp} is your ${orgTitle} verification code`;
     const textContent = `${otp} is your ${orgTitle} verification code. This code expires in 10 minutes.`;
 
+    const attempts: Array<{ name: string; run: () => Promise<boolean> }> = [];
     if (this.brevoApiKey) {
-      return this.sendViaBrevo(recipient, subject, textContent, htmlContent);
+      attempts.push({
+        name: 'Brevo HTTPS',
+        run: () => this.sendViaBrevo(recipient, subject, textContent, htmlContent),
+      });
     }
-
     if (this.gmailWebhookUrl) {
-      return this.sendViaWebhook(recipient, subject, textContent, htmlContent);
+      attempts.push({
+        name: 'Gmail Webhook',
+        run: () => this.sendViaWebhook(recipient, subject, textContent, htmlContent),
+      });
     }
-
     if (this.hasVerifiedResendDomain && this.resend) {
-      return this.sendViaResend(email, recipient, subject, textContent, htmlContent);
+      attempts.push({
+        name: 'Resend HTTPS',
+        run: () => this.sendViaResend(email, recipient, subject, textContent, htmlContent),
+      });
+    }
+    if (this.smtpTransporter) {
+      attempts.push({
+        name: 'SMTP',
+        run: async () => {
+          const info = await this.smtpTransporter!.sendMail({
+            from: this.fromEmail,
+            to: recipient,
+            subject,
+            text: textContent,
+            html: htmlContent,
+          });
+          this.logger.log(
+            `✉️ Email delivered via SMTP to ${maskEmail(recipient)} (Message ID: ${info.messageId})`,
+          );
+          return true;
+        },
+      });
+    }
+    if (this.resend && !this.hasVerifiedResendDomain) {
+      attempts.push({
+        name: 'Resend sandbox',
+        run: () => this.sendViaResend(email, recipient, subject, textContent, htmlContent),
+      });
     }
 
-    if (this.smtpTransporter) {
+    let lastError: unknown = null;
+    for (let i = 0; i < attempts.length; i += 1) {
+      const attempt = attempts[i];
       try {
-        const info = await this.smtpTransporter.sendMail({
-          from: this.fromEmail,
-          to: recipient,
-          subject,
-          text: textContent,
-          html: htmlContent,
-        });
-        this.logger.log(
-          `✉️ Email delivered via SMTP to ${maskEmail(recipient)} (Message ID: ${info.messageId})`,
-        );
-        return true;
+        const ok = await attempt.run();
+        if (ok) return true;
       } catch (err: unknown) {
+        lastError = err;
+        const hasNext = i < attempts.length - 1;
         this.logger.error(
-          `❌ SMTP dispatch failed for ${maskEmail(email)} (Render Free Tier blocks ports 465/587 — configure BREVO_API_KEY, GMAIL_WEBHOOK_URL, or verified Resend EMAIL_FROM):`,
+          `❌ ${attempt.name} dispatch failed for ${maskEmail(email)}${hasNext ? ' — trying next configured mail provider' : ''}:`,
           err,
         );
-        if (this.resend) {
-          this.logger.warn(`↩️ Falling back to Resend HTTPS API for ${maskEmail(email)}...`);
-          return this.sendViaResend(email, recipient, subject, textContent, htmlContent);
-        }
-        if (process.env.NODE_ENV === 'production') {
-          throw err instanceof Error
-            ? err
-            : new Error('SMTP verification email delivery failed');
-        }
-        return false;
       }
     }
 
-    return this.sendViaResend(email, recipient, subject, textContent, htmlContent);
+    if (lastError) {
+      if (process.env.NODE_ENV === 'production' || !(lastError instanceof Error)) {
+        throw lastError instanceof Error
+          ? lastError
+          : new Error('Verification email delivery failed');
+      }
+      throw lastError;
+    }
+
+    return false;
   }
 
   private async sendViaBrevo(

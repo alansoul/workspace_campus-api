@@ -167,4 +167,27 @@ describe('MailService & OtpService OTP delivery', () => {
     expect(ok).toBe(true);
     expect(resendSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('falls back to Resend HTTPS API when Brevo returns 401 unauthorised_ips', async () => {
+    process.env.NODE_ENV = 'production';
+    process.env.BREVO_API_KEY = 'xkeysib-test';
+    process.env.BREVO_FROM_EMAIL = 'northstar.sender@gmail.com';
+    delete process.env.SMTP_HOST;
+    delete process.env.GMAIL_USER;
+    delete process.env.GMAIL_APP_PASSWORD;
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ code: 'unauthorized', message: 'authorised_ips' }), {
+        status: 401,
+      }),
+    );
+
+    const mailService = new MailService();
+    const resendSpy = vi.fn().mockResolvedValue({ data: { id: 'resend-after-brevo' }, error: null });
+    (mailService as any).resend = { emails: { send: resendSpy } };
+
+    const ok = await mailService.sendVerificationOtp('alansoul796@gmail.com', '998877');
+    expect(ok).toBe(true);
+    expect(resendSpy).toHaveBeenCalledTimes(1);
+  });
 });
