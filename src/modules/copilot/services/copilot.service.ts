@@ -193,15 +193,33 @@ ${dbContext}
 
     let completion = '';
     try {
-      completion = await this.executeLlm({
-        provider: userApiKey ? (provider === 'system' ? 'groq' : provider) : 'system',
-        apiKey:
-          userApiKey ||
+      const requestedProvider =
+        provider === 'huggingface' ||
+        provider === 'gemini' ||
+        provider === 'groq' ||
+        provider === 'openai'
+          ? provider
+          : 'system';
+
+      const resolvedKey = userApiKey
+        ? userApiKey
+        : requestedProvider === 'huggingface'
+        ? process.env.HUGGINGFACE_API_KEY || ''
+        : requestedProvider === 'gemini'
+        ? process.env.GEMINI_API_KEY || ''
+        : requestedProvider === 'groq'
+        ? process.env.GROQ_API_KEY || ''
+        : requestedProvider === 'openai'
+        ? process.env.OPENAI_API_KEY || ''
+        : process.env.HUGGINGFACE_API_KEY ||
           process.env.GROQ_API_KEY ||
           process.env.GEMINI_API_KEY ||
-          process.env.HUGGINGFACE_API_KEY ||
           process.env.OPENAI_API_KEY ||
-          '',
+          '';
+
+      completion = await this.executeLlm({
+        provider: requestedProvider,
+        apiKey: resolvedKey,
         systemPrompt,
         userPrompt,
       });
@@ -341,30 +359,53 @@ ${dbContext}
 
     // 3. Hugging Face Serverless / Inference Router
     if (opts.provider === 'huggingface' || key?.startsWith('hf_')) {
-      const res = await fetch('https://router.huggingface.co/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${key}`,
-        },
-        body: JSON.stringify({
-          model: 'meta-llama/Llama-3.2-3B-Instruct',
-          messages: [
-            { role: 'system', content: opts.systemPrompt },
-            { role: 'user', content: opts.userPrompt },
-          ],
-          temperature: 0.2,
-          max_tokens: 800,
-        }),
-      });
+      const hfModels = [
+        'meta-llama/Llama-3.2-3B-Instruct',
+        'Qwen/Qwen2.5-7B-Instruct',
+        'mistralai/Mistral-7B-Instruct-v0.3',
+      ];
+      let lastHfErr: Error | null = null;
 
-      if (!res.ok) {
-        const errData = await res.json().catch(() => null);
-        throw new Error(`HuggingFace Error: ${errData?.error?.message || res.statusText}`);
+      for (const model of hfModels) {
+        try {
+          const res = await fetch('https://router.huggingface.co/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${key}`,
+            },
+            body: JSON.stringify({
+              model,
+              messages: [
+                { role: 'system', content: opts.systemPrompt },
+                { role: 'user', content: opts.userPrompt },
+              ],
+              temperature: 0.2,
+              max_tokens: 800,
+            }),
+          });
+
+          if (!res.ok) {
+            const errData = await res.json().catch(() => null);
+            lastHfErr = new Error(
+              `HuggingFace (${model}): ${errData?.error?.message || res.statusText}`,
+            );
+            continue;
+          }
+
+          const data = await res.json();
+          const generated = data.choices?.[0]?.message?.content;
+          if (generated) return generated;
+        } catch (err: any) {
+          lastHfErr = err instanceof Error ? err : new Error(String(err));
+        }
       }
 
-      const data = await res.json();
-      return data.choices?.[0]?.message?.content || 'No response generated.';
+      if (process.env.GEMINI_API_KEY) {
+        return this.executeGemini(process.env.GEMINI_API_KEY, opts.systemPrompt, opts.userPrompt);
+      }
+
+      throw lastHfErr || new Error('HuggingFace Serverless inference failed');
     }
 
     // 4. Google Gemini API (Default or BYO Key)
