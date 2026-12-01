@@ -1,0 +1,696 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import * as crypto from 'crypto';
+import {
+  ContractStatus,
+  KycStatus,
+  LedgerAccountType,
+  LedgerDirection,
+  MilestoneStatus,
+  OrganizationMemberStatus,
+  OrganizationRole,
+  PaymentOrderStatus,
+  PaymentProviderType,
+  PayoutStatus,
+  RefundStatus,
+  TransferStatus,
+  WebhookProcessingState,
+} from '@prisma/client';
+import { PrismaService } from '../../../prisma.service.js';
+import { toJsonSafe, toMinorBigInt } from '../../../common/utils/bigint-json.util.js';
+import { LedgerPostingInput, LedgerService } from './ledger.service.js';
+import { RazorpayProvider } from '../providers/razorpay.provider.js';
+import { CashfreeProvider } from '../providers/cashfree.provider.js';
+import { isSandboxEnabled, PaymentProvider } from '../providers/payment-provider.interface.js';
+import {
+  CreateFundingOrderDto,
+  RegisterProviderAccountDto,
+  RequestWithdrawalDto,
+} from '../dto/finance.dto.js';
+
+@Injectable()
+export class FinanceService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly ledgerService: LedgerService,
+    private readonly razorpayProvider: RazorpayProvider,
+    private readonly cashfreeProvider: CashfreeProvider,
+  ) {}
+
+  private getProviderAdapter(provider: PaymentProviderType): PaymentProvider {
+    if (provider === PaymentProviderType.RAZORPAY_ROUTE) {
+      return this.razorpayProvider;
+    }
+    return this.cashfreeProvider;
+  }
+
+  private async isOrgManager(orgId: string | null, userId: string): Promise<boolean> {
+    if (!orgId) return false;
+    const member = await this.prisma.organizationMember.findUnique({
+      where: { organizationId_userId: { organizationId: orgId, userId } },
+      select: { role: true, status: true },
+    });
+    return (
+      member !== null &&
+      member.status === OrganizationMemberStatus.ACTIVE &&
+      (member.role === OrganizationRole.OWNER || member.role === OrganizationRole.MANAGER)
+    );
+  }
+
+  /**
+   * Authoritatively creates a gateway funding order using the database-persisted Milestone amount.
+   * Never trusts client-supplied amounts and never marks a milestone FUNDED during order creation.
+   */
+  async createMilestoneFundingOrder(
+    milestoneId: string,
+    clientId: string,
+    dto: CreateFundingOrderDto,
+  ) {
+    const milestone = await this.prisma.milestone.findUnique({
+      where: { id: milestoneId },
+      include: { contract: true },
+    });
+
+    if (!milestone) {
+      throw new NotFoundException('Milestone not found');
+    }
+
+    const isOrgMgr = await this.isOrgManager(milestone.contract.organizationId, clientId);
+    if (milestone.contract.clientId !== clientId && !isOrgMgr) {
+      throw new ForbiddenException('Only the hiring client can fund this milestone.');
+    }
+
+    if (
+      milestone.status !== MilestoneStatus.CREATED &&
+      milestone.status !== MilestoneStatus.FUNDING_PENDING
+    ) {
+      throw new BadRequestException(
+        `Milestone is ${milestone.status} and does not require initial funding.`,
+      );
+    }
+
+    const idempotencyKey =
+      dto.idempotencyKey?.trim() ||
+      `fund:${milestoneId}:${dto.provider}:${crypto.randomUUID()}`;
+
+    const existing = await this.prisma.payment.findUnique({
+      where: { idempotencyKey },
+    });
+    if (existing) {
+      return toJsonSafe(existing);
+    }
+
+    const adapter = this.getProviderAdapter(dto.provider);
+    const order = await adapter.createFundingOrder({
+      amountMinor: milestone.amountMinor,
+      currency: milestone.currency,
+      receipt: `ms_${milestone.id.slice(0, 18)}`,
+      notes: {
+        milestoneId: milestone.id,
+        contractId: milestone.contractId,
+        clientId,
+      },
+    });
+
+    const payment = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.payment.create({
+        data: {
+          milestoneId: milestone.id,
+          clientId,
+          provider: dto.provider,
+          providerOrderId: order.providerOrderId,
+          amountMinor: milestone.amountMinor,
+          currency: milestone.currency,
+          status: PaymentOrderStatus.PENDING,
+          idempotencyKey,
+          isSandbox: order.isSandbox,
+        },
+      });
+
+      await tx.milestone.update({
+        where: { id: milestone.id },
+        data: { status: MilestoneStatus.FUNDING_PENDING },
+      });
+
+      return created;
+    });
+
+    return toJsonSafe({
+      payment,
+      checkout: order.checkoutPayload,
+    });
+  }
+
+  /**
+   * Verifies gateway HMAC signature, deduplicates webhook replays by externalEventId,
+   * captures payment, funds milestone escrow, and writes balanced double-entry ledger rows.
+   */
+  async handleWebhook(
+    provider: PaymentProviderType,
+    rawBody: Buffer | string,
+    signature: string | undefined,
+    headerEventId?: string,
+    timestamp?: string,
+  ) {
+    const adapter = this.getProviderAdapter(provider);
+    const verified = adapter.verifyWebhookSignature(rawBody, signature, timestamp);
+
+    if (!verified) {
+      throw new UnauthorizedException('Invalid payment provider webhook signature');
+    }
+
+    const rawString = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : rawBody;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(rawString) as Record<string, unknown>;
+    } catch {
+      throw new BadRequestException('Malformed JSON webhook payload');
+    }
+
+    const parsed = adapter.parseWebhookEvent(payload, headerEventId);
+    const payloadHash = crypto.createHash('sha256').update(rawBody).digest('hex');
+
+    const existingEvent = await this.prisma.providerWebhookEvent.findUnique({
+      where: { externalEventId: parsed.externalEventId },
+    });
+
+    if (existingEvent && existingEvent.processingState === WebhookProcessingState.PROCESSED) {
+      return {
+        status: 'duplicate_ignored',
+        externalEventId: parsed.externalEventId,
+      };
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      if (parsed.eventType !== 'PAYMENT_CAPTURED' || !parsed.providerOrderId) {
+        await tx.providerWebhookEvent.create({
+          data: {
+            provider,
+            externalEventId: parsed.externalEventId,
+            eventType: parsed.eventType,
+            signatureVerified: true,
+            processingState: WebhookProcessingState.IGNORED,
+            payloadHash,
+            rawPayload: payload as any,
+            processedAt: new Date(),
+          },
+        });
+        return {
+          status: 'ignored',
+          externalEventId: parsed.externalEventId,
+        };
+      }
+
+      const payment = await tx.payment.findUnique({
+        where: { providerOrderId: parsed.providerOrderId },
+      });
+
+      if (!payment) {
+        await tx.providerWebhookEvent.create({
+          data: {
+            provider,
+            externalEventId: parsed.externalEventId,
+            eventType: parsed.eventType,
+            signatureVerified: true,
+            processingState: WebhookProcessingState.IGNORED,
+            payloadHash,
+            errorMessage: 'Referenced provider order does not match any payment record',
+            processedAt: new Date(),
+          },
+        });
+        return {
+          status: 'ignored',
+          externalEventId: parsed.externalEventId,
+        };
+      }
+
+      if (parsed.amountMinor !== undefined && parsed.amountMinor !== payment.amountMinor) {
+        throw new BadRequestException('Captured webhook amount does not match expected milestone amount.');
+      }
+
+      await tx.providerWebhookEvent.create({
+        data: {
+          provider,
+          externalEventId: parsed.externalEventId,
+          eventType: parsed.eventType,
+          signatureVerified: true,
+          processingState: WebhookProcessingState.PROCESSED,
+          payloadHash,
+          rawPayload: payload as any,
+          processedAt: new Date(),
+        },
+      });
+
+      if (payment.status !== PaymentOrderStatus.CAPTURED) {
+        await tx.paymentAttempt.create({
+          data: {
+            paymentId: payment.id,
+            providerPaymentId: parsed.providerPaymentId ?? null,
+            status: 'CAPTURED',
+            method: parsed.method ?? null,
+            rawMeta: parsed.rawMeta as any,
+          },
+        });
+
+        await tx.payment.update({
+          where: { id: payment.id },
+          data: { status: PaymentOrderStatus.CAPTURED },
+        });
+
+        await tx.milestone.update({
+          where: { id: payment.milestoneId },
+          data: { status: MilestoneStatus.FUNDED },
+        });
+
+        await this.ledgerService.recordBalancedTransaction(tx, {
+          idempotencyKey: `payment_capture:${payment.id}`,
+          referenceType: 'PAYMENT',
+          referenceId: payment.id,
+          description: `Escrow funded via ${provider} (${payment.providerOrderId})`,
+          postings: [
+            {
+              accountCode: `ESCROW_ASSET:${payment.currency}`,
+              accountType: LedgerAccountType.ASSET,
+              direction: LedgerDirection.DEBIT,
+              amountMinor: payment.amountMinor,
+              currency: payment.currency,
+            },
+            {
+              accountCode: `ESCROW_LIABILITY:${payment.currency}`,
+              accountType: LedgerAccountType.LIABILITY,
+              direction: LedgerDirection.CREDIT,
+              amountMinor: payment.amountMinor,
+              currency: payment.currency,
+            },
+          ],
+        });
+      }
+
+      return {
+        status: 'processed',
+        externalEventId: parsed.externalEventId,
+        paymentId: payment.id,
+        milestoneId: payment.milestoneId,
+      };
+    });
+  }
+
+  /**
+   * Releases an APPROVED milestone to the freelancer's ledger balance, splits commission,
+   * triggers provider transfer, creates an invoice, and completes contract when all milestones settle.
+   */
+  async releaseMilestoneEscrow(milestoneId: string, clientId: string) {
+    const milestone = await this.prisma.milestone.findUnique({
+      where: { id: milestoneId },
+      include: {
+        contract: true,
+        payments: {
+          where: { status: PaymentOrderStatus.CAPTURED },
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+        },
+      },
+    });
+
+    if (!milestone) {
+      throw new NotFoundException('Milestone not found');
+    }
+
+    const isOrgMgr = await this.isOrgManager(milestone.contract.organizationId, clientId);
+    if (milestone.contract.clientId !== clientId && !isOrgMgr) {
+      throw new ForbiddenException('Only the hiring client can release milestone escrow.');
+    }
+
+    if (milestone.status !== MilestoneStatus.APPROVED) {
+      throw new BadRequestException(
+        `Milestone must be APPROVED before escrow release (current: ${milestone.status}).`,
+      );
+    }
+
+    const payment = milestone.payments[0];
+    if (!payment) {
+      throw new BadRequestException('No captured escrow payment exists for this milestone.');
+    }
+
+    const amountMinor = milestone.amountMinor;
+    const platformFeeMinor =
+      (amountMinor * BigInt(milestone.contract.commissionBps)) / 10000n;
+    const netFreelancerMinor = amountMinor - platformFeeMinor;
+
+    const adapter = this.getProviderAdapter(payment.provider);
+    const linkedAccount = await Promise.resolve(
+      this.prisma.providerAccount?.findMany?.({
+        where: {
+          userId: milestone.contract.freelancerId,
+          provider: payment.provider,
+        },
+        take: 1,
+      }),
+    )
+      .then((rows) => (Array.isArray(rows) && rows.length > 0 ? rows[0] : null))
+      .catch(() => null);
+
+    const transferResult = await adapter.executeTransfer({
+      paymentOrderId: payment.providerOrderId,
+      linkedAccountId: linkedAccount?.externalAccountId ?? milestone.contract.freelancerId,
+      amountMinor: netFreelancerMinor,
+      currency: milestone.currency,
+    });
+
+    const releaseSummary = await this.prisma.$transaction(async (tx) => {
+      await tx.milestone.update({
+        where: { id: milestone.id },
+        data: { status: MilestoneStatus.SETTLED },
+      });
+
+      const transfer = await tx.transfer.create({
+        data: {
+          paymentId: payment.id,
+          providerAccountId: linkedAccount?.id ?? null,
+          providerTransferId: transferResult.providerTransferId,
+          amountMinor: netFreelancerMinor,
+          currency: milestone.currency,
+          status: transferResult.settled
+            ? TransferStatus.SETTLED
+            : TransferStatus.PENDING,
+        },
+      });
+
+      const postings: LedgerPostingInput[] = [
+        {
+          accountCode: `ESCROW_LIABILITY:${milestone.currency}`,
+          accountType: LedgerAccountType.LIABILITY,
+          direction: LedgerDirection.DEBIT,
+          amountMinor,
+          currency: milestone.currency,
+        },
+        {
+          accountCode: `USER_AVAILABLE:${milestone.contract.freelancerId}:${milestone.currency}`,
+          accountType: LedgerAccountType.LIABILITY,
+          ownerUserId: milestone.contract.freelancerId,
+          direction: LedgerDirection.CREDIT,
+          amountMinor: netFreelancerMinor,
+          currency: milestone.currency,
+        },
+      ];
+
+      if (platformFeeMinor > 0n) {
+        postings.push({
+          accountCode: `PLATFORM_FEE_REVENUE:${milestone.currency}`,
+          accountType: LedgerAccountType.REVENUE,
+          direction: LedgerDirection.CREDIT,
+          amountMinor: platformFeeMinor,
+          currency: milestone.currency,
+        });
+      }
+
+      await this.ledgerService.recordBalancedTransaction(tx, {
+        idempotencyKey: `milestone_release:${milestone.id}`,
+        referenceType: 'SETTLEMENT',
+        referenceId: milestone.id,
+        description: `Released milestone ${milestone.title} (${milestone.contract.commissionBps} bps fee)`,
+        postings,
+      });
+
+      const invoice = await tx.invoice.create({
+        data: {
+          contractId: milestone.contractId,
+          paymentId: payment.id,
+          invoiceNumber: `INV-${new Date().getUTCFullYear()}-${crypto
+            .randomBytes(4)
+            .toString('hex')
+            .toUpperCase()}`,
+          subtotalMinor: amountMinor,
+          platformFeeMinor,
+          taxMinor: 0n,
+          totalMinor: amountMinor,
+          currency: milestone.currency,
+        },
+      });
+
+      const remainingOpen = await tx.milestone.count({
+        where: {
+          contractId: milestone.contractId,
+          status: { notIn: [MilestoneStatus.SETTLED, MilestoneStatus.CANCELLED, MilestoneStatus.REFUNDED] },
+        },
+      });
+
+      if (remainingOpen === 0) {
+        await tx.contract.update({
+          where: { id: milestone.contractId },
+          data: { status: ContractStatus.COMPLETED },
+        });
+        await tx.freelancerProfile.updateMany({
+          where: { userId: milestone.contract.freelancerId },
+          data: { completedJobs: { increment: 1 } },
+        });
+        await tx.clientProfile.updateMany({
+          where: { userId: milestone.contract.clientId },
+          data: { totalSpentMinor: { increment: amountMinor } },
+        });
+      }
+
+      return {
+        milestoneId: milestone.id,
+        contractId: milestone.contractId,
+        transferId: transfer.id,
+        invoiceId: invoice.id,
+        grossAmountMinor: amountMinor,
+        platformFeeMinor,
+        netFreelancerMinor,
+      };
+    });
+
+    return toJsonSafe(releaseSummary);
+  }
+
+  /**
+   * Registers a beneficiary payout account for withdrawals (auto-verified only in non-prod sandbox).
+   */
+  async registerProviderAccount(userId: string, dto: RegisterProviderAccountDto) {
+    const existing = await this.prisma.providerAccount.findUnique({
+      where: { externalAccountId: dto.externalAccountId.trim() },
+    });
+    if (existing) {
+      throw new ConflictException('Provider beneficiary account is already registered.');
+    }
+
+    const sandboxAutoVerify =
+      process.env.NODE_ENV !== 'production' && isSandboxEnabled();
+
+    const account = await this.prisma.providerAccount.create({
+      data: {
+        userId,
+        provider: dto.provider,
+        externalAccountId: dto.externalAccountId.trim(),
+        maskedBankLast4: dto.maskedBankLast4?.trim() || '4242',
+        kycStatus: sandboxAutoVerify ? KycStatus.VERIFIED : KycStatus.PENDING,
+        isSandbox: isSandboxEnabled(),
+      },
+    });
+
+    return toJsonSafe(account);
+  }
+
+  /**
+   * Requests a withdrawal strictly bounded by immutable ledger available balance inside a DB transaction.
+   */
+  async requestWithdrawal(userId: string, dto: RequestWithdrawalDto) {
+    const currency = dto.currency ?? 'INR';
+    const requestedMinor = toMinorBigInt(dto.amountMinor, 'amountMinor');
+    if (requestedMinor <= 0n) {
+      throw new BadRequestException('Withdrawal amount must be positive.');
+    }
+
+    const providerAccount = await this.prisma.providerAccount.findUnique({
+      where: { id: dto.providerAccountId },
+    });
+
+    if (!providerAccount || providerAccount.userId !== userId) {
+      throw new NotFoundException('Beneficiary payout account not found.');
+    }
+
+    if (providerAccount.kycStatus !== KycStatus.VERIFIED) {
+      throw new ForbiddenException('Payout account must pass KYC verification before withdrawals.');
+    }
+
+    const payout = await this.prisma.$transaction(async (tx) => {
+      const availableMinor = await this.ledgerService.getCreditMinusDebitBalanceMinor(
+        tx,
+        `USER_AVAILABLE:${userId}:${currency}`,
+      );
+
+      if (availableMinor < requestedMinor) {
+        throw new BadRequestException(
+          `Insufficient available balance (${availableMinor.toString()} minor units available).`,
+        );
+      }
+
+      const adapter = this.getProviderAdapter(providerAccount.provider);
+      const payoutId = crypto.randomUUID();
+      const gatewayResult = await adapter.initiatePayout({
+        payoutId,
+        beneficiaryAccountId: providerAccount.externalAccountId,
+        amountMinor: requestedMinor,
+        currency,
+      });
+
+      const created = await tx.payout.create({
+        data: {
+          id: payoutId,
+          userId,
+          providerAccountId: providerAccount.id,
+          amountMinor: requestedMinor,
+          currency,
+          providerPayoutId: gatewayResult.providerPayoutId,
+          status: gatewayResult.settled ? PayoutStatus.SETTLED : PayoutStatus.PROCESSING,
+        },
+      });
+
+      await this.ledgerService.recordBalancedTransaction(tx, {
+        idempotencyKey: `payout:${created.id}`,
+        referenceType: 'PAYOUT',
+        referenceId: created.id,
+        description: `Withdrawal to ${providerAccount.provider} (*${providerAccount.maskedBankLast4 || '0000'})`,
+        postings: [
+          {
+            accountCode: `USER_AVAILABLE:${userId}:${currency}`,
+            accountType: LedgerAccountType.LIABILITY,
+            ownerUserId: userId,
+            direction: LedgerDirection.DEBIT,
+            amountMinor: requestedMinor,
+            currency,
+          },
+          {
+            accountCode: `USER_WITHDRAWN:${userId}:${currency}`,
+            accountType: LedgerAccountType.ASSET,
+            ownerUserId: userId,
+            direction: LedgerDirection.CREDIT,
+            amountMinor: requestedMinor,
+            currency,
+          },
+        ],
+      });
+
+      return created;
+    });
+
+    return toJsonSafe(payout);
+  }
+
+  /**
+   * Executes an authentic server-signed sandbox webhook capture for localhost development ONLY.
+   * Blocked unconditionally in production or when FINANCE_SANDBOX_MODE=false.
+   */
+  async simulateSandboxCaptureForClient(paymentId: string, clientId: string) {
+    if (process.env.NODE_ENV === 'production' || !isSandboxEnabled()) {
+      throw new ForbiddenException('Sandbox payment simulation is disabled in production.');
+    }
+
+    const payment = await this.prisma.payment.findUnique({
+      where: { id: paymentId },
+    });
+
+    if (!payment || payment.clientId !== clientId || !payment.isSandbox) {
+      throw new NotFoundException('Sandbox payment intent not found.');
+    }
+
+    const eventId = `evt_sandbox_${payment.id}`;
+    if (payment.provider === PaymentProviderType.RAZORPAY_ROUTE) {
+      const secret =
+        process.env.RAZORPAY_WEBHOOK_SECRET || 'dev-sandbox-razorpay-webhook-secret';
+      const body = JSON.stringify({
+        event: 'payment.captured',
+        event_id: eventId,
+        payload: {
+          payment: {
+            entity: {
+              id: `pay_sandbox_${payment.id.slice(0, 8)}`,
+              order_id: payment.providerOrderId,
+              amount: Number(payment.amountMinor),
+              currency: payment.currency,
+              method: 'sandbox_upi',
+            },
+          },
+        },
+      });
+      const sig = crypto.createHmac('sha256', secret).update(body).digest('hex');
+      return this.handleWebhook(PaymentProviderType.RAZORPAY_ROUTE, body, sig, eventId);
+    }
+
+    const secret =
+      process.env.CASHFREE_WEBHOOK_SECRET || 'dev-sandbox-cashfree-webhook-secret';
+    const ts = `${Math.floor(Date.now() / 1000)}`;
+    const body = JSON.stringify({
+      type: 'PAYMENT_SUCCESS_WEBHOOK',
+      event_time: ts,
+      data: {
+        order: { order_id: payment.providerOrderId },
+        payment: {
+          cf_payment_id: `cf_sandbox_${payment.id.slice(0, 8)}`,
+          payment_amount: Number(payment.amountMinor) / 100,
+          payment_group: 'sandbox_upi',
+        },
+      },
+    });
+    const sig = crypto
+      .createHmac('sha256', secret)
+      .update(`${ts}${body}`)
+      .digest('base64');
+    return this.handleWebhook(PaymentProviderType.CASHFREE_EASY_SPLIT, body, sig, eventId, ts);
+  }
+
+  /**
+   * Returns complete ledger-backed balances, payouts, payments, and beneficiary accounts.
+   */
+  async getFinancialOverview(userId: string) {
+    const [balances, payments, payouts, invoices, providerAccounts] = await Promise.all([
+      this.ledgerService.getUserFinancialBalances(userId, 'INR'),
+      this.prisma.payment.findMany({
+        where: {
+          OR: [
+            { clientId: userId },
+            { milestone: { contract: { freelancerId: userId } } },
+          ],
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+        include: {
+          milestone: { select: { id: true, title: true, status: true, contractId: true } },
+        },
+      }),
+      this.prisma.payout.findMany({
+        where: { userId },
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+      }),
+      this.prisma.invoice.findMany({
+        where: {
+          contract: {
+            OR: [{ clientId: userId }, { freelancerId: userId }],
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+      }),
+      this.prisma.providerAccount.findMany({
+        where: { userId },
+        orderBy: { createdAt: 'desc' },
+      }),
+    ]);
+
+    return toJsonSafe({
+      balances,
+      payments,
+      payouts,
+      invoices,
+      providerAccounts,
+    });
+  }
+}
