@@ -30,6 +30,11 @@ import {
   CreateQuestionDto,
   CreateExamDto,
   CreatePracticalDto,
+  CreateAssignmentDto,
+  CreateStudentTaskDto,
+  CreateComplaintDto,
+  CreateFacultyDto,
+  CreateLostFoundDto,
 } from '../dto/university.dto.js';
 import type { Response } from 'express';
 
@@ -902,5 +907,130 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     );
   }
 
-  
+  // 16. Assignments Create & Notes Download Counter
+  @Post('assignments')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.CREATED)
+  createAssignment(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: CreateAssignmentDto,
+  ) {
+    return this.universityService.createAssignment(user.universityId, user.sub, dto);
+  }
+
+  @Post('notes/:id/download')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  incrementNoteDownload(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+  ) {
+    return this.universityService.incrementNoteDownload(id, user.universityId);
+  }
+
+  // 17. Personal Student Tasks
+  @Get('tasks')
+  @UseGuards(JwtAuthGuard)
+  getTasks(@CurrentUser() user: AuthenticatedUser) {
+    return this.universityService.getTasks(user.sub, user.universityId);
+  }
+
+  @Post('tasks')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.CREATED)
+  createTask(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: CreateStudentTaskDto,
+  ) {
+    return this.universityService.createTask(user.sub, user.universityId, dto);
+  }
+
+  @Patch('tasks/:id')
+  @UseGuards(JwtAuthGuard)
+  updateTask(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: { isCompleted?: boolean; title?: string; priority?: string },
+  ) {
+    return this.universityService.updateTask(id, user.sub, body);
+  }
+
+  @Delete('tasks/:id')
+  @UseGuards(JwtAuthGuard)
+  deleteTask(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.universityService.deleteTask(id, user.sub);
+  }
+
+  // 18. Hostel/Mess/Academic Complaints Desk
+  @Get('complaints')
+  @UseGuards(JwtAuthGuard)
+  getComplaints(@CurrentUser() user: AuthenticatedUser) {
+    return this.universityService.getComplaints(user.universityId, user.sub, user.role);
+  }
+
+  @Post('complaints')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.CREATED)
+  createComplaint(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: CreateComplaintDto,
+  ) {
+    return this.universityService.createComplaint(user.universityId, user.sub, dto);
+  }
+
+  @Patch('complaints/:id/status')
+  @UseGuards(JwtAuthGuard)
+  updateComplaintStatus(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: { status: 'PENDING' | 'UNDER_REVIEW' | 'RESOLVED' },
+  ) {
+    return this.universityService.updateComplaintStatus(
+      id,
+      user.universityId,
+      body.status,
+    );
+  }
+
+  // 19. Faculty & Lost/Found Writes
+  @Post('faculty')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.CREATED)
+  createFaculty(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: CreateFacultyDto,
+  ) {
+    return this.universityService.createFaculty(user.universityId, dto);
+  }
+
+  @Post('lost-found')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.CREATED)
+  createLostFound(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: CreateLostFoundDto,
+  ) {
+    return this.universityService.createLostFound(user.universityId, dto);
+  }
+
+  @Patch('lost-found/:id/status')
+  @UseGuards(JwtAuthGuard)
+  updateLostFoundStatus(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: { status: 'Found' | 'Lost' | 'Claimed' },
+  ) {
+    return this.universityService.updateLostFoundStatus(
+      id,
+      user.universityId,
+      body.status,
+    );
+  }
+
+  // 20. Student Academic Overview Summary
+  @Get('summary')
+  @UseGuards(JwtAuthGuard)
+  getStudentSummary(@CurrentUser() user: AuthenticatedUser) {
+    return this.universityService.getStudentSummary(user.universityId, user.sub);
+  }
 }

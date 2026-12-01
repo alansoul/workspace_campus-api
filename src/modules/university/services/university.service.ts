@@ -14,6 +14,11 @@ import {
   RequestUniversityOtpDto,
   CreateNoteDto,
   CreateQuestionDto,
+  CreateAssignmentDto,
+  CreateStudentTaskDto,
+  CreateComplaintDto,
+  CreateFacultyDto,
+  CreateLostFoundDto,
 } from '../dto/university.dto.js';
 
 const BLOCKED_DOMAINS = new Set([
@@ -935,5 +940,272 @@ export class UniversityService {
       throw new NotFoundException('Practical not found in your university workspace.');
     }
     return result;
+  }
+
+  // ==========================================
+  // ASSIGNMENTS CREATE & NOTES DOWNLOAD COUNT
+  // ==========================================
+
+  async createAssignment(universityId: string, authorId: string, dto: CreateAssignmentDto) {
+    if (!universityId) {
+      throw new BadRequestException('Institutional university workspace required.');
+    }
+    return (this.prisma as any).assignment.create({
+      data: {
+        universityId,
+        authorId,
+        title: dto.title.trim(),
+        subject: dto.subject.trim(),
+        dueDate: dto.dueDate.trim(),
+        priority: dto.priority || 'Medium',
+        description: dto.description?.trim() || '',
+        faculty: dto.faculty?.trim() || 'Faculty In-Charge',
+        status: dto.status || 'Not Started',
+      },
+    });
+  }
+
+  async incrementNoteDownload(id: string, universityId: string) {
+    const existing = await this.prisma.note.findFirst({
+      where: { id, universityId },
+    });
+    if (!existing) {
+      throw new NotFoundException('Note not found in your university workspace.');
+    }
+    return this.prisma.note.update({
+      where: { id },
+      data: { downloads: { increment: 1 } },
+      include: { author: { select: { fullName: true } } },
+    });
+  }
+
+  // ==========================================
+  // PERSONAL STUDENT TASKS (STRICTLY USER-SCOPED)
+  // ==========================================
+
+  async getTasks(userId: string, universityId?: string) {
+    return (this.prisma as any).studentTask.findMany({
+      where: {
+        userId,
+        ...(universityId ? { universityId } : {}),
+      },
+      orderBy: [{ isCompleted: 'asc' }, { createdAt: 'desc' }],
+    });
+  }
+
+  async createTask(userId: string, universityId: string, dto: CreateStudentTaskDto) {
+    return (this.prisma as any).studentTask.create({
+      data: {
+        userId,
+        universityId: universityId || 'personal',
+        title: dto.title.trim(),
+        category: dto.category?.trim() || 'Academic',
+        dueDate: dto.dueDate?.trim() || null,
+        priority: dto.priority || 'NORMAL',
+        isCompleted: false,
+      },
+    });
+  }
+
+  async updateTask(
+    id: string,
+    userId: string,
+    patch: { isCompleted?: boolean; title?: string; priority?: string },
+  ) {
+    const existing = await (this.prisma as any).studentTask.findFirst({
+      where: { id, userId },
+    });
+    if (!existing) {
+      throw new NotFoundException('Task not found.');
+    }
+    return (this.prisma as any).studentTask.update({
+      where: { id },
+      data: {
+        ...(patch.isCompleted !== undefined && { isCompleted: Boolean(patch.isCompleted) }),
+        ...(patch.title !== undefined && { title: patch.title.trim() }),
+        ...(patch.priority !== undefined && { priority: patch.priority }),
+      },
+    });
+  }
+
+  async deleteTask(id: string, userId: string) {
+    const result = await (this.prisma as any).studentTask.deleteMany({
+      where: { id, userId },
+    });
+    if (!result?.count) {
+      throw new NotFoundException('Task not found.');
+    }
+    return { deleted: true, id };
+  }
+
+  // ==========================================
+  // CAMPUS COMPLAINTS / HELP DESK
+  // ==========================================
+
+  async getComplaints(universityId: string, userId: string, role?: string) {
+    if (!universityId) return [];
+    const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+    return this.prisma.complaint.findMany({
+      where: isAdmin ? { universityId } : { universityId, authorId: userId },
+      include: { author: { select: { fullName: true, email: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async createComplaint(universityId: string, authorId: string, dto: CreateComplaintDto) {
+    if (!universityId) {
+      throw new BadRequestException('Institutional university workspace required.');
+    }
+    return this.prisma.complaint.create({
+      data: {
+        universityId,
+        authorId,
+        title: dto.title.trim(),
+        description: dto.description.trim(),
+        category: dto.category.trim(),
+      },
+      include: { author: { select: { fullName: true, email: true } } },
+    });
+  }
+
+  async updateComplaintStatus(
+    id: string,
+    universityId: string,
+    status: 'PENDING' | 'UNDER_REVIEW' | 'RESOLVED',
+  ) {
+    const existing = await this.prisma.complaint.findFirst({
+      where: { id, universityId },
+    });
+    if (!existing) {
+      throw new NotFoundException('Complaint not found in your university workspace.');
+    }
+    return this.prisma.complaint.update({
+      where: { id },
+      data: { status },
+      include: { author: { select: { fullName: true, email: true } } },
+    });
+  }
+
+  // ==========================================
+  // FACULTY & LOST-FOUND WRITES + SUMMARY
+  // ==========================================
+
+  async createFaculty(universityId: string, dto: CreateFacultyDto) {
+    if (!universityId) {
+      throw new BadRequestException('Institutional university workspace required.');
+    }
+    return this.prisma.facultyMember.create({
+      data: {
+        universityId,
+        name: dto.name.trim(),
+        department: dto.department.trim(),
+        cabin: dto.cabin?.trim() || 'Main Block',
+        officeHours: dto.officeHours?.trim() || 'By appointment',
+        email: dto.email?.trim() || '',
+      },
+    });
+  }
+
+  async createLostFound(universityId: string, dto: CreateLostFoundDto) {
+    if (!universityId) {
+      throw new BadRequestException('Institutional university workspace required.');
+    }
+    const today = new Date().toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+    });
+    return this.prisma.lostFoundItem.create({
+      data: {
+        universityId,
+        title: dto.title.trim(),
+        location: dto.location.trim(),
+        status: dto.status || 'Found',
+        reportedDate: dto.reportedDate?.trim() || today,
+      },
+    });
+  }
+
+  async updateLostFoundStatus(
+    id: string,
+    universityId: string,
+    status: 'Found' | 'Lost' | 'Claimed',
+  ) {
+    const existing = await this.prisma.lostFoundItem.findFirst({
+      where: { id, universityId },
+    });
+    if (!existing) {
+      throw new NotFoundException('Lost & Found item not found in your university workspace.');
+    }
+    return this.prisma.lostFoundItem.update({
+      where: { id },
+      data: { status },
+    });
+  }
+
+  async getStudentSummary(universityId: string, userId: string) {
+    if (!universityId) {
+      const openTasksCount = await (this.prisma as any).studentTask.count({
+        where: { userId, isCompleted: false },
+      });
+      return {
+        avgAttendance: 100,
+        coursesTracked: 0,
+        pendingAssignments: 0,
+        openTasks: openTasksCount,
+        upcomingExams: 0,
+        pendingPracticals: 0,
+        totalNotices: 0,
+        totalEvents: 0,
+        openComplaints: 0,
+      };
+    }
+
+    const [
+      attendance,
+      assignmentsCount,
+      openTasksCount,
+      examsCount,
+      practicalsPendingCount,
+      noticesCount,
+      eventsCount,
+      openComplaintsCount,
+    ] = await Promise.all([
+      (this.prisma as any).attendanceRecord.findMany({
+        where: { universityId, studentId: userId },
+      }),
+      (this.prisma as any).assignment.count({
+        where: { universityId, status: { not: 'Submitted' } },
+      }),
+      (this.prisma as any).studentTask.count({
+        where: { userId, isCompleted: false },
+      }),
+      (this.prisma as any).exam.count({ where: { universityId } }),
+      (this.prisma as any).practical.count({
+        where: { universityId, completed: false },
+      }),
+      (this.prisma as any).notice.count({ where: { universityId } }),
+      (this.prisma as any).campusEvent.count({ where: { universityId } }),
+      this.prisma.complaint.count({
+        where: { universityId, authorId: userId, status: { not: 'RESOLVED' } },
+      }),
+    ]);
+
+    const attList = Array.isArray(attendance) ? attendance : [];
+    const totalAttended = attList.reduce((acc, r) => acc + (r.attended || 0), 0);
+    const totalClasses = attList.reduce((acc, r) => acc + (r.totalClasses || 0), 0);
+    const avgAttendance =
+      totalClasses > 0 ? Math.round((totalAttended / totalClasses) * 100) : 100;
+
+    return {
+      avgAttendance,
+      coursesTracked: attList.length,
+      pendingAssignments: assignmentsCount,
+      openTasks: openTasksCount,
+      upcomingExams: examsCount,
+      pendingPracticals: practicalsPendingCount,
+      totalNotices: noticesCount,
+      totalEvents: eventsCount,
+      openComplaints: openComplaintsCount,
+    };
   }
 }

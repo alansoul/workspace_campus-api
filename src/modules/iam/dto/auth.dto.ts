@@ -2,11 +2,15 @@
 import {
   IsEmail,
   IsIn,
+  IsInt,
   IsNotEmpty,
+  IsNumber,
   IsOptional,
   IsString,
   Matches,
+  Max,
   MaxLength,
+  Min,
   MinLength,
   IsArray,
   ArrayMaxSize,
@@ -207,4 +211,31 @@ export class UpdateProfileDto {
   @IsUrl({ require_protocol: true })
   @MaxLength(255)
   linkedinUrl?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  branch?: string | null;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(12)
+  semester?: number | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  section?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  rollNumber?: string | null;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(10)
+  cgpa?: number | null;
 }
