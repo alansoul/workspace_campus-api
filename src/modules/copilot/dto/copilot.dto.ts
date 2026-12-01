@@ -16,6 +16,22 @@ export class CopilotQueryOptionsDto {
   @IsOptional()
   @IsString()
   userApiKey?: string;
+
+  @IsOptional()
+  @IsString()
+  writingStyle?: string;
+
+  @IsOptional()
+  @IsString()
+  personality?: string;
+
+  @IsOptional()
+  @IsString()
+  persona?: string;
+
+  @IsOptional()
+  @IsString()
+  attachedContext?: string;
 }
 
 export class QueryCopilotDto {
