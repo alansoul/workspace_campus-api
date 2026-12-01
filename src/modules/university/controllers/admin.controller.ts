@@ -1,6 +1,10 @@
 import {
+  BadRequestException,
+  Body,
   Controller,
   Get,
+  Param,
+  Patch,
   UseGuards,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../../iam/guards/jwt-auth.guard.js';
@@ -18,7 +22,15 @@ export class AdminController {
   @Get('overview')
   @Roles('ADMIN', 'SUPER_ADMIN')
   async getOverview(@CurrentUser() user: AuthenticatedUser) {
-    const [university, studentCount, noteCount, gigCount] = await Promise.all([
+    const [
+      university,
+      studentCount,
+      noteCount,
+      gigCount,
+      noticeCount,
+      eventCount,
+      pendingComplaintsCount,
+    ] = await Promise.all([
       this.prisma.university.findUnique({
         where: { id: user.universityId },
         include: { domains: true },
@@ -32,6 +44,15 @@ export class AdminController {
       this.prisma.gig.count({
         where: { universityId: user.universityId },
       }),
+      (this.prisma as any).notice.count({
+        where: { universityId: user.universityId },
+      }),
+      (this.prisma as any).campusEvent.count({
+        where: { universityId: user.universityId },
+      }),
+      this.prisma.complaint.count({
+        where: { universityId: user.universityId, status: { not: 'RESOLVED' } },
+      }),
     ]);
 
     return {
@@ -40,6 +61,9 @@ export class AdminController {
         totalStudents: studentCount,
         totalNotes: noteCount,
         totalGigs: gigCount,
+        totalNotices: noticeCount,
+        totalEvents: eventCount,
+        pendingComplaints: pendingComplaintsCount,
       },
     };
   }
@@ -55,10 +79,54 @@ export class AdminController {
         email: true,
         role: true,
         status: true,
+        branch: true,
+        semester: true,
         createdAt: true,
       },
       orderBy: { createdAt: 'desc' },
-      take: 50,
+      take: 100,
+    });
+  }
+
+  @Patch('users/:id/status')
+  @Roles('ADMIN', 'SUPER_ADMIN')
+  async updateUserStatus(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: { status: 'ACTIVE' | 'SUSPENDED' },
+  ) {
+    if (!['ACTIVE', 'SUSPENDED'].includes(body.status)) {
+      throw new BadRequestException('Invalid account status.');
+    }
+    const target = await this.prisma.user.findFirst({
+      where: { id, universityId: user.universityId },
+    });
+    if (!target) {
+      throw new BadRequestException('User not found in your university.');
+    }
+    return this.prisma.user.update({
+      where: { id },
+      data: { status: body.status },
+      select: { id: true, fullName: true, email: true, role: true, status: true },
+    });
+  }
+
+  @Patch('complaints/:id/status')
+  @Roles('ADMIN', 'SUPER_ADMIN')
+  async updateComplaintStatus(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: { status: 'PENDING' | 'UNDER_REVIEW' | 'RESOLVED' },
+  ) {
+    const existing = await this.prisma.complaint.findFirst({
+      where: { id, universityId: user.universityId },
+    });
+    if (!existing) {
+      throw new BadRequestException('Complaint not found in your university.');
+    }
+    return this.prisma.complaint.update({
+      where: { id },
+      data: { status: body.status },
     });
   }
 }

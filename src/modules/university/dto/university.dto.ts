@@ -4,6 +4,7 @@ import {
   IsArray,
   IsBoolean,
   IsEmail,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsOptional,
@@ -179,4 +180,129 @@ export class CreatePracticalDto {
   @IsBoolean()
   @IsOptional()
   completed?: boolean;
+}
+
+export class CreateAssignmentDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(180)
+  title!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  subject!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(60)
+  dueDate!: string;
+
+  @IsString()
+  @IsOptional()
+  @IsIn(['High', 'Medium', 'Low'])
+  priority?: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(2000)
+  description?: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(100)
+  faculty?: string;
+
+  @IsString()
+  @IsOptional()
+  @IsIn(['Not Started', 'In Progress', 'Submitted', 'Overdue'])
+  status?: string;
+}
+
+export class CreateStudentTaskDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  title!: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(50)
+  category?: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(60)
+  dueDate?: string;
+
+  @IsString()
+  @IsOptional()
+  @IsIn(['HIGH', 'NORMAL', 'LOW'])
+  priority?: string;
+}
+
+export class CreateComplaintDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(180)
+  title!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(3000)
+  description!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(50)
+  category!: string;
+}
+
+export class CreateFacultyDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  name!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  department!: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(80)
+  cabin?: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(120)
+  officeHours?: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(255)
+  email?: string;
+}
+
+export class CreateLostFoundDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(150)
+  title!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(150)
+  location!: string;
+
+  @IsString()
+  @IsOptional()
+  @IsIn(['Found', 'Lost', 'Claimed'])
+  status?: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(60)
+  reportedDate?: string;
 }

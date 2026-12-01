@@ -845,6 +845,26 @@ export class AuthService {
     ...(dto.linkedinUrl !== undefined && {
       linkedinUrl: dto.linkedinUrl?.trim() || null,
     }),
+
+    ...(dto.branch !== undefined && {
+      branch: dto.branch?.trim() || null,
+    }),
+
+    ...(dto.semester !== undefined && {
+      semester: dto.semester,
+    }),
+
+    ...(dto.section !== undefined && {
+      section: dto.section?.trim() || null,
+    }),
+
+    ...(dto.rollNumber !== undefined && {
+      rollNumber: dto.rollNumber?.trim() || null,
+    }),
+
+    ...(dto.cgpa !== undefined && {
+      cgpa: dto.cgpa,
+    }),
   };
 
   if (Object.keys(data).length === 0) {
