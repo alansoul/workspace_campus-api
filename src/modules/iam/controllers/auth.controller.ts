@@ -2,9 +2,11 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
+  Param,
   Patch,
   Post,
   Query,
@@ -27,6 +29,7 @@ import {
   LinkCampusRequestDto,
   LinkCampusVerifyDto,
   UpdateProfileDto,
+  SwitchWorkspaceModeDto,
 } from '../dto/auth.dto.js';
 import { JwtAuthGuard } from '../guards/jwt-auth.guard.js';
 import {
@@ -465,6 +468,32 @@ export class AuthController {
     });
 
     return safeResult;
+  }
+
+  @Post('switch-mode')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async switchWorkspaceMode(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: SwitchWorkspaceModeDto,
+  ) {
+    return this.authService.switchWorkspaceMode(user.sub, dto);
+  }
+
+  @Get('sessions')
+  @UseGuards(JwtAuthGuard)
+  async listSessions(@CurrentUser() user: AuthenticatedUser) {
+    return this.authService.listUserSessions(user.sub);
+  }
+
+  @Delete('sessions/:sessionId')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async revokeSessionById(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('sessionId') sessionId: string,
+  ) {
+    return this.authService.revokeUserSessionById(user.sub, sessionId);
   }
 }
 

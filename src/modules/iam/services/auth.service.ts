@@ -4,10 +4,11 @@ import {
   ForbiddenException,
   Injectable,
   InternalServerErrorException,
+  NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { Prisma } from '@prisma/client';
+import { OrganizationMemberStatus, Prisma, WorkspaceMode } from '@prisma/client';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../../prisma.service.js';
 import { PasswordService } from './password.service.js';
@@ -20,7 +21,15 @@ import {
   SetPasswordDto,
   ResetPasswordDto,
   UpdateProfileDto,
+  SwitchWorkspaceModeDto,
 } from '../dto/auth.dto.js';
+
+const ADMIN_CAPABLE_ROLES = new Set([
+  'ADMIN',
+  'SUPER_ADMIN',
+  'SUPPORT_OPERATOR',
+  'FINANCE_OPERATOR',
+]);
 
 type UserWithRelations = Prisma.UserGetPayload<{
   include: { university: true; password: true };
@@ -802,6 +811,16 @@ export class AuthService {
 
     // Institution and account information
     role: user.role,
+    activeWorkspaceMode: user.activeWorkspaceMode ?? WorkspaceMode.FREELANCER,
+    activeOrganizationId: user.activeOrganizationId ?? null,
+    isClientEnabled: user.isClientEnabled ?? true,
+    isFreelancerEnabled: user.isFreelancerEnabled ?? true,
+    isTwoFactorEnabled: user.isTwoFactorEnabled ?? false,
+    capabilities: {
+      isClientEnabled: user.isClientEnabled ?? true,
+      isFreelancerEnabled: user.isFreelancerEnabled ?? true,
+      isAdminCapable: ADMIN_CAPABLE_ROLES.has(user.role),
+    },
     universityId: user.universityId,
     universityName: user.university?.name ?? null,
     institutionalEmail: user.institutionalEmail ?? null,
@@ -1200,5 +1219,134 @@ export class AuthService {
       where: { userId },
       data: { isRevoked: true },
     });
+  }
+
+  /**
+   * Switches a single user account between CLIENT, FREELANCER, AGENCY, and verified ADMIN modes.
+   */
+  async switchWorkspaceMode(userId: string, dto: SwitchWorkspaceModeDto) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        role: true,
+        isClientEnabled: true,
+        isFreelancerEnabled: true,
+        activeOrganizationId: true,
+      },
+    });
+
+    if (!user) {
+      throw new UnauthorizedException('User no longer exists.');
+    }
+
+    if (dto.mode === WorkspaceMode.ADMIN && !ADMIN_CAPABLE_ROLES.has(user.role)) {
+      throw new ForbiddenException(
+        'Admin workspace requires verified administrator privileges.',
+      );
+    }
+
+    if (dto.mode === WorkspaceMode.CLIENT && !user.isClientEnabled) {
+      throw new ForbiddenException('Client workspace mode is disabled for this account.');
+    }
+
+    if (dto.mode === WorkspaceMode.FREELANCER && !user.isFreelancerEnabled) {
+      throw new ForbiddenException('Freelancer workspace mode is disabled for this account.');
+    }
+
+    let nextOrganizationId = user.activeOrganizationId ?? null;
+    if (dto.mode === WorkspaceMode.AGENCY) {
+      const targetOrganizationId = dto.organizationId ?? user.activeOrganizationId;
+      if (!targetOrganizationId) {
+        throw new ForbiddenException(
+          'Select an active agency organization before entering Agency workspace.',
+        );
+      }
+
+      const membership = await this.prisma.organizationMember.findFirst({
+        where: {
+          organizationId: targetOrganizationId,
+          userId,
+          status: OrganizationMemberStatus.ACTIVE,
+        },
+        select: { id: true, organizationId: true },
+      });
+
+      if (!membership) {
+        throw new ForbiddenException(
+          'Access denied: you must be an active member of this organization.',
+        );
+      }
+      nextOrganizationId = membership.organizationId;
+    } else if (dto.organizationId !== undefined) {
+      nextOrganizationId = dto.organizationId;
+    }
+
+    const updated = await this.prisma.user.update({
+      where: { id: userId },
+      data: {
+        activeWorkspaceMode: dto.mode,
+        activeOrganizationId: nextOrganizationId,
+      },
+      select: {
+        id: true,
+        activeWorkspaceMode: true,
+        activeOrganizationId: true,
+        isClientEnabled: true,
+        isFreelancerEnabled: true,
+      },
+    });
+
+    return {
+      activeWorkspaceMode: updated.activeWorkspaceMode,
+      activeOrganizationId: updated.activeOrganizationId ?? null,
+      capabilities: {
+        isClientEnabled: updated.isClientEnabled,
+        isFreelancerEnabled: updated.isFreelancerEnabled,
+        isAdminCapable: ADMIN_CAPABLE_ROLES.has(user.role),
+      },
+    };
+  }
+
+  /**
+   * Lists non-sensitive session metadata for security device management.
+   */
+  async listUserSessions(userId: string) {
+    return this.prisma.session.findMany({
+      where: { userId },
+      orderBy: { createdAt: 'desc' },
+      take: 25,
+      select: {
+        id: true,
+        deviceInfo: true,
+        ipAddress: true,
+        isRevoked: true,
+        expiresAt: true,
+        createdAt: true,
+      },
+    });
+  }
+
+  /**
+   * Revokes a single session owned by the authenticated user.
+   */
+  async revokeUserSessionById(userId: string, sessionId: string) {
+    const existing = await this.prisma.session.findUnique({
+      where: { id: sessionId },
+      select: { id: true, userId: true, isRevoked: true },
+    });
+
+    if (!existing || existing.userId !== userId) {
+      throw new NotFoundException('Session not found');
+    }
+
+    if (!existing.isRevoked) {
+      await this.prisma.session.update({
+        where: { id: sessionId },
+        data: { isRevoked: true },
+      });
+    }
+
+    return { revoked: true, sessionId };
   }
 }
