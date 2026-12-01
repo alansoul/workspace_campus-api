@@ -1,91 +1,130 @@
-# Campus API — Autonomous Academic Engine & Institutional Core
+# Campus API (`workspace_campus-api`)
 
-<div align="center">
+**Multi-tenant REST, Socket.IO, LiveKit WebRTC, and AI orchestration backend powering Northstar Campus for global higher-education institutions.**
 
-[![NestJS](https://img.shields.io/badge/NestJS-12.0-E0234E?logo=nestjs&logoColor=white)](https://nestjs.com/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Prisma ORM](https://img.shields.io/badge/Prisma-6.4-2D3748?logo=prisma&logoColor=white)](https://www.prisma.io/)
-[![Neon PostgreSQL](https://img.shields.io/badge/Neon-PostgreSQL_16-00E599?logo=postgresql&logoColor=black)](https://neon.tech/)
-[![Socket.IO](https://img.shields.io/badge/Socket.IO-4.8-black?logo=socket.io&logoColor=white)](https://socket.io/)
-[![LiveKit](https://img.shields.io/badge/LiveKit-WebRTC_SFU-002B49?logo=webrtc&logoColor=white)](https://livekit.io/)
-[![Google Gemini](https://img.shields.io/badge/Google_Gemini-Multimodal_AI-4285F4?logo=google-gemini&logoColor=white)](https://ai.google.dev/)
-[![Vitest](https://img.shields.io/badge/Vitest-E2E_Testing-729B1B?logo=vitest&logoColor=white)](https://vitest.dev/)
-[![Render](https://img.shields.io/badge/Render-Cloud_Host-46E3B7?logo=render&logoColor=black)](https://render.com/)
-
-**The multi-tenant, event-driven academic operating system engineered for higher education.**
-
-*Powers institutional workspace provisioning, master timetables, continuous 75% attendance analytics, laboratory practicals, examination schedules, student freelance escrow, WebRTC SFU signaling, and a zero-knowledge multimodal AI copilot.*
-
-[The Story](#-the-genesis-why-we-built-campus-api) • [Core Pillars](#-architectural-pillars) • [Case Studies](#-engineering-case-studies) • [API Specification](#-rest--real-time-api-specification) • [Local Setup](#-local-setup--development) • [Testing](#-testing-strategy)
-
-</div>
+Built with NestJS 12, TypeScript 6, Prisma 6 (PostgreSQL multi-schema routing across `iam`, `university`, `chat`, and `freelance`), Upstash Redis, and Vitest.
 
 ---
 
-## 📖 The Genesis: Why We Built Campus API
-
-Every college student and faculty member encounters the same structural frustration: **university software is fragmented, outdated, and disconnected from daily academic life.**
-
-### The Problem
-* **Intranet Silos:** Traditional campus portals look like legacy databases from the early 2000s. They crash during course registration, fail on mobile viewports, and force users to manage separate logins for academic records, fee receipts, and LMS assignments.
-* **The WhatsApp Scramble:** Because official portals are painful to navigate, vital university communication collapses into informal WhatsApp and Telegram groups. Critical circulars, lecture room reallocations, and exam datesheets get buried beneath hundreds of unrelated messages.
-* **The 75% Attendance Trap:** In technical institutions worldwide, maintaining a statutory 75% attendance threshold is mandatory to remain eligible for semester examinations. Students track attendances in physical notebooks, discovering discrepancies only after debarment notices are issued.
-* **Context-Blind AI:** Generic AI tools know nothing about an enrolled student's campus reality. They cannot answer whether tomorrow's lab moved to Room 138, who the instructor is, or what specific topics were designated for next week's practical viva.
-
-### The Universal Campus Vision
-**Campus API** was built from day one not as a single-school prototype, but as an **institutional operating platform for any university**. 
-
-Any accredited higher education institution with an official domain (`.edu.in`, `.ac.in`, `.edu`, `.org`) can onboard its campus, verify administrative authority through automated DNS/domain challenges, and provide its faculty and students with an enterprise-grade academic engine.
-
----
-
-## 🏗️ Architectural Pillars
+## Architecture Overview
 
 ```mermaid
 graph TD
-    subgraph ClientLayer ["Client Layer"]
-        Web[Next.js 15 Web Workspace]
-        Mobile[Mobile & Native Shells]
-    end
+  subgraph Clients["Global Client Applications"]
+    Web["campus-web<br/>Next.js 16 + Edge Proxy"]
+    Mobile["campus_mobile<br/>Android APK + Windows EXE + Web"]
+  end
 
-    subgraph GatewayLayer ["NestJS API & Gateway Layer"]
-        MainRouter[API Gateway: /api]
-        AuthModule[IAM & Security Module]
-        UniModule[University Academics Module]
-        ChatGateway[Socket.IO Real-Time Gateway]
-        ChatCtrl[Chat & LiveKit Controller]
-        FreelanceModule[Freelance & Escrow Module]
-        AIModule[AI Multimodal Copilot Proxy]
-    end
+  subgraph Gateway["NestJS 12 API & WebSocket Layer (/api)"]
+    Main["Bootstrap (Helmet + ValidationPipe + ThrottlerGuard 50 req/min)"]
+    IAM["IamModule (/api/auth, /api/iam)"]
+    Uni["UniversityModule (/api/university, /api/admin)"]
+    Chat["ChatModule (/api/chat + Socket.IO Gateway)"]
+    Free["FreelanceModule (/api/freelance)"]
+    AI["AiModule & CopilotModule (/api/ai, /api/copilot)"]
+  end
 
-    subgraph PersistenceLayer ["Persistence & Cloud Infrastructure"]
-        Prisma[Prisma ORM 6]
-        DB[(Neon PostgreSQL Serverless)]
-        Redis[(Upstash Redis Cache & OTP)]
-        Gemini[Google Gemini API]
-        LiveKit[LiveKit WebRTC Cloud]
-        Resend[Resend Email Delivery]
-    end
+  subgraph Persistence["Data & External Cloud Services"]
+    PG[("PostgreSQL 16<br/>Schemas: iam, university, chat, freelance")]
+    Redis[("Upstash Redis<br/>(In-memory dev fallback)")]
+    Mail["Resend / Brevo / Gmail SMTP"]
+    LiveKit["LiveKit Cloud SFU"]
+    LLM["Gemini / Groq / OpenAI / Hugging Face"]
+  end
 
-    Web -->|HTTP / REST| MainRouter
-    Web -->|WebSockets| ChatGateway
-    Mobile -->|HTTP / REST| MainRouter
+  Web -->|"REST / HTTPS"| Main
+  Mobile -->|"REST / HTTPS"| Main
+  Web <-->|"WebSockets"| Chat
+  Mobile <-->|"WebSockets"| Chat
 
-    MainRouter --> AuthModule
-    MainRouter --> UniModule
-    MainRouter --> ChatCtrl
-    MainRouter --> FreelanceModule
-    MainRouter --> AIModule
+  Main --> IAM
+  Main --> Uni
+  Main --> Chat
+  Main --> Free
+  Main --> AI
 
-    AuthModule --> Prisma
-    AuthModule --> Redis
-    AuthModule --> Resend
-    UniModule --> Prisma
-    UniModule --> Gemini
-    ChatCtrl --> Prisma
-    ChatCtrl --> LiveKit
-    ChatGateway --> Prisma
-    FreelanceModule --> Prisma
-    AIModule --> Gemini
+  IAM --> PG
+  IAM --> Redis
+  IAM --> Mail
+  Uni --> PG
+  Chat --> PG
+  Chat --> LiveKit
+  Free --> PG
+  AI --> PG
+  AI --> LLM
+```
 
-    Prisma -->|Multi-Schema Routing| DB
+---
+
+## Core Modules & Capabilities
+
+| Module | Prefix | Key Capabilities |
+| :--- | :--- | :--- |
+| **`IamModule`** | `/api/auth`, `/api/iam` | Global university domain resolution, OTP workflows, Argon2id credentials, Google OAuth2, JWT rotation, `Session` revocation, personal-to-institutional account linking, and academic profile updates |
+| **`UniversityModule`** | `/api/university`, `/api/universities`, `/api/admin` | Multi-tenant domain onboarding, master timetables + AI schedule extraction, 75% attendance analytics, student tasks, assignments, exams, practicals, lecture notes + downloads, Q&A forum, events + RSVPs, faculty directory, lost & found, grievances, Gmail circular sync, and tenant admin moderation |
+| **`ChatModule`** | `/api/chat` + Socket.IO | Persistent group channels & 1-to-1 DMs, online presence sync, soft/hard delete & message edits, validated Multer file uploads, and 4-hour LiveKit WebRTC call tokens |
+| **`FreelanceModule`** | `/api/freelance` | University-scoped project marketplace, proposal bidding (with self-bid prevention), transactional contract award, and client-authorized escrow release ledger (`FUNDS_HELD -> RELEASED`) |
+| **`AiModule` & `CopilotModule`** | `/api/ai`, `/api/copilot` | Context-aware drawer proxy, email PII firewall (`[PROTECTED_EMAIL]`), DB-grounded academic responses, 20-query/day system quota, and BYOK support for Hugging Face, Groq, Gemini, and OpenAI |
+
+---
+
+## Local Development Setup
+
+### Prerequisites
+- Node.js `>= 20.0.0`
+- `pnpm` (`corepack enable`)
+- PostgreSQL 16 (Neon Cloud or local Docker PostgreSQL)
+
+### Run Locally (`http://localhost:4000/api`)
+
+```powershell
+cd campus-api
+Copy-Item .env.example .env
+# Populate DATABASE_URL, DIRECT_URL, and JWT_SECRET in .env
+
+corepack enable
+pnpm install --frozen-lockfile
+pnpm prisma:generate
+pnpm prisma:push
+pnpm seed
+pnpm start:dev
+```
+
+Verify health: `curl http://localhost:4000/api/health`
+
+*(Optional backing services: omit Upstash Redis / email keys locally to use automatic in-memory OTP storage and console OTP logging in non-production environments.)*
+
+### Run with Docker Compose
+
+```powershell
+cd campus-api
+Copy-Item .env.example .env
+docker compose up --build
+```
+
+---
+
+## Verification Commands
+
+```powershell
+pnpm prisma:generate
+pnpm lint          # oxlint src/ test/
+npx tsc --noEmit   # strict TypeScript check
+pnpm test          # Vitest unit/security suite
+pnpm test:e2e      # Vitest E2E configuration
+pnpm build         # nest build
+```
+
+---
+
+## Documentation Hub
+
+- **[Documentation Index](docs/README.md)**
+- **[API Contract & Realtime Reference](docs/api-and-events.md)**
+- **[Database Schema & ERD](docs/architecture/database-erd.md)**
+- **[Local Setup Guide](docs/dev/local-setup.md)**
+- **[Environment Variable Matrix](docs/dev/environment-matrix.md)**
+- **[Testing Strategy](docs/dev/testing-guide.md)**
+- **[Security & Operations](docs/dev/security-and-ops.md)**
+- **[Architecture Decision Records](docs/adr/README.md)**
+- **[File Map](FILE_MAP.md)** · **[Contributing](CONTRIBUTING.md)** · **[Security Policy](SECURITY.md)**

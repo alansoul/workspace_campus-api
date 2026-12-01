@@ -30,3 +30,12 @@ graph TD
     Gmail -->|accountType: INDIVIDUAL| NoUni[universityId: null]
     Campus -->|accountType: INSTITUTIONAL| UniBound[universityId: uni_uuid]
     Unregistered -->|Reject Request| Err[DOMAIN_UNREGISTERED 400]
+```
+
+---
+
+## Global Institutional Isolation Guarantees
+
+1. **Tenant Onboarding (`University` + `UniversityDomain`):** Accredited institutions worldwide claim their institutional domain through automated email OTP challenge (`POST /api/universities/request-otp` -> `/claim`).
+2. **Account Tier Separation:** Individual learners retain access to messaging, peer discovery, and AI Copilot workflows, while university-scoped academic panels enforce valid `universityId` membership.
+3. **Cross-Tenant Query Scoping:** Service methods in `UniversityService`, `AdminController`, and `FreelanceService` explicitly validate `universityId` and `userId` ownership before reading or mutating records.

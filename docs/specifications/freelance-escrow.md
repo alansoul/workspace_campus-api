@@ -94,3 +94,13 @@ enum EscrowStatus {
 
   @@schema("freelance")
 }
+```
+
+---
+
+## Escrow State Lifecycle
+
+1. **Create Gig (`POST /api/freelance/gigs`):** Authenticated university member creates a gig in status `OPEN`.
+2. **Submit Proposal (`POST /api/freelance/gigs/:id/proposals`):** Peers submit a bid (`bidAmount`, `deliveryDays`, `coverLetter`); self-bidding by `clientId` is blocked.
+3. **Accept Proposal (`POST /api/freelance/gigs/:id/proposals/:proposalId/accept`):** Atomically transitions `Gig -> IN_PROGRESS` and creates `EscrowTransaction` (`FUNDS_HELD`) inside a Prisma `$transaction`.
+4. **Release Escrow (`PATCH /api/freelance/escrow/:id/release`):** Strictly authorized for the gig client, transitioning `EscrowTransaction -> RELEASED` and `Gig -> COMPLETED`.

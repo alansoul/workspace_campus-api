@@ -39,3 +39,17 @@ graph TD
     AppModule --> GuardOverride
     GuardOverride --> Supertest
     Supertest --> NeonDB
+```
+
+---
+
+## Local Verification Commands
+
+```powershell
+pnpm prisma:generate
+pnpm lint            # oxlint src/ test/
+npx tsc --noEmit     # strict TypeScript compiler validation
+pnpm test            # Vitest unit & security tests
+pnpm test:e2e        # Vitest integration tests (vitest.config.e2e.ts)
+pnpm build           # Production NestJS build
+```

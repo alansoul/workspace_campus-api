@@ -1,32 +1,11 @@
 erDiagram
-  University ||--o{ UniversityDomain : "owns domains"
-  University ||--o{ User : "enrolls (SetNull)"
-  University ||--o{ Note : "hosts"
-  University ||--o{ Question : "hosts"
-  University ||--o{ Complaint : "tracks"
-  University ||--o{ Gig : "scopes"
-
-  User ||--o| PasswordCredential : "has credentials"
-  User ||--o{ Session : "holds sessions"
-  User ||--o{ Note : "authors"
-  User ||--o{ Question : "asks"
-  User ||--o{ Complaint : "files"
-  User ||--o{ Gig : "posts (ClientGigs)"
-  User ||--o{ Proposal : "submits"
-
-  CampusEvent ||--o{ EventInterest : "tracks RSVPs"
-
-  Channel ||--o{ ChannelMember : "has members"
-  Channel ||--o{ ChatMessage : "contains"
-
-  Gig ||--o{ Proposal : "receives"
-  Gig ||--o| EscrowTransaction : "locks funds"
-
+  %% Schema: iam
   University {
     uuid id PK
     string name
     string shortCode UK
-    UniversityStatus status
+    enum status "PENDING | ACTIVE | SUSPENDED"
+    string verificationKey
     string contactEmail
   }
 
@@ -46,20 +25,36 @@ erDiagram
     string branch
     int batch
     int semester
+    string section
+    string rollNumber
     float cgpa
-    Role role
-    uuid universityId FK
+    enum role "STUDENT | FACULTY | CLUB_HEAD | ADMIN | SUPER_ADMIN"
+    enum status "ACTIVE | SUSPENDED | DEACTIVATED"
+    boolean isEmailVerified
+    uuid universityId FK "onDelete SetNull"
     string institutionalEmail UK
+  }
+
+  PasswordCredential {
+    uuid id PK
+    uuid userId UK,FK "onDelete Cascade"
+    string passwordHash
   }
 
   Session {
     uuid id PK
-    uuid userId FK
+    uuid userId FK "onDelete Cascade"
     string refreshTokenHash UK
     boolean isRevoked
     datetime expiresAt
   }
 
+  University ||--o{ UniversityDomain : owns
+  University ||--o{ User : enrolls
+  User ||--o| PasswordCredential : secures
+  User ||--o{ Session : tracks
+
+  %% Schema: university
   Timetable {
     uuid id PK
     string universityId
@@ -74,6 +69,7 @@ erDiagram
     string subject
     int totalClasses
     int attended
+    int missed
     int attendancePct
     boolean isWarning
     string universityId
@@ -89,6 +85,23 @@ erDiagram
     string universityId
   }
 
+  Practical {
+    uuid id PK
+    string universityId
+    string title
+    string subject
+    boolean completed
+  }
+
+  Exam {
+    uuid id PK
+    string universityId
+    string title
+    string subject
+    string type
+    string dateStr
+  }
+
   Notice {
     uuid id PK
     string title
@@ -100,19 +113,87 @@ erDiagram
   CampusEvent {
     uuid id PK
     string title
+    string category
     string venue
-    string dateTimeStr
     string universityId
+  }
+
+  EventInterest {
+    uuid id PK
+    uuid eventId FK
+    string userId
+  }
+
+  StudentTask {
+    uuid id PK
+    string userId
+    string universityId
+    string title
+    boolean isCompleted
+    string priority
+  }
+
+  FacultyMember {
+    uuid id PK
+    string universityId
+    string name
+    string department
+  }
+
+  LostFoundItem {
+    uuid id PK
+    string universityId
+    string title
+    string location
+    string status
   }
 
   UniversityIntegration {
     uuid id PK
     string userId
+    string universityId
     string provider
     text accessToken
-    text refreshToken
   }
 
+  Note {
+    uuid id PK
+    string title
+    string subject
+    int semester
+    string branch
+    string fileUrl
+    int downloads
+    uuid authorId FK
+    uuid universityId FK
+  }
+
+  Question {
+    uuid id PK
+    string title
+    string subject
+    uuid authorId FK
+    uuid universityId FK
+  }
+
+  Complaint {
+    uuid id PK
+    string title
+    string category
+    enum status "PENDING | UNDER_REVIEW | RESOLVED"
+    uuid authorId FK
+    uuid universityId FK
+  }
+
+  CampusEvent ||--o{ EventInterest : registers
+  University ||--o{ Note : stores
+  University ||--o{ Question : scopes
+  University ||--o{ Complaint : tracks
+  User ||--o{ Note : uploads
+  User ||--o{ Question : asks
+  User ||--o{ Complaint : submits
+
+  %% Schema: chat
   Channel {
     uuid id PK
     string name UK
@@ -120,28 +201,53 @@ erDiagram
     string createdById
   }
 
+  ChannelMember {
+    uuid id PK
+    uuid channelId FK
+    string userId
+    string role
+  }
+
   ChatMessage {
     uuid id PK
-    string content
     uuid channelId FK
     string senderId
+    string content
     string fileUrl
     string fileType
   }
 
+  Channel ||--o{ ChannelMember : includes
+  Channel ||--o{ ChatMessage : contains
+
+  %% Schema: freelance
   Gig {
     uuid id PK
     string title
     int budget
     string category
-    GigStatus status
+    enum status "OPEN | IN_PROGRESS | COMPLETED | CANCELLED"
     uuid clientId FK
     uuid universityId FK
+  }
+
+  Proposal {
+    uuid id PK
+    int bidAmount
+    int deliveryDays
+    uuid gigId FK
+    uuid freelancerId FK
   }
 
   EscrowTransaction {
     uuid id PK
     int amount
-    EscrowStatus status
-    uuid gigId FK
+    enum status "FUNDS_HELD | RELEASED | REFUNDED"
+    uuid gigId UK,FK
   }
+
+  University ||--o{ Gig : scopes
+  User ||--o{ Gig : posts
+  User ||--o{ Proposal : bids
+  Gig ||--o{ Proposal : receives
+  Gig ||--o| EscrowTransaction : locks
