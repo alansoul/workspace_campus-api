@@ -23,6 +23,11 @@ export class CopilotService {
     const provider = dto.options?.provider || 'system';
     const userApiKey = dto.options?.userApiKey?.trim();
     const citationsEnabled = dto.options?.citations ?? true;
+    const writingStyle = dto.options?.writingStyle?.trim() || 'balanced';
+    const personality = dto.options?.personality?.trim() || 'playful';
+    const companionName =
+      dto.options?.persona === 'mochi' ? 'Mochi AI Copilot' : 'Atlas AI Copilot';
+    const attachedContext = dto.options?.attachedContext?.trim();
 
     const steps: AgentStepResult[] = [];
     const citations: string[] = [];
@@ -71,6 +76,11 @@ export class CopilotService {
       role: true,
       universityId: true,
       branch: true,
+      semester: true,
+      section: true,
+      rollNumber: true,
+      cgpa: true,
+      skills: true,
       batch: true,
       university: {
         select: {
@@ -94,71 +104,134 @@ export class CopilotService {
     resultSnippet: domain,
   });
 
-  // 4. Retrieve actual attendance records
+  // 4. Retrieve actual attendance, schedule, coursework, notices & freelance context
   let dbContext = [
     `Name: ${user.fullName}`,
     `Email: ${user.email}`,
     `Role: ${user.role}`,
     `Institution: ${user.university?.name || 'Not assigned'}`,
     `Branch: ${user.branch || 'Not specified'}`,
+    `Semester: ${user.semester ?? 'Not specified'}`,
+    `Section: ${user.section || 'Not specified'}`,
+    `Roll Number: ${user.rollNumber || 'Not specified'}`,
+    `CGPA: ${user.cgpa ?? 'Not specified'}`,
+    `Skills: ${user.skills?.length ? user.skills.join(', ') : 'Not specified'}`,
     `Batch: ${user.batch ?? 'Not specified'}`,
   ].join('\n');
 
-  if (domain === 'ACADEMICS' && user.universityId) {
+  if (attachedContext) {
+    dbContext += `\n\nStudent Attached Context:\n${attachedContext.slice(0, 2000)}`;
+    if (citationsEnabled) {
+      citations.push('User-Attached Workspace Context');
+    }
+  }
+
+  if (user.universityId) {
+    const [attRes, ttRes, asgRes, examRes, noticeRes, taskRes, gigRes] =
+      await Promise.allSettled([
+        this.prisma.attendanceRecord.findMany({
+          where: {
+            studentId: user.id,
+            universityId: user.universityId,
+          },
+          orderBy: { updatedAt: 'desc' },
+          select: {
+            subject: true,
+            totalClasses: true,
+            attended: true,
+            missed: true,
+            attendancePct: true,
+            isWarning: true,
+            statusText: true,
+          },
+        }),
+        this.prisma.timetable.findFirst({
+          where: {
+            universityId: user.universityId,
+            branch: user.branch || 'CSE',
+            semester: user.semester || 1,
+          },
+          select: { roomNo: true, schedule: true },
+        }),
+        this.prisma.assignment.findMany({
+          where: { universityId: user.universityId },
+          take: 8,
+          orderBy: { updatedAt: 'desc' },
+          select: { title: true, subject: true, status: true, priority: true, dueDate: true },
+        }),
+        this.prisma.exam.findMany({
+          where: { universityId: user.universityId },
+          take: 6,
+          orderBy: { createdAt: 'desc' },
+          select: { title: true, subject: true, type: true, dateStr: true, timeStr: true, room: true },
+        }),
+        this.prisma.notice.findMany({
+          where: { universityId: user.universityId },
+          take: 6,
+          orderBy: { createdAt: 'desc' },
+          select: { title: true, category: true, summary: true, isImportant: true, dateStr: true },
+        }),
+        this.prisma.studentTask.findMany({
+          where: { userId: user.id, isCompleted: false },
+          take: 8,
+          orderBy: { updatedAt: 'desc' },
+          select: { title: true, category: true, priority: true, dueDate: true },
+        }),
+        domain === 'FREELANCE'
+          ? this.prisma.gig.findMany({
+              where: { universityId: user.universityId, status: 'OPEN' },
+              take: 6,
+              orderBy: { createdAt: 'desc' },
+              select: { title: true, category: true, budget: true, description: true },
+            })
+          : Promise.resolve([]),
+      ]);
+
     const attendanceRecords =
-      await this.prisma.attendanceRecord.findMany({
-        where: {
-          studentId: user.id,
-          universityId: user.universityId,
-        },
-        orderBy: {
-          updatedAt: 'desc',
-        },
-        select: {
-          subject: true,
-          totalClasses: true,
-          attended: true,
-          missed: true,
-          attendancePct: true,
-          isWarning: true,
-          statusText: true,
-        },
-      });
-
+      attRes.status === 'fulfilled' ? attRes.value : [];
     if (attendanceRecords.length > 0) {
-      const totalClasses = attendanceRecords.reduce(
-        (sum, record) => sum + record.totalClasses,
-        0,
-      );
-
-      const totalAttended = attendanceRecords.reduce(
-        (sum, record) => sum + record.attended,
-        0,
-      );
-
+      const totalClasses = attendanceRecords.reduce((sum, r) => sum + r.totalClasses, 0);
+      const totalAttended = attendanceRecords.reduce((sum, r) => sum + r.attended, 0);
       const overallAttendance =
-        totalClasses > 0
-          ? Math.round((totalAttended / totalClasses) * 100)
-          : null;
+        totalClasses > 0 ? Math.round((totalAttended / totalClasses) * 100) : null;
 
       dbContext += `\n\nVerified Attendance Records:\n${JSON.stringify(
-        {
-          subjects: attendanceRecords,
-          overallAttendance,
-          totalClasses,
-          totalAttended,
-          threshold: 75,
-        },
+        { subjects: attendanceRecords, overallAttendance, totalClasses, totalAttended, threshold: 75 },
         null,
         2,
       )}`;
+      if (citationsEnabled) citations.push('Verified Student Attendance Records');
+    } else if (domain === 'ACADEMICS') {
+      dbContext += '\n\nNo attendance records are currently available for this student.';
+    }
 
-      if (citationsEnabled) {
-        citations.push('Verified Student Attendance Records');
-      }
-    } else {
-      dbContext +=
-        '\n\nNo attendance records are currently available for this student.';
+    if (ttRes.status === 'fulfilled' && ttRes.value) {
+      dbContext += `\n\nTimetable (${user.branch || 'CSE'} Sem ${user.semester || 1}, Room ${ttRes.value.roomNo || 'TBA'}):\n${JSON.stringify(ttRes.value.schedule)}`;
+      if (citationsEnabled) citations.push('Institutional Master Timetable');
+    }
+
+    if (asgRes.status === 'fulfilled' && asgRes.value.length > 0) {
+      dbContext += `\n\nActive Assignments:\n${JSON.stringify(asgRes.value)}`;
+      if (citationsEnabled) citations.push('Course Assignments Registry');
+    }
+
+    if (examRes.status === 'fulfilled' && examRes.value.length > 0) {
+      dbContext += `\n\nScheduled Exams:\n${JSON.stringify(examRes.value)}`;
+      if (citationsEnabled) citations.push('Examination Schedule');
+    }
+
+    if (noticeRes.status === 'fulfilled' && noticeRes.value.length > 0) {
+      dbContext += `\n\nLatest Campus Notices:\n${JSON.stringify(noticeRes.value)}`;
+      if (citationsEnabled) citations.push('Official Campus Notices');
+    }
+
+    if (taskRes.status === 'fulfilled' && taskRes.value.length > 0) {
+      dbContext += `\n\nPending Personal Tasks:\n${JSON.stringify(taskRes.value)}`;
+    }
+
+    if (gigRes.status === 'fulfilled' && gigRes.value.length > 0) {
+      dbContext += `\n\nOpen Freelance Escrow Gigs:\n${JSON.stringify(gigRes.value)}`;
+      if (citationsEnabled) citations.push('Campus Freelance Escrow Board');
     }
   }
 
@@ -169,12 +242,8 @@ export class CopilotService {
     resultSnippet: 'Database context compiled',
   });
 
-
-
-    
-  
   const systemPrompt = `
-You are Northstar Copilot, an intelligent campus assistant.
+You are ${companionName}, Northstar Campus's intelligent university assistant (personality: ${personality}, writing style: ${writingStyle}).
 
 Provide accurate, concise and helpful answers.
 
@@ -185,6 +254,7 @@ Rules:
 - The attendance eligibility threshold supplied in context is 75%.
 - If records are unavailable, clearly explain that.
 - Never confuse general academic guidance with verified student records.
+- Adapt tone subtly to requested writingStyle (${writingStyle}) without sacrificing factual precision.
 
 Verified Context:
 ${dbContext}
