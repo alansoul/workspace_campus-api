@@ -8,6 +8,7 @@ import { OtpService } from './services/otp.service.js';
 import { MailService } from './services/mail.service.js';
 import { TurnstileService } from './services/turnstile.service.js';
 import { JwtAuthGuard } from './guards/jwt-auth.guard.js';
+import { OptionalJwtAuthGuard } from './guards/optional-jwt-auth.guard.js';
 import { RolesGuard } from './guards/roles.guard.js';
 import { GoogleAuthGuard } from './guards/google-auth.guard.js';
 import { GoogleStrategy } from './strategies/google.strategy.js';
@@ -35,11 +36,19 @@ if (!jwtSecret && process.env.NODE_ENV === 'production') {
     MailService,
     TurnstileService,
     JwtAuthGuard,
+    OptionalJwtAuthGuard,
     RolesGuard,
     GoogleAuthGuard,
     GoogleStrategy,
     PrismaService,
   ],
-  exports: [AuthService, MailService, TurnstileService, JwtAuthGuard, RolesGuard],
+  exports: [
+    AuthService,
+    MailService,
+    TurnstileService,
+    JwtAuthGuard,
+    OptionalJwtAuthGuard,
+    RolesGuard,
+  ],
 })
 export class IamModule {}

@@ -4,14 +4,35 @@ import { IamModule } from '../iam/iam.module.js';
 import { FreelanceController } from './controllers/freelance.controller.js';
 import { ProfilesController } from './controllers/profiles.controller.js';
 import { OrganizationsController } from './controllers/organizations.controller.js';
+import { MarketplaceController } from './controllers/marketplace.controller.js';
 import { FreelanceService } from './services/freelance.service.js';
 import { ProfilesService } from './services/profiles.service.js';
 import { OrganizationsService } from './services/organizations.service.js';
+import { MatchingService } from './services/matching.service.js';
+import { MarketplaceService } from './services/marketplace.service.js';
 
 @Module({
   imports: [IamModule],
-  controllers: [FreelanceController, ProfilesController, OrganizationsController],
-  providers: [FreelanceService, ProfilesService, OrganizationsService, PrismaService],
-  exports: [FreelanceService, ProfilesService, OrganizationsService],
+  controllers: [
+    FreelanceController,
+    ProfilesController,
+    OrganizationsController,
+    MarketplaceController,
+  ],
+  providers: [
+    FreelanceService,
+    ProfilesService,
+    OrganizationsService,
+    MatchingService,
+    MarketplaceService,
+    PrismaService,
+  ],
+  exports: [
+    FreelanceService,
+    ProfilesService,
+    OrganizationsService,
+    MatchingService,
+    MarketplaceService,
+  ],
 })
 export class FreelanceModule {}
