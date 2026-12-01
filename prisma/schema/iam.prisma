@@ -15,6 +15,7 @@ model University {
   questions       Question[]
   complaints      Complaint[]
   gigs            Gig[]
+  jobs            Job[]
 
   createdAt       DateTime           @default(now())
   updatedAt       DateTime           @updatedAt
@@ -44,54 +45,203 @@ enum UniversityStatus {
   @@schema("iam")
 }
 
+enum WorkspaceMode {
+  CLIENT
+  FREELANCER
+  AGENCY
+  ADMIN
+
+  @@schema("iam")
+}
+
+enum KycStatus {
+  UNVERIFIED
+  PENDING
+  VERIFIED
+  REJECTED
+
+  @@schema("iam")
+}
+
+enum OrganizationRole {
+  OWNER
+  MANAGER
+  MEMBER
+  FINANCE
+
+  @@schema("iam")
+}
+
+enum OrganizationMemberStatus {
+  INVITED
+  ACTIVE
+  REMOVED
+
+  @@schema("iam")
+}
+
 model User {
-  id              String        @id @default(uuid())
-  email           String        @unique
-  username        String        @unique
-  fullName        String
-  branch          String?
-  batch           Int?
-  rollNumber      String?
-  avatarUrl       String?
+  id                  String        @id @default(uuid())
+  email               String        @unique
+  username            String        @unique
+  fullName            String
+  branch              String?
+  batch               Int?
+  rollNumber          String?
+  avatarUrl           String?
 
-    // Student profile
-  bio         String?  @db.Text
-  phone       String?
-  semester    Int?
-  section     String?
-  cgpa        Float?
-  skills      String[] @default([])
-  githubUrl   String?
-  linkedinUrl String?
-  
-  role            Role          @default(STUDENT)
-  status          AccountStatus @default(ACTIVE)
-  isEmailVerified Boolean       @default(false)
+  // Student & Professional Profile
+  bio                 String?       @db.Text
+  phone               String?
+  semester            Int?
+  section             String?
+  cgpa                Float?
+  skills              String[]      @default([])
+  githubUrl           String?
+  linkedinUrl         String?
 
-  // 🔒 Gmail MCP Token Storage (Crucial for the AI Plugin system)
-  gmailRefreshToken  String?   @db.Text
-  gmailAccessToken   String?   @db.Text
-  gmailConnectedAt   DateTime?
+  role                Role          @default(STUDENT)
+  activeWorkspaceMode WorkspaceMode @default(FREELANCER)
+  isClientEnabled     Boolean       @default(true)
+  isFreelancerEnabled Boolean       @default(true)
+  activeOrganizationId String?
+  isTwoFactorEnabled  Boolean       @default(false)
+
+  status              AccountStatus @default(ACTIVE)
+  isEmailVerified     Boolean       @default(false)
+
+  // Gmail MCP Token Storage
+  gmailRefreshToken   String?       @db.Text
+  gmailAccessToken    String?       @db.Text
+  gmailConnectedAt    DateTime?
 
   universityId        String?
   institutionalEmail  String?       @unique
-  
-  // 🚨 SECURITY FIX: Must be SetNull to prevent cascading deletion of students
+
   university          University?   @relation(fields: [universityId], references: [id], onDelete: SetNull)
 
-  password        PasswordCredential?
-  sessions        Session[]
-  notes           Note[]
-  questions       Question[]
-  complaints      Complaint[]
-  postedGigs      Gig[]         @relation("ClientGigs")
-  proposals       Proposal[]
+  password            PasswordCredential?
+  sessions            Session[]
+  notes               Note[]
+  questions           Question[]
+  complaints          Complaint[]
+  postedGigs          Gig[]         @relation("ClientGigs")
+  proposals           Proposal[]
 
-  createdAt       DateTime      @default(now())
-  updatedAt       DateTime      @updatedAt
+  freelancerProfile   FreelancerProfile?
+  clientProfile       ClientProfile?
+  ownedOrganizations  Organization[]       @relation("OwnedOrganizations")
+  organizationMembers OrganizationMember[]
+  postedJobs          Job[]                @relation("ClientJobs")
+  savedJobs           SavedJob[]
+  clientContracts     Contract[]           @relation("ContractClient")
+  freelancerContracts Contract[]           @relation("ContractFreelancer")
+  submittedDeliverables Deliverable[]
+  assignedTasks       ProjectTask[]
+  timeEntries         TimeEntry[]
+  authoredReviews     Review[]             @relation("ReviewAuthor")
+  receivedReviews     Review[]             @relation("ReviewTarget")
+  openedDisputes      Dispute[]
+  providerAccounts    ProviderAccount[]
+  paymentsMade        Payment[]            @relation("PaymentClient")
+  payouts             Payout[]
+  ledgerAccounts      LedgerAccount[]
+  auditLogs           AuditLog[]
+
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
 
   @@index([universityId])
   @@index([email])
+  @@schema("iam")
+}
+
+model FreelancerProfile {
+  id            String    @id @default(uuid())
+  userId        String    @unique
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  headline      String    @default("")
+  bio           String?   @db.Text
+  hourlyRateMinor Int     @default(0)
+  currency      String    @default("INR")
+  availability  String    @default("AVAILABLE") // FULL_TIME | PART_TIME | UNAVAILABLE | AVAILABLE
+  experienceLevel String  @default("INTERMEDIATE") // ENTRY | INTERMEDIATE | EXPERT
+  languages     String[]  @default(["English"])
+  skills        String[]  @default([])
+  portfolioItems Json?
+  education     Json?
+  workHistory   Json?
+  kycStatus     KycStatus @default(UNVERIFIED)
+  completedJobs Int       @default(0)
+  averageRating Float     @default(0)
+
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@schema("iam")
+}
+
+model ClientProfile {
+  id                String   @id @default(uuid())
+  userId            String   @unique
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  companyName       String   @default("")
+  companyDescription String? @db.Text
+  industry          String?
+  companySize       String?
+  website           String?
+  location          String?
+  isPaymentVerified Boolean  @default(false)
+  totalSpentMinor   BigInt   @default(0)
+  averageRating     Float    @default(0)
+
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@schema("iam")
+}
+
+model Organization {
+  id              String               @id @default(uuid())
+  name            String
+  slug            String               @unique
+  description     String?              @db.Text
+  logoUrl         String?
+  website         String?
+  specializations String[]             @default([])
+  isVerified      Boolean              @default(false)
+  ownerId         String
+  owner           User                 @relation("OwnedOrganizations", fields: [ownerId], references: [id], onDelete: Cascade)
+
+  members         OrganizationMember[]
+  jobs            Job[]
+  proposals       Proposal[]
+  contracts       Contract[]
+  providerAccounts ProviderAccount[]
+
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  @@index([ownerId])
+  @@schema("iam")
+}
+
+model OrganizationMember {
+  id             String                   @id @default(uuid())
+  organizationId String
+  organization   Organization             @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role           OrganizationRole         @default(MEMBER)
+  status         OrganizationMemberStatus @default(ACTIVE)
+  revenueShareBps Int                     @default(0)
+  invitedEmail   String?
+
+  joinedAt       DateTime                 @default(now())
+  updatedAt      DateTime                 @updatedAt
+
+  @@unique([organizationId, userId])
+  @@index([userId])
   @@schema("iam")
 }
 
@@ -101,6 +251,8 @@ enum Role {
   CLUB_HEAD
   ADMIN
   SUPER_ADMIN
+  SUPPORT_OPERATOR
+  FINANCE_OPERATOR
 
   @@schema("iam")
 }
