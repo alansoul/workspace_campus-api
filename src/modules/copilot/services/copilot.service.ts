@@ -1,38 +1,439 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service.js';
-import { QueryCopilotDto, CopilotResponseDto, AgentStepResult } from '../dto/copilot.dto.js';
+import {
+  AgentStepResult,
+  CopilotAttachmentDto,
+  CopilotCitationItem,
+  CopilotHistoryMessageDto,
+  CopilotModelCatalogItem,
+  CopilotResponseDto,
+  CopilotSuggestionItem,
+  QueryCopilotDto,
+} from '../dto/copilot.dto.js';
 
 interface DailyQuotaTracker {
   count: number;
   resetDate: string;
 }
 
+const COPILOT_MODEL_CATALOG: CopilotModelCatalogItem[] = [
+  {
+    id: 'auto',
+    label: 'Northstar Auto Cascade',
+    provider: 'system',
+    badge: 'Smart Route',
+    supportsVision: true,
+    description: 'Automatically routes across server Gemini, Groq & Hugging Face engines.',
+  },
+  {
+    id: 'gemini-2.5-flash',
+    label: 'Gemini 2.5 Flash',
+    provider: 'gemini',
+    badge: 'Vision + Docs',
+    supportsVision: true,
+    description: 'Fast multimodal reasoning for images, PDFs, video frames & code.',
+  },
+  {
+    id: 'gemini-2.5-pro',
+    label: 'Gemini 2.5 Pro',
+    provider: 'gemini',
+    badge: 'Deep Reasoning',
+    supportsVision: true,
+    description: 'High-precision math, algorithms, research & multi-file analysis.',
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash-Lite',
+    provider: 'gemini',
+    badge: 'Low Latency',
+    supportsVision: true,
+    description: 'Ultra-light high-throughput multimodal campus assistant.',
+  },
+  {
+    id: 'gemini-3.8-flash',
+    label: 'Gemini 3.8 Flash',
+    provider: 'gemini',
+    badge: 'Balanced',
+    supportsVision: true,
+    description: 'Fast multimodal assistant tuned for coursework and structured answers.',
+  },
+  {
+    id: 'gemini-2.0-flash',
+    label: 'Gemini 2.0 Flash',
+    provider: 'gemini',
+    badge: 'Stable',
+    supportsVision: true,
+    description: 'Reliable multimodal baseline for rapid classroom & study queries.',
+  },
+  {
+    id: 'llama-3.3-70b-versatile',
+    label: 'Llama 3.3 70B Versatile',
+    provider: 'groq',
+    badge: 'Groq Fast',
+    supportsVision: false,
+    description: 'High-accuracy open model running on ultra-low-latency Groq LPUs.',
+  },
+  {
+    id: 'llama-3.1-8b-instant',
+    label: 'Llama 3.1 8B Instant',
+    provider: 'groq',
+    badge: 'Instant',
+    supportsVision: false,
+    description: 'Sub-second responses for concise bullet breakdowns and flashcards.',
+  },
+  {
+    id: 'deepseek-r1-distill-llama-70b',
+    label: 'DeepSeek R1 Distill 70B',
+    provider: 'groq',
+    badge: 'Reasoning',
+    supportsVision: false,
+    description: 'Step-by-step STEM & coding problem solver on Groq Cloud.',
+  },
+  {
+    id: 'Qwen/Qwen2.5-7B-Instruct',
+    label: 'Qwen 2.5 7B Instruct',
+    provider: 'huggingface',
+    badge: 'Open Weights',
+    supportsVision: false,
+    description: 'Serverless Hugging Face instruction model with multilingual fluency.',
+  },
+  {
+    id: 'meta-llama/Llama-3.2-3B-Instruct',
+    label: 'Llama 3.2 3B Instruct',
+    provider: 'huggingface',
+    badge: 'Lightweight',
+    supportsVision: false,
+    description: 'Compact serverless model for crisp everyday queries.',
+  },
+  {
+    id: 'gpt-4o-mini',
+    label: 'GPT-4o Mini',
+    provider: 'openai',
+    badge: 'Vision + Text',
+    supportsVision: true,
+    description: 'Fast multimodal OpenAI model with image understanding & structured tables.',
+  },
+  {
+    id: 'gpt-4o',
+    label: 'GPT-4o',
+    provider: 'openai',
+    badge: 'Flagship',
+    supportsVision: true,
+    description: 'Flagship OpenAI omni model for synthesis, engineering & vision.',
+  },
+  {
+    id: 'llama3.2',
+    label: 'Ollama Local (Llama 3.2)',
+    provider: 'local',
+    badge: 'Offline',
+    supportsVision: false,
+    description: 'Zero-cloud inference routed through localhost:11434 Ollama runtime.',
+  },
+];
+
 @Injectable()
 export class CopilotService {
   private readonly logger = new Logger(CopilotService.name);
-  private readonly defaultDailyQuota = 20; // 20 free queries per student per day on default campus key
+  private readonly defaultDailyQuota = 20;
   private readonly quotaCache = new Map<string, DailyQuotaTracker>();
 
   constructor(private readonly prisma: PrismaService) {}
 
+  getModelCatalog(): CopilotModelCatalogItem[] {
+    return COPILOT_MODEL_CATALOG;
+  }
+
+  async getDynamicSuggestions(
+    userId: string,
+    opts?: { focus?: string; seed?: string; mode?: string },
+  ): Promise<{ suggestions: CopilotSuggestionItem[]; generatedAt: string; source: string }> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        fullName: true,
+        role: true,
+        universityId: true,
+        branch: true,
+        semester: true,
+        skills: true,
+        university: { select: { name: true } },
+      },
+    });
+
+    if (!user) {
+      throw new BadRequestException('Authenticated user not found.');
+    }
+
+    const seedOffset = this.parseSeedOffset(opts?.seed);
+    const focus = (opts?.focus || '').trim();
+    const candidates: CopilotSuggestionItem[] = [];
+
+    if (user.universityId) {
+      const [attRes, ttRes, asgRes, examRes, noticeRes, taskRes, gigRes, noteRes] =
+        await Promise.allSettled([
+          this.prisma.attendanceRecord.findMany({
+            where: { studentId: user.id, universityId: user.universityId },
+            orderBy: { attendancePct: 'asc' },
+            take: 6,
+            select: { subject: true, attended: true, totalClasses: true, attendancePct: true },
+          }),
+          this.prisma.timetable.findFirst({
+            where: {
+              universityId: user.universityId,
+              branch: user.branch || 'CSE',
+              semester: user.semester || 1,
+            },
+            select: { roomNo: true, schedule: true },
+          }),
+          this.prisma.assignment.findMany({
+            where: { universityId: user.universityId },
+            orderBy: { updatedAt: 'desc' },
+            take: 5,
+            select: { title: true, subject: true, status: true, dueDate: true },
+          }),
+          this.prisma.exam.findMany({
+            where: { universityId: user.universityId },
+            orderBy: { createdAt: 'desc' },
+            take: 4,
+            select: { title: true, subject: true, dateStr: true, type: true },
+          }),
+          this.prisma.notice.findMany({
+            where: { universityId: user.universityId },
+            orderBy: { createdAt: 'desc' },
+            take: 4,
+            select: { title: true, category: true },
+          }),
+          this.prisma.studentTask.findMany({
+            where: { userId: user.id, isCompleted: false },
+            orderBy: { updatedAt: 'desc' },
+            take: 4,
+            select: { title: true, category: true, priority: true },
+          }),
+          this.prisma.gig.findMany({
+            where: { universityId: user.universityId, status: 'OPEN' },
+            orderBy: { createdAt: 'desc' },
+            take: 3,
+            select: { title: true, category: true, budget: true },
+          }),
+          this.prisma.note.findMany({
+            where: { universityId: user.universityId },
+            orderBy: { createdAt: 'desc' },
+            take: 3,
+            select: { title: true, subject: true },
+          }),
+        ]);
+
+      const attendance = attRes.status === 'fulfilled' ? attRes.value : [];
+      if (attendance.length > 0) {
+        const risk = attendance.find((a) => a.attendancePct < 75) || attendance[0];
+        candidates.push({
+          id: `att-${risk.subject}`,
+          text:
+            risk.attendancePct < 75
+              ? `How many consecutive classes do I need in ${risk.subject} (${Math.round(risk.attendancePct)}%) to safely cross 75%?`
+              : `Audit my attendance safety margin across ${risk.subject} (${Math.round(risk.attendancePct)}%) and other courses`,
+          category: 'Attendance',
+          domain: 'ACADEMICS',
+          source: 'telemetry',
+        });
+      }
+
+      if (ttRes.status === 'fulfilled' && ttRes.value) {
+        const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+        const todayName = dayNames[new Date().getDay()];
+        const roomSuffix = ttRes.value.roomNo ? ` in Room ${ttRes.value.roomNo}` : '';
+        candidates.push({
+          id: `tt-${todayName}`,
+          text: `Walk me through ${todayName}'s ${user.branch || 'CSE'} Sem ${user.semester || 1} lectures${roomSuffix}`,
+          category: 'Timetable',
+          domain: 'TIMETABLE',
+          source: 'telemetry',
+        });
+      }
+
+      const assignments = asgRes.status === 'fulfilled' ? asgRes.value : [];
+      if (assignments.length > 0) {
+        const top = assignments[seedOffset % assignments.length];
+        candidates.push({
+          id: `asg-${top.title.slice(0, 16)}`,
+          text: `Create a step-by-step completion plan for "${top.title}"${top.subject ? ` (${top.subject})` : ''}`,
+          category: 'Coursework',
+          domain: 'ACADEMICS',
+          source: 'telemetry',
+        });
+      }
+
+      const exams = examRes.status === 'fulfilled' ? examRes.value : [];
+      if (exams.length > 0) {
+        const nextExam = exams[seedOffset % exams.length];
+        candidates.push({
+          id: `exam-${nextExam.subject}`,
+          text: `Build a high-yield revision checklist for ${nextExam.subject || nextExam.title}${nextExam.dateStr ? ` (${nextExam.dateStr})` : ''}`,
+          category: 'Exams',
+          domain: 'EXAMS',
+          source: 'telemetry',
+        });
+      }
+
+      const notices = noticeRes.status === 'fulfilled' ? noticeRes.value : [];
+      if (notices.length > 0) {
+        const topNotice = notices[seedOffset % notices.length];
+        candidates.push({
+          id: `notice-${topNotice.title.slice(0, 16)}`,
+          text: `Summarize action items from the campus notice "${topNotice.title}"`,
+          category: 'Notices',
+          domain: 'CAMPUS_GENERAL',
+          source: 'telemetry',
+        });
+      }
+
+      const tasks = taskRes.status === 'fulfilled' ? taskRes.value : [];
+      if (tasks.length > 0) {
+        const topTask = tasks[seedOffset % tasks.length];
+        candidates.push({
+          id: `task-${topTask.title.slice(0, 16)}`,
+          text: `Prioritize my open tasks starting with "${topTask.title}"`,
+          category: 'Planner',
+          domain: 'ACADEMICS',
+          source: 'telemetry',
+        });
+      }
+
+      const gigs = gigRes.status === 'fulfilled' ? gigRes.value : [];
+      if (gigs.length > 0) {
+        const gig = gigs[seedOffset % gigs.length];
+        candidates.push({
+          id: `gig-${gig.title.slice(0, 16)}`,
+          text: `Draft a winning milestone proposal for "${gig.title}"${gig.budget ? ` (₹${gig.budget})` : ''}`,
+          category: 'Marketplace',
+          domain: 'FREELANCE',
+          source: 'telemetry',
+        });
+      }
+
+      const notes = noteRes.status === 'fulfilled' ? noteRes.value : [];
+      if (notes.length > 0) {
+        const note = notes[seedOffset % notes.length];
+        candidates.push({
+          id: `note-${note.title.slice(0, 16)}`,
+          text: `Quiz me on key concepts from "${note.title}" (${note.subject})`,
+          category: 'Materials',
+          domain: 'MATERIALS',
+          source: 'telemetry',
+        });
+      }
+    }
+
+    // Attempt live LLM topic generation when requested (`mode=ai`) or when user has few DB rows
+    const serverKey =
+      process.env.GROQ_API_KEY ||
+      process.env.GEMINI_API_KEY ||
+      process.env.HUGGINGFACE_API_KEY ||
+      '';
+    if (serverKey && (opts?.mode === 'ai' || candidates.length < 4)) {
+      const aiPrompts = await this.generateAiSuggestionBatch({
+        branch: user.branch || 'Computer Science',
+        semester: user.semester || 1,
+        role: user.role,
+        skills: user.skills || [],
+        institution: user.university?.name || 'University Workspace',
+        focus,
+        seedOffset,
+      }).catch(() => []);
+
+      for (const item of aiPrompts) {
+        if (!candidates.some((c) => c.text.toLowerCase() === item.text.toLowerCase())) {
+          candidates.push(item);
+        }
+      }
+    }
+
+    // Dynamic skill & role workspace synthesis if still under 4 items (never static boilerplate)
+    const userSkills = user.skills?.length ? user.skills : [user.branch || 'Algorithms', 'System Design', 'Full-Stack Dev'];
+    const dynamicTopics: CopilotSuggestionItem[] = [
+      {
+        id: `ws-skill-${seedOffset}-0`,
+        text: `Explain a tricky real-world edge case in ${userSkills[seedOffset % userSkills.length]} with a visual table`,
+        category: userSkills[seedOffset % userSkills.length],
+        domain: 'CODING',
+        source: 'workspace',
+      },
+      {
+        id: `ws-study-${seedOffset}-1`,
+        text: `Design a 5-day active recall plan for ${user.branch || 'CS'} Sem ${user.semester || 1}`,
+        category: 'Study Plan',
+        domain: 'ACADEMICS',
+        source: 'workspace',
+      },
+      {
+        id: `ws-arch-${seedOffset}-2`,
+        text: `Compare two architectures for my next ${userSkills[(seedOffset + 1) % userSkills.length]} project`,
+        category: 'Architecture',
+        domain: 'CODING',
+        source: 'workspace',
+      },
+      {
+        id: `ws-review-${seedOffset}-3`,
+        text: `Help me turn lecture slides or code notes I upload into concise exam flashcards`,
+        category: 'Multimodal',
+        domain: 'MULTIMODAL',
+        source: 'workspace',
+      },
+    ];
+
+    for (const item of dynamicTopics) {
+      if (candidates.length >= 8) break;
+      candidates.push(item);
+    }
+
+    const rotated =
+      candidates.length > 4
+        ? Array.from({ length: 4 }, (_, idx) => candidates[(idx + seedOffset) % candidates.length])
+        : candidates.slice(0, 4);
+
+    return {
+      suggestions: rotated,
+      generatedAt: new Date().toISOString(),
+      source: candidates.some((c) => c.source === 'telemetry')
+        ? 'live-telemetry'
+        : candidates.some((c) => c.source === 'ai')
+          ? 'ai-synthesized'
+          : 'workspace-context',
+    };
+  }
+
   async processCopilotQuery(
     userId: string,
-    dto: QueryCopilotDto
+    dto: QueryCopilotDto,
   ): Promise<CopilotResponseDto> {
-    const userPrompt = dto.message.trim();
+    const rawText = (dto.message ?? dto.prompt ?? '').trim();
+    const attachments: CopilotAttachmentDto[] = dto.options?.attachments ?? [];
+    if (!rawText && attachments.length === 0) {
+      throw new BadRequestException('Please provide a message or attach a file/media item.');
+    }
+
+    const userPrompt =
+      rawText ||
+      `Analyze the ${attachments.length} attached file(s)/media item(s) and summarize key insights clearly.`;
+
     const provider = dto.options?.provider || 'system';
+    const requestedModel = dto.options?.model?.trim();
     const userApiKey = dto.options?.userApiKey?.trim();
-    const citationsEnabled = dto.options?.citations ?? true;
+    const citationsEnabled =
+      dto.options?.citations ?? dto.options?.includeCitations ?? true;
     const writingStyle = dto.options?.writingStyle?.trim() || 'balanced';
     const personality = dto.options?.personality?.trim() || 'playful';
     const companionName =
       dto.options?.persona === 'mochi' ? 'Mochi AI Copilot' : 'Atlas AI Copilot';
     const attachedContext = dto.options?.attachedContext?.trim();
+    const history: CopilotHistoryMessageDto[] =
+      dto.options?.history ?? dto.history ?? [];
 
     const steps: AgentStepResult[] = [];
-    const citations: string[] = [];
+    const citationDetails: CopilotCitationItem[] = [];
 
-    // 1. Enforce Daily Usage Quota when using the shared system key
+    // 1. Enforce Daily Usage Quota when using shared system key
     if (!userApiKey && provider === 'system') {
       const today = new Date().toISOString().split('T')[0];
       const tracker = this.quotaCache.get(userId) || { count: 0, resetDate: today };
@@ -44,7 +445,7 @@ export class CopilotService {
 
       if (tracker.count >= this.defaultDailyQuota) {
         return {
-          content: `⚠️ **Campus Daily Quota Reached (${this.defaultDailyQuota}/${this.defaultDailyQuota} queries used today)**\n\nTo ensure fair access to campus compute resources, the default free model quota has ended for today.\n\n* **Option 1 (BYOK - Free):** Open the model switcher in the header and paste your free **Groq**, **Hugging Face**, **OpenAI**, or **Google Gemini** API key.\n* **Option 2 (Local / Offline):** Select Local AI to run directly without external servers.`,
+          content: `⚠️ **Campus Daily Quota Reached (${this.defaultDailyQuota}/${this.defaultDailyQuota} queries used today)**\n\nTo ensure fair access across campus, your daily shared-key allowance is complete.\n\n* **Bring Your Own Key (Free):** Switch to **Google Gemini**, **Groq**, **OpenAI**, or **Hugging Face** in the top Model Engine selector.\n* **Local / Offline Mode:** Select **Ollama Local** to run completely on device.`,
           agentSteps: [
             {
               agentName: 'Quota Guardian',
@@ -54,7 +455,11 @@ export class CopilotService {
             },
           ],
           citations: [],
-          suggestedFollowUps: ['Add my own free API key', 'Switch to Local model'],
+          citationDetails: [],
+          suggestedFollowUps: [
+            'How do I add a free Gemini or Groq key?',
+            'How do I run Ollama locally?',
+          ],
           quotaExceeded: true,
           quotaRemaining: 0,
         };
@@ -64,204 +469,310 @@ export class CopilotService {
       this.quotaCache.set(userId, tracker);
     }
 
-    
-  
-  // 2. Fetch authenticated user and institution
-  const user = await this.prisma.user.findUnique({
-    where: { id: userId },
-    select: {
-      id: true,
-      fullName: true,
-      email: true,
-      role: true,
-      universityId: true,
-      branch: true,
-      semester: true,
-      section: true,
-      rollNumber: true,
-      cgpa: true,
-      skills: true,
-      batch: true,
-      university: {
-        select: {
-          name: true,
-        },
+    // 2. Fetch authenticated user and institution
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        fullName: true,
+        email: true,
+        role: true,
+        universityId: true,
+        branch: true,
+        semester: true,
+        section: true,
+        rollNumber: true,
+        cgpa: true,
+        skills: true,
+        batch: true,
+        university: { select: { name: true } },
       },
-    },
-  });
+    });
 
-  if (!user) {
-    throw new Error('Authenticated user not found.');
-  }
-
-  // 3. Classify query domain
-  const domain = this.classifyDomain(userPrompt);
-
-  steps.push({
-    agentName: 'Triage Router',
-    action: `Identified user intent: ${domain}`,
-    status: 'completed',
-    resultSnippet: domain,
-  });
-
-  // 4. Retrieve actual attendance, schedule, coursework, notices & freelance context
-  let dbContext = [
-    `Name: ${user.fullName}`,
-    `Email: ${user.email}`,
-    `Role: ${user.role}`,
-    `Institution: ${user.university?.name || 'Not assigned'}`,
-    `Branch: ${user.branch || 'Not specified'}`,
-    `Semester: ${user.semester ?? 'Not specified'}`,
-    `Section: ${user.section || 'Not specified'}`,
-    `Roll Number: ${user.rollNumber || 'Not specified'}`,
-    `CGPA: ${user.cgpa ?? 'Not specified'}`,
-    `Skills: ${user.skills?.length ? user.skills.join(', ') : 'Not specified'}`,
-    `Batch: ${user.batch ?? 'Not specified'}`,
-  ].join('\n');
-
-  if (attachedContext) {
-    dbContext += `\n\nStudent Attached Context:\n${attachedContext.slice(0, 2000)}`;
-    if (citationsEnabled) {
-      citations.push('User-Attached Workspace Context');
-    }
-  }
-
-  if (user.universityId) {
-    const [attRes, ttRes, asgRes, examRes, noticeRes, taskRes, gigRes] =
-      await Promise.allSettled([
-        this.prisma.attendanceRecord.findMany({
-          where: {
-            studentId: user.id,
-            universityId: user.universityId,
-          },
-          orderBy: { updatedAt: 'desc' },
-          select: {
-            subject: true,
-            totalClasses: true,
-            attended: true,
-            missed: true,
-            attendancePct: true,
-            isWarning: true,
-            statusText: true,
-          },
-        }),
-        this.prisma.timetable.findFirst({
-          where: {
-            universityId: user.universityId,
-            branch: user.branch || 'CSE',
-            semester: user.semester || 1,
-          },
-          select: { roomNo: true, schedule: true },
-        }),
-        this.prisma.assignment.findMany({
-          where: { universityId: user.universityId },
-          take: 8,
-          orderBy: { updatedAt: 'desc' },
-          select: { title: true, subject: true, status: true, priority: true, dueDate: true },
-        }),
-        this.prisma.exam.findMany({
-          where: { universityId: user.universityId },
-          take: 6,
-          orderBy: { createdAt: 'desc' },
-          select: { title: true, subject: true, type: true, dateStr: true, timeStr: true, room: true },
-        }),
-        this.prisma.notice.findMany({
-          where: { universityId: user.universityId },
-          take: 6,
-          orderBy: { createdAt: 'desc' },
-          select: { title: true, category: true, summary: true, isImportant: true, dateStr: true },
-        }),
-        this.prisma.studentTask.findMany({
-          where: { userId: user.id, isCompleted: false },
-          take: 8,
-          orderBy: { updatedAt: 'desc' },
-          select: { title: true, category: true, priority: true, dueDate: true },
-        }),
-        domain === 'FREELANCE'
-          ? this.prisma.gig.findMany({
-              where: { universityId: user.universityId, status: 'OPEN' },
-              take: 6,
-              orderBy: { createdAt: 'desc' },
-              select: { title: true, category: true, budget: true, description: true },
-            })
-          : Promise.resolve([]),
-      ]);
-
-    const attendanceRecords =
-      attRes.status === 'fulfilled' ? attRes.value : [];
-    if (attendanceRecords.length > 0) {
-      const totalClasses = attendanceRecords.reduce((sum, r) => sum + r.totalClasses, 0);
-      const totalAttended = attendanceRecords.reduce((sum, r) => sum + r.attended, 0);
-      const overallAttendance =
-        totalClasses > 0 ? Math.round((totalAttended / totalClasses) * 100) : null;
-
-      dbContext += `\n\nVerified Attendance Records:\n${JSON.stringify(
-        { subjects: attendanceRecords, overallAttendance, totalClasses, totalAttended, threshold: 75 },
-        null,
-        2,
-      )}`;
-      if (citationsEnabled) citations.push('Verified Student Attendance Records');
-    } else if (domain === 'ACADEMICS') {
-      dbContext += '\n\nNo attendance records are currently available for this student.';
+    if (!user) {
+      throw new BadRequestException('Authenticated user not found.');
     }
 
-    if (ttRes.status === 'fulfilled' && ttRes.value) {
-      dbContext += `\n\nTimetable (${user.branch || 'CSE'} Sem ${user.semester || 1}, Room ${ttRes.value.roomNo || 'TBA'}):\n${JSON.stringify(ttRes.value.schedule)}`;
-      if (citationsEnabled) citations.push('Institutional Master Timetable');
+    // 3. Classify query domain
+    const domain = this.classifyDomain(userPrompt, attachments.length > 0);
+    steps.push({
+      agentName: 'Triage Router',
+      action: `Classified intent as ${domain}${attachments.length ? ` (+${attachments.length} attachment${attachments.length > 1 ? 's' : ''})` : ''}`,
+      status: 'completed',
+      resultSnippet: domain,
+    });
+
+    // 4. Build verified workspace context (without leaking irrelevant citations)
+    const contextSections: string[] = [
+      [
+        `Name: ${user.fullName}`,
+        `Role: ${user.role}`,
+        `Institution: ${user.university?.name || 'Independent Workspace'}`,
+        `Branch: ${user.branch || 'Not specified'}`,
+        `Semester: ${user.semester ?? 'Not specified'}`,
+        `Section: ${user.section || 'Not specified'}`,
+        `Roll Number: ${user.rollNumber || 'Not specified'}`,
+        `CGPA: ${user.cgpa ?? 'Not specified'}`,
+        `Skills: ${user.skills?.length ? user.skills.join(', ') : 'Not specified'}`,
+        `Batch: ${user.batch ?? 'Not specified'}`,
+      ].join('\n'),
+    ];
+
+    if (attachedContext) {
+      contextSections.push(`Student Attached Context:\n${attachedContext.slice(0, 3000)}`);
+      if (citationsEnabled && domain !== 'GREETING') {
+        citationDetails.push({
+          id: 'cit-attached-ctx',
+          title: 'Pinned Academic Snapshot',
+          sourceType: 'workspace',
+          summary: attachedContext.slice(0, 140),
+          route: '/academics',
+        });
+      }
     }
 
-    if (asgRes.status === 'fulfilled' && asgRes.value.length > 0) {
-      dbContext += `\n\nActive Assignments:\n${JSON.stringify(asgRes.value)}`;
-      if (citationsEnabled) citations.push('Course Assignments Registry');
+    if (attachments.length > 0) {
+      const attachmentSummary = attachments
+        .map((att, idx) => {
+          const sizeKb = att.size ? `${Math.max(1, Math.round(att.size / 1024))} KB` : 'inline';
+          const textPart = att.extractedText
+            ? `\nExtracted Content:\n${att.extractedText.slice(0, 6000)}`
+            : '';
+          return `Attachment #${idx + 1}: ${att.name} (${att.mimeType}, kind=${att.kind || 'file'}, ${sizeKb})${textPart}`;
+        })
+        .join('\n\n');
+
+      contextSections.push(`Uploaded Media & File Payloads:\n${attachmentSummary}`);
+      if (citationsEnabled) {
+        attachments.forEach((att, idx) => {
+          citationDetails.push({
+            id: `cit-file-${idx}`,
+            title: `Uploaded File: ${att.name}`,
+            sourceType: 'attachment',
+            summary: `${att.mimeType}${att.size ? ` · ${Math.max(1, Math.round(att.size / 1024))} KB` : ''}`,
+          });
+        });
+      }
     }
 
-    if (examRes.status === 'fulfilled' && examRes.value.length > 0) {
-      dbContext += `\n\nScheduled Exams:\n${JSON.stringify(examRes.value)}`;
-      if (citationsEnabled) citations.push('Examination Schedule');
+    if (user.universityId && domain !== 'GREETING') {
+      const wantsAttendance =
+        domain === 'ACADEMICS' || domain === 'CAMPUS_GENERAL' || /\b(attendance|75|bunk|absent|summary|overview)\b/i.test(userPrompt);
+      const wantsTimetable =
+        domain === 'TIMETABLE' || /\b(schedule|timetable|class|lecture|room|today|tomorrow)\b/i.test(userPrompt);
+      const wantsAssignments =
+        domain === 'ACADEMICS' || /\b(assignment|homework|pointer|task|due|practical|lab|c programming)\b/i.test(userPrompt);
+      const wantsExams =
+        domain === 'EXAMS' || domain === 'ACADEMICS' || /\b(exam|midterm|endsem|quiz|test|syllabus|datesheet)\b/i.test(userPrompt);
+      const wantsNotices =
+        domain === 'CAMPUS_GENERAL' || /\b(notice|announcement|circular|event)\b/i.test(userPrompt);
+      const wantsFreelance = domain === 'FREELANCE';
+
+      const [attRes, ttRes, asgRes, examRes, noticeRes, taskRes, gigRes] =
+        await Promise.allSettled([
+          wantsAttendance
+            ? this.prisma.attendanceRecord.findMany({
+                where: { studentId: user.id, universityId: user.universityId },
+                orderBy: { updatedAt: 'desc' },
+                select: {
+                  subject: true,
+                  totalClasses: true,
+                  attended: true,
+                  missed: true,
+                  attendancePct: true,
+                  isWarning: true,
+                  statusText: true,
+                },
+              })
+            : Promise.resolve([]),
+          wantsTimetable
+            ? this.prisma.timetable.findFirst({
+                where: {
+                  universityId: user.universityId,
+                  branch: user.branch || 'CSE',
+                  semester: user.semester || 1,
+                },
+                select: { roomNo: true, schedule: true },
+              })
+            : Promise.resolve(null),
+          wantsAssignments
+            ? this.prisma.assignment.findMany({
+                where: { universityId: user.universityId },
+                take: 8,
+                orderBy: { updatedAt: 'desc' },
+                select: { title: true, subject: true, status: true, priority: true, dueDate: true },
+              })
+            : Promise.resolve([]),
+          wantsExams
+            ? this.prisma.exam.findMany({
+                where: { universityId: user.universityId },
+                take: 6,
+                orderBy: { createdAt: 'desc' },
+                select: { title: true, subject: true, type: true, dateStr: true, timeStr: true, room: true },
+              })
+            : Promise.resolve([]),
+          wantsNotices
+            ? this.prisma.notice.findMany({
+                where: { universityId: user.universityId },
+                take: 6,
+                orderBy: { createdAt: 'desc' },
+                select: { title: true, category: true, summary: true, isImportant: true, dateStr: true },
+              })
+            : Promise.resolve([]),
+          wantsAssignments || wantsAttendance
+            ? this.prisma.studentTask.findMany({
+                where: { userId: user.id, isCompleted: false },
+                take: 8,
+                orderBy: { updatedAt: 'desc' },
+                select: { title: true, category: true, priority: true, dueDate: true },
+              })
+            : Promise.resolve([]),
+          wantsFreelance
+            ? this.prisma.gig.findMany({
+                where: { universityId: user.universityId, status: 'OPEN' },
+                take: 6,
+                orderBy: { createdAt: 'desc' },
+                select: { title: true, category: true, budget: true, description: true },
+              })
+            : Promise.resolve([]),
+        ]);
+
+      const attendanceRecords = attRes.status === 'fulfilled' ? attRes.value : [];
+      if (attendanceRecords.length > 0) {
+        const totalClasses = attendanceRecords.reduce((sum, r) => sum + r.totalClasses, 0);
+        const totalAttended = attendanceRecords.reduce((sum, r) => sum + r.attended, 0);
+        const overallAttendance =
+          totalClasses > 0 ? Math.round((totalAttended / totalClasses) * 100) : null;
+        contextSections.push(
+          `Verified Attendance Records:\n${JSON.stringify(
+            { subjects: attendanceRecords, overallAttendance, totalClasses, totalAttended, threshold: 75 },
+            null,
+            2,
+          )}`,
+        );
+        if (citationsEnabled && wantsAttendance) {
+          citationDetails.push({
+            id: 'cit-attendance',
+            title: 'Verified Student Attendance Records',
+            sourceType: 'attendance',
+            summary: `${attendanceRecords.length} tracked courses (${overallAttendance ?? '--'}% overall)`,
+            route: '/academics?tab=attendance',
+          });
+        }
+      } else if (domain === 'ACADEMICS') {
+        contextSections.push('No attendance records are currently recorded for this student.');
+      }
+
+      if (ttRes.status === 'fulfilled' && ttRes.value) {
+        contextSections.push(
+          `Timetable (${user.branch || 'CSE'} Sem ${user.semester || 1}, Room ${ttRes.value.roomNo || 'TBA'}):\n${JSON.stringify(ttRes.value.schedule)}`,
+        );
+        if (citationsEnabled && wantsTimetable) {
+          citationDetails.push({
+            id: 'cit-timetable',
+            title: 'Institutional Master Timetable',
+            sourceType: 'timetable',
+            summary: `${user.branch || 'CSE'} Sem ${user.semester || 1} · Room ${ttRes.value.roomNo || 'TBA'}`,
+            route: '/academics?tab=timetable',
+          });
+        }
+      }
+
+      if (asgRes.status === 'fulfilled' && asgRes.value.length > 0) {
+        contextSections.push(`Active Assignments:\n${JSON.stringify(asgRes.value)}`);
+        if (citationsEnabled && wantsAssignments) {
+          citationDetails.push({
+            id: 'cit-assignments',
+            title: 'Course Assignments Registry',
+            sourceType: 'assignments',
+            summary: `${asgRes.value.length} active items (${asgRes.value[0].title})`,
+            route: '/academics?tab=assignments',
+          });
+        }
+      }
+
+      if (examRes.status === 'fulfilled' && examRes.value.length > 0) {
+        contextSections.push(`Scheduled Exams:\n${JSON.stringify(examRes.value)}`);
+        if (citationsEnabled && wantsExams) {
+          citationDetails.push({
+            id: 'cit-exams',
+            title: 'Examination Schedule',
+            sourceType: 'exams',
+            summary: `${examRes.value.length} exam entries`,
+            route: '/academics?tab=exams',
+          });
+        }
+      }
+
+      if (noticeRes.status === 'fulfilled' && noticeRes.value.length > 0) {
+        contextSections.push(`Latest Campus Notices:\n${JSON.stringify(noticeRes.value)}`);
+        if (citationsEnabled && wantsNotices) {
+          citationDetails.push({
+            id: 'cit-notices',
+            title: 'Official Campus Notices',
+            sourceType: 'notices',
+            summary: `${noticeRes.value.length} recent notices`,
+            route: '/academics?tab=notices',
+          });
+        }
+      }
+
+      if (taskRes.status === 'fulfilled' && taskRes.value.length > 0) {
+        contextSections.push(`Pending Personal Tasks:\n${JSON.stringify(taskRes.value)}`);
+      }
+
+      if (gigRes.status === 'fulfilled' && gigRes.value.length > 0) {
+        contextSections.push(`Open Freelance Escrow Gigs:\n${JSON.stringify(gigRes.value)}`);
+        if (citationsEnabled && wantsFreelance) {
+          citationDetails.push({
+            id: 'cit-freelance',
+            title: 'Campus Freelance Escrow Board',
+            sourceType: 'freelance',
+            summary: `${gigRes.value.length} open escrow gigs`,
+            route: '/freelance',
+          });
+        }
+      }
     }
 
-    if (noticeRes.status === 'fulfilled' && noticeRes.value.length > 0) {
-      dbContext += `\n\nLatest Campus Notices:\n${JSON.stringify(noticeRes.value)}`;
-      if (citationsEnabled) citations.push('Official Campus Notices');
-    }
+    const dbContext = contextSections.join('\n\n');
+    steps.push({
+      agentName: 'Context Aggregator',
+      action:
+        domain === 'GREETING'
+          ? 'Light conversational mode (skipped unnecessary DB citations)'
+          : 'Compiled verified profile, attachments, and domain records',
+      status: 'completed',
+      resultSnippet: citationDetails.length
+        ? `${citationDetails.length} source${citationDetails.length > 1 ? 's' : ''} grounded`
+        : 'Conversational context ready',
+    });
 
-    if (taskRes.status === 'fulfilled' && taskRes.value.length > 0) {
-      dbContext += `\n\nPending Personal Tasks:\n${JSON.stringify(taskRes.value)}`;
-    }
+    const clarityDirective = this.getClarityDirective(writingStyle);
+    const systemPrompt = `
+You are ${companionName}, an elite university, engineering, and multimodal workspace AI assistant (personality: ${personality}).
 
-    if (gigRes.status === 'fulfilled' && gigRes.value.length > 0) {
-      dbContext += `\n\nOpen Freelance Escrow Gigs:\n${JSON.stringify(gigRes.value)}`;
-      if (citationsEnabled) citations.push('Campus Freelance Escrow Board');
-    }
-  }
+PRESENTATION & CLARITY CONTRACT (${writingStyle}):
+${clarityDirective}
 
-  steps.push({
-    agentName: 'Context Aggregator',
-    action: 'Retrieved authenticated profile and relevant academic records',
-    status: 'completed',
-    resultSnippet: 'Database context compiled',
-  });
+FORMATTING RULES:
+- Always format responses in crisp, readable GitHub-Flavored Markdown (never leave raw unclosed asterisks like *word*).
+- Use structured ## section headings when explaining multi-part topics, bold key takeaways, fenced code blocks with language tags (\`\`\`c, \`\`\`python, \`\`\`tsx), and clean Markdown tables when comparing options, schedules, or trade-offs.
+- Never invent attendance, subjects, exam dates, or institutional facts not present in Verified Context.
+- Calculate attendance accurately from attended/total classes against the 75% threshold.
+- If the user greets you casually ("hi", "hello", "hey"), respond warmly and briefly, offering 2-3 helpful ways you can assist based on their profile—do NOT dump unrequested database reports unless relevant.
+- PRIVACY: Never output raw private email addresses or account credentials.
 
-  const systemPrompt = `
-You are ${companionName}, Northstar Campus's intelligent university assistant (personality: ${personality}, writing style: ${writingStyle}).
-
-Provide accurate, concise and helpful answers.
-
-Rules:
-- Use verified database records for personal academic questions.
-- Never invent attendance, subjects, classes or institutional information.
-- Calculate attendance using actual attended and total class counts.
-- The attendance eligibility threshold supplied in context is 75%.
-- If records are unavailable, clearly explain that.
-- Never confuse general academic guidance with verified student records.
-- Adapt tone subtly to requested writingStyle (${writingStyle}) without sacrificing factual precision.
+DYNAMIC FOLLOW-UPS OUTPUT:
+At the very end of your response, on its own final line, append exactly one JSON array of 3 concise, specific next-step follow-up questions tailored strictly to YOUR answer and the user's topic, prefixed with:
+<<<FOLLOWUPS>>>["question 1", "question 2", "question 3"]
 
 Verified Context:
 ${dbContext}
 `;
 
-
-    let completion = '';
+    let rawCompletion = '';
+    let activeModelUsed = requestedModel || 'auto';
     try {
       const requestedProvider =
         provider === 'huggingface' ||
@@ -274,46 +785,65 @@ ${dbContext}
       const resolvedKey = userApiKey
         ? userApiKey
         : requestedProvider === 'huggingface'
-        ? process.env.HUGGINGFACE_API_KEY || ''
-        : requestedProvider === 'gemini'
-        ? process.env.GEMINI_API_KEY || ''
-        : requestedProvider === 'groq'
-        ? process.env.GROQ_API_KEY || ''
-        : requestedProvider === 'openai'
-        ? process.env.OPENAI_API_KEY || ''
-        : process.env.HUGGINGFACE_API_KEY ||
-          process.env.GROQ_API_KEY ||
-          process.env.GEMINI_API_KEY ||
-          process.env.OPENAI_API_KEY ||
-          '';
+          ? process.env.HUGGINGFACE_API_KEY || ''
+          : requestedProvider === 'gemini'
+            ? process.env.GEMINI_API_KEY || ''
+            : requestedProvider === 'groq'
+              ? process.env.GROQ_API_KEY || ''
+              : requestedProvider === 'openai'
+                ? process.env.OPENAI_API_KEY || ''
+                : process.env.GEMINI_API_KEY ||
+                  process.env.GROQ_API_KEY ||
+                  process.env.HUGGINGFACE_API_KEY ||
+                  process.env.OPENAI_API_KEY ||
+                  '';
 
-      completion = await this.executeLlm({
+      const llmResult = await this.executeLlm({
         provider: requestedProvider,
+        requestedModel,
         apiKey: resolvedKey,
         systemPrompt,
         userPrompt,
+        history,
+        attachments,
       });
-    } catch (err: any) {
-      this.logger.error(`AI execution failed: ${err.message}`);
-      completion = `I encountered an issue connecting to the AI provider (${err.message}). Here is your verified student data from our database:\n\n${dbContext}`;
+      rawCompletion = llmResult.text;
+      activeModelUsed = llmResult.modelUsed;
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.logger.error(`AI execution failed: ${errMsg}`);
+      rawCompletion = `I encountered an issue reaching the AI provider (${errMsg}).\n\nHere is your verified workspace summary:\n\n${dbContext}`;
+      activeModelUsed = 'workspace-fallback';
     }
+
+    const { cleanContent, followUps } = this.extractFollowUps(
+      rawCompletion,
+      userPrompt,
+      domain,
+      attachments,
+    );
+
+    // Redact any accidental email leakage
+    const sanitizedContent = cleanContent.replace(
+      /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/gi,
+      '[PROTECTED_EMAIL]',
+    );
 
     steps.push({
       agentName: 'Mind Synthesizer',
-      action: `Answer generated via ${userApiKey ? 'User BYOK' : 'Campus Default Engine'}`,
+      action: `Answer synthesized via ${activeModelUsed} (${writingStyle})`,
       status: 'completed',
-      resultSnippet: 'Inference complete',
+      resultSnippet: userApiKey ? 'User BYOK' : 'Campus Engine',
     });
 
     return {
-      content: completion,
+      content: sanitizedContent,
       agentSteps: steps,
-      citations,
-      suggestedFollowUps: [
-        'What is my upcoming class today?',
-        'Calculate my attendance safety margin',
-        'Show open student bounties',
-      ],
+      citations: citationDetails.map((c) => c.title),
+      citationDetails,
+      suggestedFollowUps: followUps,
+      activeModel: activeModelUsed,
+      clarityApplied: writingStyle,
       quotaExceeded: false,
       quotaRemaining: userApiKey
         ? 9999
@@ -321,24 +851,280 @@ ${dbContext}
     };
   }
 
-  private classifyDomain(text: string): string {
-    const q = text.toLowerCase();
-    if (q.includes('attendance') || q.includes('bunk') || q.includes('75') || q.includes('absent')) return 'ACADEMICS';
-    if (q.includes('schedule') || q.includes('class') || q.includes('lecture') || q.includes('timetable') || q.includes('room')) return 'TIMETABLE';
-    if (q.includes('gig') || q.includes('freelance') || q.includes('bounty') || q.includes('escrow')) return 'FREELANCE';
+  private getClarityDirective(style: string): string {
+    switch (style) {
+      case 'concise':
+        return 'Be razor-sharp and ultra-concise. Lead with a 1-sentence direct answer followed by 3–5 tight bullet points and a summary table only if comparing values.';
+      case 'academic':
+      case 'deep':
+        return 'Write in a rigorous, structured academic brief: Executive Summary -> Core Concepts / Analysis -> Evidence Table -> Actionable Next Steps.';
+      case 'coding':
+        return 'Engineering-first clarity: state root cause/architecture concisely, provide clean copy-pasteable typed code blocks with language tags, and list edge cases.';
+      case 'tutor':
+      case 'exam':
+        return 'Teach step by step: intuitive mental model -> worked example -> common pitfalls -> quick practice check.';
+      case 'balanced':
+      default:
+        return 'Clear, balanced layout: start with a friendly direct answer, organize complex details with clean headings, scannable bullets, or Markdown tables where helpful.';
+    }
+  }
+
+  private classifyDomain(text: string, hasAttachments = false): string {
+    const q = text.trim().toLowerCase();
+    if (!hasAttachments && /^(hi|hello|hey|yo|hola|namaste|good morning|good afternoon|good evening|hii+)[\s!.,?]*$/i.test(q)) {
+      return 'GREETING';
+    }
+    if (q.includes('attendance') || q.includes('bunk') || q.includes('75') || q.includes('absent')) {
+      return 'ACADEMICS';
+    }
+    if (q.includes('schedule') || q.includes('class') || q.includes('lecture') || q.includes('timetable') || q.includes('room')) {
+      return 'TIMETABLE';
+    }
+    if (q.includes('exam') || q.includes('midterm') || q.includes('datesheet') || q.includes('syllabus') || q.includes('quiz')) {
+      return 'EXAMS';
+    }
+    if (q.includes('gig') || q.includes('freelance') || q.includes('bounty') || q.includes('escrow')) {
+      return 'FREELANCE';
+    }
+    if (/\b(code|debug|typescript|react|flutter|dart|python|c\+\+|pointer|algorithm|sql|api|docker|architecture)\b/i.test(q)) {
+      return 'CODING';
+    }
+    if (hasAttachments) return 'MULTIMODAL';
     return 'CAMPUS_GENERAL';
+  }
+
+  private parseSeedOffset(seed?: string): number {
+    if (!seed) return Math.floor(Date.now() / 1000) % 7;
+    const numeric = Number(seed);
+    if (!Number.isNaN(numeric)) return Math.abs(Math.floor(numeric));
+    let hash = 0;
+    for (let i = 0; i < seed.length; i++) {
+      hash = (hash * 31 + seed.charCodeAt(i)) % 997;
+    }
+    return Math.abs(hash);
+  }
+
+  private extractFollowUps(
+    raw: string,
+    userPrompt: string,
+    domain: string,
+    attachments: CopilotAttachmentDto[],
+  ): { cleanContent: string; followUps: string[] } {
+    const markerIndex = raw.lastIndexOf('<<<FOLLOWUPS>>>');
+    if (markerIndex !== -1) {
+      const contentBefore = raw.slice(0, markerIndex).trim();
+      const jsonPart = raw.slice(markerIndex + '<<<FOLLOWUPS>>>'.length).trim();
+      try {
+        const match = jsonPart.match(/\[[\s\S]*\]/);
+        if (match) {
+          const parsed = JSON.parse(match[0]);
+          if (Array.isArray(parsed)) {
+            const valid = parsed
+              .filter((x): x is string => typeof x === 'string' && x.trim().length > 2)
+              .map((x) => x.trim().slice(0, 90))
+              .slice(0, 3);
+            if (valid.length > 0) {
+              return { cleanContent: contentBefore, followUps: valid };
+            }
+          }
+        }
+      } catch {
+        // Fall back to domain synthesis while still stripping the marker
+      }
+      return {
+        cleanContent: contentBefore,
+        followUps: this.deriveContextualFollowUps(userPrompt, contentBefore, domain, attachments),
+      };
+    }
+
+    return {
+      cleanContent: raw.trim(),
+      followUps: this.deriveContextualFollowUps(userPrompt, raw, domain, attachments),
+    };
+  }
+
+  private deriveContextualFollowUps(
+    userPrompt: string,
+    replyContent: string,
+    domain: string,
+    attachments: CopilotAttachmentDto[],
+  ): string[] {
+    if (attachments.length > 0) {
+      const firstName = attachments[0].name;
+      return [
+        `Summarize key action items from ${firstName}`,
+        `Turn ${firstName} into structured revision notes`,
+        `Spot potential mistakes or improvements in ${firstName}`,
+      ];
+    }
+    if (domain === 'GREETING') {
+      return [
+        'Check my upcoming classes & tasks today',
+        'Review my attendance across enrolled courses',
+        'Help me plan this week’s study priorities',
+      ];
+    }
+    if (domain === 'CODING') {
+      return [
+        'Show edge cases and complexity breakdown',
+        'Convert this into clean modular pseudocode / tests',
+        'Quiz me with 3 interview-style questions on this',
+      ];
+    }
+    if (domain === 'TIMETABLE') {
+      return [
+        'What are my classes for tomorrow?',
+        'Suggest study blocks between today’s gaps',
+        'Link active assignments to today’s lectures',
+      ];
+    }
+    if (domain === 'FREELANCE') {
+      return [
+        'Draft a crisp cover proposal & milestone split',
+        'Estimate fair pricing and delivery timeline',
+        'Highlight technical risks for this gig',
+      ];
+    }
+    const topicHint = userPrompt.replace(/[^\w\s-]/g, ' ').trim().split(/\s+/).slice(0, 5).join(' ');
+    const label = topicHint.length >= 3 ? `"${topicHint}"` : 'this topic';
+    if (replyContent.includes('```')) {
+      return [
+        `Walk through ${label} step by step`,
+        `Add unit tests or error handling for ${label}`,
+        `Compare alternative approaches for ${label}`,
+      ];
+    }
+    return [
+      `Break ${label} into a comparison table`,
+      `Give me a concise 60-second revision sheet on ${label}`,
+      `Test my understanding with 3 quick questions`,
+    ];
+  }
+
+  private async generateAiSuggestionBatch(ctx: {
+    branch: string;
+    semester: number;
+    role: string;
+    skills: string[];
+    institution: string;
+    focus: string;
+    seedOffset: number;
+  }): Promise<CopilotSuggestionItem[]> {
+    const prompt = `Generate 4 diverse, concise, practical starter prompts (max 85 chars each) for a university workspace assistant user.
+Profile: role=${ctx.role}, branch=${ctx.branch}, semester=${ctx.semester}, institution=${ctx.institution}, skills=${ctx.skills.join(', ') || 'Software Engineering'}, focus=${ctx.focus || 'general productivity'}, variationSeed=${ctx.seedOffset}.
+Return ONLY a valid JSON array of objects with keys: text, category, domain. Domain must be one of ACADEMICS, TIMETABLE, CODING, EXAMS, FREELANCE, CAMPUS_GENERAL.`;
+
+    const key =
+      process.env.GROQ_API_KEY ||
+      process.env.GEMINI_API_KEY ||
+      process.env.HUGGINGFACE_API_KEY ||
+      '';
+    if (!key) return [];
+
+    let text = '';
+    if (process.env.GROQ_API_KEY) {
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+        },
+        body: JSON.stringify({
+          model: 'llama-3.1-8b-instant',
+          messages: [{ role: 'user', content: prompt }],
+          temperature: 0.75,
+          max_tokens: 320,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        text = data.choices?.[0]?.message?.content || '';
+      }
+    } else if (process.env.GEMINI_API_KEY) {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: { temperature: 0.75, maxOutputTokens: 320 },
+          }),
+        },
+      );
+      if (res.ok) {
+        const data = await res.json();
+        text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      }
+    }
+
+    const match = text.match(/\[[\s\S]*\]/);
+    if (!match) return [];
+    const parsed = JSON.parse(match[0]);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x) => x && typeof x.text === 'string' && x.text.trim().length > 6)
+      .slice(0, 4)
+      .map((x, idx) => ({
+        id: `ai-sug-${ctx.seedOffset}-${idx}`,
+        text: String(x.text).trim().slice(0, 96),
+        category: String(x.category || 'Smart Prompt').slice(0, 24),
+        domain: String(x.domain || 'CAMPUS_GENERAL').slice(0, 24),
+        source: 'ai' as const,
+      }));
   }
 
   private async executeLlm(opts: {
     provider: string;
+    requestedModel?: string;
     apiKey: string;
     systemPrompt: string;
     userPrompt: string;
-  }): Promise<string> {
+    history?: CopilotHistoryMessageDto[];
+    attachments?: CopilotAttachmentDto[];
+  }): Promise<{ text: string; modelUsed: string }> {
     const key = opts.apiKey?.trim();
+    const hasBinaryMedia = (opts.attachments || []).some(
+      (a) =>
+        Boolean(a.dataUrlOrBase64) &&
+        (a.mimeType.startsWith('image/') ||
+          a.mimeType === 'application/pdf' ||
+          a.mimeType.startsWith('audio/') ||
+          a.mimeType.startsWith('video/')),
+    );
 
-    // 1. OpenAI / ChatGPT (BYO Key starting with sk- or provider === 'openai')
+    const historyMessages = (opts.history || [])
+      .slice(-8)
+      .filter((m) => m.content?.trim())
+      .map((m) => ({
+        role: m.role === 'model' || m.role === 'assistant' ? 'assistant' : 'user',
+        content: m.content.trim(),
+      }));
+
+    // 1. OpenAI
     if (opts.provider === 'openai' || key?.startsWith('sk-')) {
+      const model =
+        opts.requestedModel && (opts.requestedModel.startsWith('gpt-') || opts.requestedModel.startsWith('o'))
+          ? opts.requestedModel
+          : 'gpt-4o-mini';
+
+      const imageParts = (opts.attachments || [])
+        .filter((a) => a.mimeType.startsWith('image/') && a.dataUrlOrBase64)
+        .slice(0, 4)
+        .map((a) => ({
+          type: 'image_url',
+          image_url: {
+            url: a.dataUrlOrBase64!.startsWith('data:')
+              ? a.dataUrlOrBase64!
+              : `data:${a.mimeType};base64,${a.dataUrlOrBase64}`,
+          },
+        }));
+
+      const userContent =
+        imageParts.length > 0
+          ? [{ type: 'text', text: opts.userPrompt }, ...imageParts]
+          : opts.userPrompt;
+
       const res = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
         headers: {
@@ -346,13 +1132,14 @@ ${dbContext}
           Authorization: `Bearer ${key}`,
         },
         body: JSON.stringify({
-          model: 'gpt-4o-mini',
+          model,
           messages: [
             { role: 'system', content: opts.systemPrompt },
-            { role: 'user', content: opts.userPrompt },
+            ...historyMessages,
+            { role: 'user', content: userContent },
           ],
           temperature: 0.3,
-          max_tokens: 800,
+          max_tokens: 1400,
         }),
       });
 
@@ -362,20 +1149,45 @@ ${dbContext}
       }
 
       const data = await res.json();
-      return data.choices?.[0]?.message?.content || 'No response generated.';
+      return {
+        text: data.choices?.[0]?.message?.content || 'No response generated.',
+        modelUsed: model,
+      };
     }
 
-    // 2. Groq Cloud (Tries active models sequentially)
-    if (opts.provider === 'groq' || (opts.provider === 'system' && key?.startsWith('gsk_'))) {
-      const candidateModels = [
+    // Prefer Gemini first when binary images/video-frames/PDFs are uploaded in `system` auto mode
+    if (
+      opts.provider === 'system' &&
+      hasBinaryMedia &&
+      process.env.GEMINI_API_KEY
+    ) {
+      return this.executeGemini(
+        process.env.GEMINI_API_KEY,
+        opts.systemPrompt,
+        opts.userPrompt,
+        opts.requestedModel,
+        historyMessages,
+        opts.attachments,
+      );
+    }
+
+    // 2. Groq Cloud
+    if (
+      opts.provider === 'groq' ||
+      (opts.provider === 'system' && key?.startsWith('gsk_'))
+    ) {
+      const defaults = [
+        'llama-3.3-70b-versatile',
         'llama-3.1-8b-instant',
+        'deepseek-r1-distill-llama-70b',
         'openai/gpt-oss-120b',
-        'openai/gpt-oss-20b',
-        'qwen/qwen3.8-27b',
       ];
+      const candidateModels =
+        opts.requestedModel && opts.requestedModel !== 'auto' && !opts.requestedModel.startsWith('gemini-')
+          ? [opts.requestedModel, ...defaults.filter((m) => m !== opts.requestedModel)]
+          : defaults;
 
       let lastGroqError: Error | null = null;
-
       for (const model of candidateModels) {
         try {
           const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -388,10 +1200,11 @@ ${dbContext}
               model,
               messages: [
                 { role: 'system', content: opts.systemPrompt },
+                ...historyMessages,
                 { role: 'user', content: opts.userPrompt },
               ],
-              temperature: 0.2,
-              max_tokens: 800,
+              temperature: 0.25,
+              max_tokens: 1400,
             }),
           });
 
@@ -403,39 +1216,49 @@ ${dbContext}
 
           const data = await res.json();
           const text = data.choices?.[0]?.message?.content;
-          if (text) return text;
-        } catch (err: any) {
-          lastGroqError = err;
-          // If model is retired or not found, try next candidate
+          if (text) return { text, modelUsed: model };
+        } catch (err: unknown) {
+          lastGroqError = err instanceof Error ? err : new Error(String(err));
           if (
-            err.message?.includes('not found') ||
-            err.message?.includes('does not exist') ||
-            err.message?.includes('model_not_found')
+            lastGroqError.message.includes('not found') ||
+            lastGroqError.message.includes('does not exist') ||
+            lastGroqError.message.includes('model_not_found') ||
+            lastGroqError.message.includes('decommissioned')
           ) {
             continue;
           }
-          throw err;
+          break;
         }
       }
 
-      // Automatic fallback to Gemini if Groq models fail and Gemini key is present
       if (process.env.GEMINI_API_KEY) {
         this.logger.warn('Groq failed, falling back to Google Gemini.');
-        return this.executeGemini(process.env.GEMINI_API_KEY, opts.systemPrompt, opts.userPrompt);
+        return this.executeGemini(
+          process.env.GEMINI_API_KEY,
+          opts.systemPrompt,
+          opts.userPrompt,
+          opts.requestedModel,
+          historyMessages,
+          opts.attachments,
+        );
       }
 
       throw lastGroqError || new Error('No working Groq models available');
     }
 
-    // 3. Hugging Face Serverless / Inference Router
+    // 3. Hugging Face Inference Router
     if (opts.provider === 'huggingface' || key?.startsWith('hf_')) {
-      const hfModels = [
-        'meta-llama/Llama-3.2-3B-Instruct',
+      const defaults = [
         'Qwen/Qwen2.5-7B-Instruct',
+        'meta-llama/Llama-3.2-3B-Instruct',
         'mistralai/Mistral-7B-Instruct-v0.3',
       ];
-      let lastHfErr: Error | null = null;
+      const hfModels =
+        opts.requestedModel && opts.requestedModel.includes('/')
+          ? [opts.requestedModel, ...defaults.filter((m) => m !== opts.requestedModel)]
+          : defaults;
 
+      let lastHfErr: Error | null = null;
       for (const model of hfModels) {
         try {
           const res = await fetch('https://router.huggingface.co/v1/chat/completions', {
@@ -448,10 +1271,11 @@ ${dbContext}
               model,
               messages: [
                 { role: 'system', content: opts.systemPrompt },
+                ...historyMessages,
                 { role: 'user', content: opts.userPrompt },
               ],
-              temperature: 0.2,
-              max_tokens: 800,
+              temperature: 0.25,
+              max_tokens: 1400,
             }),
           });
 
@@ -465,14 +1289,21 @@ ${dbContext}
 
           const data = await res.json();
           const generated = data.choices?.[0]?.message?.content;
-          if (generated) return generated;
-        } catch (err: any) {
+          if (generated) return { text: generated, modelUsed: model };
+        } catch (err: unknown) {
           lastHfErr = err instanceof Error ? err : new Error(String(err));
         }
       }
 
       if (process.env.GEMINI_API_KEY) {
-        return this.executeGemini(process.env.GEMINI_API_KEY, opts.systemPrompt, opts.userPrompt);
+        return this.executeGemini(
+          process.env.GEMINI_API_KEY,
+          opts.systemPrompt,
+          opts.userPrompt,
+          opts.requestedModel,
+          historyMessages,
+          opts.attachments,
+        );
       }
 
       throw lastHfErr || new Error('HuggingFace Serverless inference failed');
@@ -481,23 +1312,83 @@ ${dbContext}
     // 4. Google Gemini API (Default or BYO Key)
     const geminiKey = key || process.env.GEMINI_API_KEY || '';
     if (geminiKey) {
-      return this.executeGemini(geminiKey, opts.systemPrompt, opts.userPrompt);
+      return this.executeGemini(
+        geminiKey,
+        opts.systemPrompt,
+        opts.userPrompt,
+        opts.requestedModel,
+        historyMessages,
+        opts.attachments,
+      );
     }
 
-    throw new Error('No AI provider API key found. Please configure an API key in Render or user settings.');
+    throw new Error('No AI provider API key found. Please configure a key in the Model Engine panel.');
   }
 
-  
   private async executeGemini(
     apiKey: string,
     systemPrompt: string,
-    userPrompt: string
-  ): Promise<string> {
-    const candidateModels = [
+    userPrompt: string,
+    requestedModel?: string,
+    history: Array<{ role: string; content: string }> = [],
+    attachments: CopilotAttachmentDto[] = [],
+  ): Promise<{ text: string; modelUsed: string }> {
+    const defaultGeminiModels = [
+      'gemini-2.5-flash',
       'gemini-3.5-flash-lite',
       'gemini-3.8-flash',
-      'gemini-3.1-flash-lite',
+      'gemini-2.0-flash',
+      'gemini-2.5-pro',
       'gemini-4-argon',
+    ];
+    const candidateModels =
+      requestedModel && requestedModel !== 'auto' && requestedModel.startsWith('gemini-')
+        ? [requestedModel, ...defaultGeminiModels.filter((m) => m !== requestedModel)]
+        : defaultGeminiModels;
+
+    const inlineParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
+    for (const att of attachments.slice(0, 4)) {
+      if (!att.dataUrlOrBase64) continue;
+      let rawBase64 = att.dataUrlOrBase64;
+      let resolvedMime = att.mimeType || 'application/octet-stream';
+
+      const dataUrlMatch = rawBase64.match(/^data:([^;]+);base64,(.+)$/s);
+      if (dataUrlMatch) {
+        resolvedMime = dataUrlMatch[1];
+        rawBase64 = dataUrlMatch[2];
+      }
+
+      // Gemini inlineData supports images, PDFs, and audio natively (video frames sent as image/jpeg data URLs)
+      if (
+        resolvedMime.startsWith('image/') ||
+        resolvedMime === 'application/pdf' ||
+        resolvedMime.startsWith('audio/')
+      ) {
+        inlineParts.push({
+          inlineData: {
+            mimeType: resolvedMime,
+            data: rawBase64,
+          },
+        });
+      }
+    }
+
+    const geminiContents: Array<{
+      role: 'user' | 'model';
+      parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+    }> = [
+      {
+        role: 'user',
+        parts: [{ text: systemPrompt }],
+      },
+      ...history.map((h) => ({
+        role: (h.role === 'assistant' || h.role === 'model' ? 'model' : 'user') as 'user' | 'model',
+        parts: [{ text: h.content }],
+      })),
+      {
+        role: 'user',
+        parts: [{ text: `User Question: ${userPrompt}` }, ...inlineParts],
+      },
     ];
 
     let lastError: Error | null = null;
@@ -505,49 +1396,29 @@ ${dbContext}
     for (const model of candidateModels) {
       try {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-
         const generationConfig: Record<string, number> = {
-          maxOutputTokens: 800,
+          maxOutputTokens: 1600,
         };
-
-        // Gemini 4 Argon does not support temperature.
         if (model !== 'gemini-4-argon') {
-          generationConfig.temperature = 0.2;
+          generationConfig.temperature = 0.25;
         }
 
         const response = await fetch(url, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: `${systemPrompt}\n\nUser Question: ${userPrompt}`,
-                  },
-                ],
-              },
-            ],
+            contents: geminiContents,
             generationConfig,
           }),
         });
 
         if (!response.ok) {
           const errorData = await response.json().catch(() => null);
-
-          const errorMessage =
-            errorData?.error?.message || response.statusText;
-
+          const errorMessage = errorData?.error?.message || response.statusText;
           lastError = new Error(`Gemini (${model}): ${errorMessage}`);
-
-          // Invalid API keys or permissions won't be fixed by trying another model.
           if (response.status === 401 || response.status === 403) {
             throw lastError;
           }
-
           this.logger.warn(lastError.message);
           continue;
         }
@@ -560,18 +1431,14 @@ ${dbContext}
 
         if (generatedText) {
           this.logger.log(`Gemini response generated using ${model}`);
-          return generatedText;
+          return { text: generatedText, modelUsed: model };
         }
 
         lastError = new Error(`Gemini (${model}) returned an empty response.`);
       } catch (error) {
         if (error instanceof Error) {
           lastError = error;
-
-          if (
-            error.message.includes('401') ||
-            error.message.includes('403')
-          ) {
+          if (error.message.includes('401') || error.message.includes('403')) {
             throw error;
           }
         }
@@ -580,5 +1447,4 @@ ${dbContext}
 
     throw lastError || new Error('All Gemini models failed.');
   }
-
 }
