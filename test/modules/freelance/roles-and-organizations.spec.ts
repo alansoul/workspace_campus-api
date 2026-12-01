@@ -251,4 +251,44 @@ describe('Northstar Task 2: Single-Account Role Switching, Profiles & Organizati
       }),
     ).rejects.toThrow(ForbiddenException);
   });
+
+  it('aggregates live agency overview metrics from agreedPriceMinor and settled milestones', async () => {
+    mockPrisma.organizationMember.findUnique.mockResolvedValueOnce({
+      id: 'mem-1',
+      organizationId: 'org-1',
+      userId: 'u-owner',
+      role: OrganizationRole.OWNER,
+      status: OrganizationMemberStatus.ACTIVE,
+    });
+    mockPrisma.organizationMember.findMany.mockResolvedValueOnce([
+      {
+        id: 'mem-1',
+        role: OrganizationRole.OWNER,
+        user: { id: 'u-owner', fullName: 'Owner', avatarUrl: null, username: 'owner' },
+      },
+    ]);
+    mockPrisma.contract.findMany.mockResolvedValueOnce([
+      {
+        id: 'ctr-1',
+        title: 'API Build',
+        status: 'ACTIVE',
+        agreedPriceMinor: BigInt(500000),
+        milestones: [
+          { amountMinor: BigInt(200000), status: 'SETTLED' },
+          { amountMinor: BigInt(300000), status: 'FUNDED' },
+        ],
+      },
+    ]);
+    mockPrisma.proposal.count.mockResolvedValueOnce(3);
+    mockPrisma.timeEntry.findMany.mockResolvedValueOnce([{ durationMinutes: 90 }]);
+
+    const overview = (await organizationsService.getOrganizationOverview(
+      'org-1',
+      'u-owner',
+    )) as Record<string, unknown>;
+    expect(overview.totalContractValueMinor).toBe(500000);
+    expect(overview.totalReleasedMinor).toBe(200000);
+    expect(overview.totalTrackedMinutes).toBe(90);
+    expect(overview.submittedProposalCount).toBe(3);
+  });
 });

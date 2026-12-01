@@ -343,9 +343,13 @@ export class OrganizationsService {
           id: true,
           title: true,
           status: true,
-          totalAgreedMinor: true,
-          escrowFundedMinor: true,
-          releasedMinor: true,
+          agreedPriceMinor: true,
+          milestones: {
+            select: {
+              amountMinor: true,
+              status: true,
+            },
+          },
         },
       }),
       this.prisma.proposal.count({ where: { organizationId: orgId } }),
@@ -356,10 +360,17 @@ export class OrganizationsService {
     ]);
 
     const totalContractValueMinor = contracts.reduce(
-      (sum, c) => sum + c.totalAgreedMinor,
+      (sum, c) => sum + c.agreedPriceMinor,
       0n,
     );
-    const totalReleasedMinor = contracts.reduce((sum, c) => sum + c.releasedMinor, 0n);
+    const totalReleasedMinor = contracts.reduce(
+      (sum, c) =>
+        sum +
+        c.milestones
+          .filter((m) => m.status === 'SETTLED')
+          .reduce((mSum, m) => mSum + m.amountMinor, 0n),
+      0n,
+    );
     const totalTrackedMinutes = timeEntries.reduce((sum, t) => sum + t.durationMinutes, 0);
 
     return toJsonSafe({
@@ -373,7 +384,7 @@ export class OrganizationsService {
       totalReleasedMinor,
       totalTrackedMinutes,
       members,
-      contracts,
+      contracts: contracts.map(({ milestones: _milestones, ...rest }) => rest),
     });
   }
 }
