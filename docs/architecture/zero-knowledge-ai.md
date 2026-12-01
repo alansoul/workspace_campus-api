@@ -39,3 +39,13 @@ graph TD
     GeminiAPI -->|Raw Model Completion Output| AISvc
     AISvc -->|6. Outgoing Regex Scrub & Privacy Audit| AISvc
     AISvc -->|7. Sanitized JSON Response| Client
+```
+
+---
+
+## Copilot Orchestration & BYOK Support
+
+Alongside the `AiModule` contextual drawer proxy, `CopilotModule` (`POST /api/copilot/chat`) provides:
+- **Intent Triage:** Classifies prompts (`ACADEMICS`, general campus queries) and queries verified student `AttendanceRecord` rows directly from PostgreSQL when academic data is needed.
+- **Fair-Use System Quota:** Enforces a 20-query/day limit per student on shared campus keys.
+- **Multi-Provider BYOK:** Accepts user-supplied API keys for **Google Gemini**, **Groq**, **OpenAI**, and **Hugging Face** without storing personal keys on the backend database.

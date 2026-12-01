@@ -28,3 +28,12 @@ graph TD
     IAM -->|Provides User Identity| CHAT
     IAM -->|Client / Freelancer Profiles| FREE
     UNI -->|Scopes Academic Life| FREE
+```
+
+---
+
+## Multi-Schema Benefits
+
+- **Domain Isolation:** Keeps identity credentials (`iam`), academic schedules (`university`), messaging history (`chat`), and escrow ledgers (`freelance`) logically bounded.
+- **Migration Safety:** Schema updates in one module avoid table-name collisions across services while still allowing transactional PostgreSQL integrity.
+- **Referential Protection:** `User.university` enforces `onDelete: SetNull` so offboarding an institutional tenant preserves user profiles safely.

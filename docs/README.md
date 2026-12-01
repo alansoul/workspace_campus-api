@@ -1,54 +1,29 @@
 # Campus API Documentation Hub
 
-Welcome to the official technical documentation directory for **Campus API**[cite: 27]. This documentation suite contains architectural blueprints, database schema specifications, engineering algorithms, and developer testing guides for the platform's multi-tenant academic backend[cite: 27].
+Authoritative technical documentation for **Campus API** (`workspace_campus-api`), the multi-tenant backend powering **Northstar Campus** for global higher-education institutions.
 
 ---
 
-## 🗺️ Documentation Index
+## Documentation Index
 
-### 1. 🏗️ Architecture & Core Infrastructure
-* **[Multi-Tenancy & Institutional Resolution](architecture/multi-tenancy.md):** Domain-level accreditation validation, student email privilege separation (`isStudentEmail`), and administrative workspace provisioning.
-* **[Database Multi-Schema Isolation](architecture/database-schemas.md):** Deep-dive into Neon PostgreSQL schema routing across `iam`, `university`, `chat`, and `freelance`[cite: 29].
-* **[Real-Time Engine & WebRTC Signaling](architecture/realtime-engine.md):** Socket.IO bidirectional event pipeline (`presence:sync`, `timetable:updated`) and LiveKit SFU access token minting[cite: 29].
-* **[Zero-Knowledge Multimodal AI Proxy](architecture/zero-knowledge-ai.md):** Google Gemini model cascading, prompt injection mechanisms, and regex PII data scrubbers (`[PROTECTED_EMAIL]`)[cite: 29].
+### 1. Architecture & Core Infrastructure
+- **[Multi-Tenancy & Institutional Resolution](architecture/multi-tenancy.md):** Global domain validation (`UniversityDomain`), individual vs institutional privilege separation, and campus provisioning.
+- **[Database Multi-Schema Isolation](architecture/database-schemas.md):** PostgreSQL schema routing across `iam`, `university`, `chat`, and `freelance`.
+- **[Database Schema & ERD](architecture/database-erd.md):** Complete entity-relationship model across all 22 Prisma tables ([database-erd.mmd](diagrams/database-erd.mmd)).
+- **[System Architecture & Codebase Map](architecture/system-and-erd.md):** C4 container overview and module responsibilities ([codebase-map.md](architecture/codebase-map.md)).
+- **[Real-Time Engine & WebRTC Signaling](architecture/realtime-engine.md):** Socket.IO event pipeline and LiveKit SFU access token minting.
+- **[Zero-Knowledge AI & Copilot](architecture/zero-knowledge-ai.md):** Multi-provider inference routing, DB context grounding, daily quota enforcement, and `[PROTECTED_EMAIL]` PII scrubbing.
+- **[Runtime Flows](architecture/runtime-flows.md):** End-to-end authentication, upload, and copilot flow sequences.
 
----
+### 2. Engineering Specifications & API Reference
+- **[REST & Realtime API Reference](api-and-events.md):** Authoritative route matrix across `/api/auth`, `/api/university`, `/api/admin`, `/api/chat`, `/api/freelance`, `/api/ai`, `/api/copilot`, and Socket.IO events.
+- **[Attendance Analytics & Safety Engine](specifications/attendance-safety.md):** Statutory 75% attendance calculation, warning latches, and adjustment endpoints.
+- **[Master Timetable Matrix & OCR Ingestion](specifications/timetable-timetable.md):** Branch/semester schedule matrices and multimodal timetable parsing.
+- **[Freelance Marketplace & Escrow Ledger](specifications/freelance-escrow.md):** Peer bidding, self-bid blocking, transactional contract award (`FUNDS_HELD`), and client escrow release (`RELEASED`).
 
-### 2. 🔬 Engineering Specifications & Logic
-* **[Attendance Analytics & Safety Engine](specifications/attendance-safety.md):** Mathematical formulas for statutory 75% examination eligibility, warning state latches, and cascade deletion integrity[cite: 29].
-* **[Master Timetable Matrix & OCR Ingestion](specifications/master-timetable.md):** Branch-and-semester matrix structure, period scheduling rules, and automated Gemini-based PDF/image timetable extraction[cite: 29].
-* **[Freelance Marketplace & Escrow Ledger](specifications/freelance-escrow.md):** Peer-to-peer student project workflows, proposal bidding rules, and `FUNDS_HELD` transaction state machines[cite: 29].
-
----
-
-### 3. 🛠️ Developer & Testing Guides
-* **[Local Development & Cloud Service Setup](dev/local-setup.md):** Step-by-step instructions for configuring Neon PostgreSQL connection pooling, Upstash Redis, Resend mail delivery, and local seeds[cite: 29].
-* **[Environment Variable Matrix](dev/environment-matrix.md):** Exhaustive audit of all production, development, and optional configuration keys.
-* **[Testing Strategy & E2E Test Suite](dev/testing-guide.md):** Vitest test harness conventions, `JwtAuthGuard` bypass mocking in NestJS `TestingModule`, and autonomous cloud test generation[cite: 29].
-
----
-
-## 📊 Module & Schema Cross-Reference
-
-| NestJS Module | Prisma Schema Namespace | Primary Data Models | Core Responsibilities |
-| :--- | :--- | :--- | :--- |
-| **`IamModule`**[cite: 29] | `@@schema("iam")`[cite: 29] | `University`, `UniversityDomain`, `User`, `PasswordCredential`, `Session`[cite: 29] | Identity, domain verification, OTP delivery, Argon2id passwords, and JWT session lifecycle[cite: 29]. |
-| **`UniversityModule`**[cite: 29] | `@@schema("university")`[cite: 29] | `Timetable`, `AttendanceRecord`, `Practical`, `Exam`, `Notice`, `CampusEvent`, `EventInterest`[cite: 29] | Academic schedule matrices, attendance tracking, exams, circulars, and departmental events[cite: 29]. |
-| **`ChatModule`**[cite: 29] | `@@schema("chat")`[cite: 29] | `Channel`, `ChannelMember`, `ChatMessage`[cite: 29] | Socket.IO messaging, presence sync, file uploads up to 100MB, and LiveKit video call token generation[cite: 29]. |
-| **`FreelanceModule`**[cite: 29] | `@@schema("freelance")`[cite: 29] | `Gig`, `Proposal`, `EscrowTransaction`[cite: 29] | Campus peer services, project listings, bids, and financial escrow hold/release operations[cite: 29]. |
-| **`AiModule`**[cite: 29] | *Stateless Proxy*[cite: 29] | — | Zero-knowledge AI copilot routing, prompt sanitization, model fallback chains, and timetable OCR parsing[cite: 29]. |
-
----
-
-## 🔒 Security & Privacy Posture
-
-Campus API enforces strict zero-trust boundary standards across all institutional interfaces:
-1. **Zero Data Harvesting:** No student learning patterns or profile details are stored in third-party model training datasets.
-2. **PII Firewalls:** All live screen context passed to AI assistants is stripped of personal identifiers before network transmission[cite: 29].
-3. **Role Enforcement:** All mutating endpoints require cryptographic JWT claims verified against active database records via `JwtAuthGuard` and `RolesGuard`[cite: 29].
-
----
-
-<div align="center">
-  <sub>Campus API Documentation Hub • Multi-Tenant Higher Education Architecture</sub>
-</div>
+### 3. Developer & Operations Guides
+- **[Local Development Setup](dev/local-setup.md):** Prerequisites, native/Docker setup, PostgreSQL/Redis config, demo seed accounts, and troubleshooting.
+- **[Environment Variable Matrix](dev/environment-matrix.md):** Reference table of all environment variables read by `campus-api/src/`.
+- **[Testing Strategy](dev/testing-guide.md):** Vitest unit & E2E suites, `oxlint`, `tsc --noEmit`, and `nest build`.
+- **[Security & Operations](dev/security-and-ops.md):** Rate limits, CI workflows, and production incident checks.
+- **[Architecture Decision Records](adr/README.md):** MADR decisions across the backend architecture.

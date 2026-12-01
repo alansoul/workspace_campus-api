@@ -29,3 +29,12 @@ graph TD
     Gateway -->|Broadcast 'newMessage' / 'presence:sync'| Client
     UniController -->|Push 'timetable:updated'| Gateway
     Gateway -->|Broadcast to all connected clients| Client
+```
+
+---
+
+## Transport Guarantees
+
+- **Authenticated Handshakes:** `ChatGateway` verifies bearer/cookie JWT tokens during socket connection and ignores client-spoofed sender metadata.
+- **Hybrid WebRTC Signaling:** Socket.IO coordinates lightweight `call:offer`, `call:answer`, `call:reject`, and `call:end` state transitions while LiveKit Cloud SFU handles audio/video media transport.
+- **Validated Media Sharing:** Binary attachments stream via Multer (`POST /api/chat/upload`) with extension and MIME allowlists (`chat.controller.ts`).

@@ -1,101 +1,66 @@
-# Environment Variable Matrix & Security Audit Reference
+# Environment Variable Matrix & Security Reference (`campus-api`)
 
-This document provides a comprehensive audit of all configuration flags, credentials, service secrets, and operational environment variables utilized across **Campus API**[cite: 13].
+Authoritative audit of environment variables consumed across `campus-api/src/` and `campus-api/prisma/schema/`. Never commit populated `.env` files to version control.
 
 ---
 
-## 🔒 Security Classification Standards
+## 1. Core Server & Security
 
-Environment variables are classified according to their risk profile:
+| Variable | Classification | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `NODE_ENV` | Runtime | `development` | Controls production cookie `secure` flags and log formatting |
+| `PORT` | Runtime | `4000` | HTTP + Socket.IO listener port (`main.ts`) |
+| `FRONTEND_URL` | Runtime | `http://localhost:3000` | Explicit CORS allowed origin and OAuth callback frontend redirect |
+| `BACKEND_URL` | Runtime | `http://localhost:4000` | Canonical origin used for constructing file/upload links |
+| `JWT_SECRET` | **Critical Secret** | — | Signing secret for JWT access tokens (`IamModule`) |
+| `ADMIN_EMAIL` | Runtime | — | Fallback administrator identity override |
+| `TURNSTILE_SECRET` | **Critical Secret** | — | Cloudflare Turnstile server-side challenge secret (`TurnstileService`) |
+| `TURNSTILE_HOSTNAMES` | Runtime | `localhost,127.0.0.1` | Comma-separated allowed Turnstile hostnames |
 
-| Classification | Definition | Exposure Policy |
+---
+
+## 2. Database & Ephemeral OTP Cache
+
+| Variable | Classification | Purpose |
 | :--- | :--- | :--- |
-| **CRITICAL SECRET** | Encryption keys, database passwords, private OAuth secrets. | Never commit to Git[cite: 13]. Inject exclusively via cloud secret managers (Render, AWS, Doppler)[cite: 13]. |
-| **INTEGRATION KEY** | External service API keys (Google AI, Resend, LiveKit)[cite: 13]. | Rotate quarterly; isolate usage through domain/IP whitelisting where applicable. |
-| **RUNTIME CONFIG** | Port bindings, URLs, operational mode flags[cite: 13]. | Safe for internal team reference; varies between local and production tiers[cite: 13]. |
+| `DATABASE_URL` | **Critical Secret** | Pooled PostgreSQL URL (`prisma/schema/base.prisma`) |
+| `DIRECT_URL` | **Critical Secret** | Unpooled direct PostgreSQL URL for Prisma CLI push/migrations |
+| `UPSTASH_REDIS_REST_URL` | Integration Key | Upstash Redis REST URL (`OtpService`; falls back to memory in local dev) |
+| `UPSTASH_REDIS_REST_TOKEN` | **Critical Secret** | Upstash Redis REST access token |
+| `EXPOSE_DEV_OTP` | Runtime Flag | Returns generated OTP in non-production API responses (`false` in prod) |
 
 ---
 
-## 📊 Comprehensive Environment Variable Audit
+## 3. Mail Providers (`MailService`)
 
-### 1. Core Server Runtime
-| Variable Name | Classification | Default Value | Required | Purpose & Architectural Rationale |
-| :--- | :--- | :--- | :--- | :--- |
-| `PORT` | RUNTIME CONFIG | `4000` | Optional | Port on which the NestJS HTTP listener and WebSocket gateway bind (`main.ts`)[cite: 12, 13]. |
-| `NODE_ENV` | RUNTIME CONFIG | `development` | Optional | Controls production optimizations, cookie security (`secure: true`), and detailed error stacks[cite: 12, 13]. |
-| `FRONTEND_URL` | RUNTIME CONFIG | `http://localhost:3000` | Recommended | Primary frontend origin allowed in CORS policies, cookie domain origins, and OAuth redirects[cite: 12, 13]. |
-| `BACKEND_URL` | RUNTIME CONFIG | `http://localhost:4000` | Recommended | Canonical base URL used when constructing public URLs for uploaded media files (`chat.controller.ts`)[cite: 12, 13]. |
-
----
-
-### 2. Database & Persistence Layer (Neon Serverless PostgreSQL)
-| Variable Name | Classification | Default Value | Required | Purpose & Architectural Rationale |
-| :--- | :--- | :--- | :--- | :--- |
-| `DATABASE_URL` | CRITICAL SECRET | — | **Mandatory** | Neon pooled connection string (PgBouncer) for multi-schema runtime operations (`base.prisma`)[cite: 12, 13]. |
-| `DIRECT_URL` | CRITICAL SECRET | — | **Mandatory** | Direct, unpooled PostgreSQL endpoint required by Prisma CLI for `db push` and migrations[cite: 12, 13]. |
+| Variable | Classification | Purpose |
+| :--- | :--- | :--- |
+| `EMAIL_FROM` | Runtime | Primary verified sender header |
+| `RESEND_API_KEY` | Integration Key | Resend HTTPS transactional mail API key |
+| `BREVO_API_KEY` | Integration Key | Brevo HTTPS mail delivery key |
+| `BREVO_FROM_EMAIL` | Runtime | Verified Brevo sender email |
+| `GMAIL_USER` / `GMAIL_APP_PASSWORD` | Integration Secret | Optional Gmail SMTP transport credentials |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS` | Integration Secret | Generic SMTP fallback settings |
+| `DEV_OVERRIDE_EMAIL` | Runtime | Optional development email sink (e.g., `dev@example.com`) |
 
 ---
 
-### 3. Identity, Sessions & Cryptography (IAM)
-| Variable Name | Classification | Default Value | Required | Purpose & Architectural Rationale |
-| :--- | :--- | :--- | :--- | :--- |
-| `JWT_SECRET` | CRITICAL SECRET | `dev-only-secret...` | **Mandatory in Prod** | Symmetric secret for signing 7-day authentication tokens (`iam.module.ts`)[cite: 12, 13]. App throws fatal crash if missing in prod. |
-| `JWT_EXPIRES_IN` | RUNTIME CONFIG | `7d` | Optional | Lifetime expiration duration for issued student and administrative bearer tokens[cite: 12]. |
-| `ADMIN_EMAIL` | RUNTIME CONFIG | — | Optional | Hardcoded fallback email recognized by chat moderation checks to allow administrative message deletion[cite: 12, 13]. |
+## 4. Google OAuth, Gmail Sync, LiveKit, AI & Observability
+
+| Variable | Classification | Purpose |
+| :--- | :--- | :--- |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`, `GOOGLE_REDIRECT_URI` | OAuth Secret | Sign-in with Google SSO integration |
+| `GOOGLE_GMAIL_CLIENT_ID`, `GOOGLE_GMAIL_CLIENT_SECRET`, `GOOGLE_GMAIL_REDIRECT_URI`, `GMAIL_WEBHOOK_URL`, `GMAIL_WEBHOOK_SECRET` | OAuth Secret | User-consented academic Gmail circular sync |
+| `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | **Critical Secret** | Mints 4-hour signed WebRTC room JWTs (`ChatController`) |
+| `GEMINI_API_KEY`, `HUGGINGFACE_API_KEY`, `GROQ_API_KEY`, `OPENAI_API_KEY` | Integration Key | Server-side AI providers for `AiModule` / `CopilotModule` (plus user BYOK) |
+| `SENTRY_DSN`, `SENTRY_TRACES_SAMPLE_RATE` | Runtime / Key | Sentry NestJS error & trace reporting (`instrument.ts`) |
+| `RENDER_GIT_COMMIT` | Platform Env | Populated by Render for release commit tagging |
 
 ---
 
-### 4. Generative AI & Schedule OCR (Google Gemini)
-| Variable Name | Classification | Default Value | Required | Purpose & Architectural Rationale |
-| :--- | :--- | :--- | :--- | :--- |
-| `GEMINI_API_KEY` | INTEGRATION KEY | — | **Mandatory for AI** | Google AI Studio developer key powering the AI Copilot fallback chain and timetable OCR parsing (`ai.service.ts`)[cite: 12, 13]. |
+## Production Pre-Flight Checklist
 
----
-
-### 5. Google OAuth & Academic Gmail Synchronization
-| Variable Name | Classification | Default Value | Required | Purpose & Architectural Rationale |
-| :--- | :--- | :--- | :--- | :--- |
-| `GOOGLE_CLIENT_ID` | RUNTIME CONFIG | — | Optional | Google Cloud OAuth2 client ID used for SSO authentication (`google.strategy.ts`)[cite: 12, 13]. |
-| `GOOGLE_CLIENT_SECRET` | CRITICAL SECRET | — | Optional | Client secret paired with `GOOGLE_CLIENT_ID` for token exchange[cite: 12, 13]. |
-| `GOOGLE_CALLBACK_URL` | RUNTIME CONFIG | `.../api/auth/google/callback` | Optional | Authorized OAuth redirect URI registered in Google Cloud Console[cite: 12, 13]. |
-| `GOOGLE_GMAIL_CLIENT_ID` | RUNTIME CONFIG | Falls back to `GOOGLE_CLIENT_ID` | Optional | Dedicated OAuth client identifier for reading user campus Gmail inboxes (`google-gmail.service.ts`)[cite: 12, 13]. |
-| `GOOGLE_GMAIL_CLIENT_SECRET`| CRITICAL SECRET | Falls back to `GOOGLE_CLIENT_SECRET`| Optional | Secret for exchanging Gmail access/refresh tokens[cite: 12, 13]. |
-| `GOOGLE_GMAIL_REDIRECT_URI` | RUNTIME CONFIG | `.../api/universities/auth/google-gmail/callback` | Optional | Redirect callback URI for Gmail `readonly` consent[cite: 12, 13]. |
-
----
-
-### 6. Transactional Mail Service (Resend)
-| Variable Name | Classification | Default Value | Required | Purpose & Architectural Rationale |
-| :--- | :--- | :--- | :--- | :--- |
-| `RESEND_API_KEY` | INTEGRATION KEY | — | Optional | API token from Resend (`mail.service.ts`)[cite: 12, 13]. If unset, OTPs are piped exclusively to backend stdout logs[cite: 12]. |
-| `EMAIL_FROM` | RUNTIME CONFIG | `Northstar <onboarding@resend.dev>` | Optional | Verified sender address header for outgoing verification messages[cite: 12, 13]. |
-| `DEV_OVERRIDE_EMAIL` | RUNTIME CONFIG | `alansoul796@gmail.com` | Optional | Development override routing sandbox emails to account owner to avoid Resend 403 errors[cite: 12, 13]. |
-
----
-
-### 7. Ephemeral OTP Storage (Upstash Redis)
-| Variable Name | Classification | Default Value | Required | Purpose & Architectural Rationale |
-| :--- | :--- | :--- | :--- | :--- |
-| `UPSTASH_REDIS_REST_URL` | INTEGRATION KEY | — | Optional | REST endpoint URL for serverless Redis (`otp.service.ts`)[cite: 12, 13]. |
-| `UPSTASH_REDIS_REST_TOKEN` | CRITICAL SECRET | — | Optional | Bearer access token for Upstash Redis[cite: 12, 13]. If missing, an in-memory `Map` is used as fallback[cite: 12, 13]. |
-| `EXPOSE_DEV_OTP` | RUNTIME CONFIG | `false` | Optional | When set to `true` in non-prod environments, returns generated OTP directly in API responses for testing[cite: 12, 13]. |
-
----
-
-### 8. WebRTC Audio/Video SFU (LiveKit)
-| Variable Name | Classification | Default Value | Required | Purpose & Architectural Rationale |
-| :--- | :--- | :--- | :--- | :--- |
-| `LIVEKIT_API_KEY` | INTEGRATION KEY | — | Optional | Project access key from LiveKit Cloud console (`chat.controller.ts`)[cite: 12, 13]. |
-| `LIVEKIT_API_SECRET` | CRITICAL SECRET | — | Optional | Cryptographic secret used to mint and sign WebRTC room access tokens (`AccessToken.toJwt()`)[cite: 12, 13]. |
-
----
-
-## 🛡️ Production Security Checklist
-
-Before deploying `campus-api` to cloud infrastructure (such as Render or AWS):
-
-1. **Purge Committed Credentials:** Confirm that `.gmail_session.json` is added to `.gitignore` and any existing refresh tokens are revoked[cite: 12, 13].
-2. **Rotate Database Passwords:** If default database strings or passwords from `prisma/seed.ts` (`Admin@123456`) were deployed to public instances, update credentials immediately[cite: 12, 13].
-3. **Verify Neon SSL Parameters:** Ensure all PostgreSQL connection strings contain `?sslmode=require` to enforce TLS in transit[cite: 12].
-4. **Disable Debug Flags:** Set `NODE_ENV=production` and ensure `EXPOSE_DEV_OTP=false` (or unset)[cite: 12, 13].
-5. **CORS Allowlist Audit:** Restrict `FRONTEND_URL` strictly to your official production domain (e.g., `https://workspace-campus-web.vercel.app`) to block unauthorized cross-origin requests[cite: 12, 13].
+1. Set `NODE_ENV=production` and leave `EXPOSE_DEV_OTP` unset or `false`.
+2. Ensure `?sslmode=require` on both `DATABASE_URL` and `DIRECT_URL`.
+3. Provision a strong 64+ character `JWT_SECRET` and rotate any demo seed credentials (`prisma/seed.ts`).
+4. Verify `FRONTEND_URL` points strictly to the deployed production domain.

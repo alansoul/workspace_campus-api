@@ -52,3 +52,18 @@ graph TD
     BaseSchema --> UNISchema
     BaseSchema --> CHATSchema
     BaseSchema --> FREESchema
+```
+
+---
+
+## Directory Responsibilities
+
+| Directory | Purpose |
+| :--- | :--- |
+| `src/common/` | Global `HttpExceptionFilter`, request logging middleware, security audit service |
+| `src/modules/iam/` | Domain resolution, OTP workflows, Argon2id credentials, Google OAuth, JWT/roles guards |
+| `src/modules/university/` | Multi-tenant academics, attendance, tasks, complaints, faculty, events, Gmail sync, admin moderation |
+| `src/modules/chat/` | Persistent channels, direct messages, 100 MB validated file uploads, Socket.IO gateway, LiveKit tokens |
+| `src/modules/freelance/` | Campus gigs, peer bids, transactional `FUNDS_HELD -> RELEASED` escrow ledger |
+| `src/modules/ai/` & `src/modules/copilot/` | Gemini proxy, multimodal OCR, DB-grounded Copilot orchestrator, BYOK support |
+| `prisma/schema/` | Modular Prisma schemas (`base.prisma`, `iam.prisma`, `university.prisma`, `chat.prisma`, `freelance.prisma`) |
