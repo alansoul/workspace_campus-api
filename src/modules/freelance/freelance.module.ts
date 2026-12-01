@@ -5,11 +5,13 @@ import { FreelanceController } from './controllers/freelance.controller.js';
 import { ProfilesController } from './controllers/profiles.controller.js';
 import { OrganizationsController } from './controllers/organizations.controller.js';
 import { MarketplaceController } from './controllers/marketplace.controller.js';
+import { ContractsController } from './controllers/contracts.controller.js';
 import { FreelanceService } from './services/freelance.service.js';
 import { ProfilesService } from './services/profiles.service.js';
 import { OrganizationsService } from './services/organizations.service.js';
 import { MatchingService } from './services/matching.service.js';
 import { MarketplaceService } from './services/marketplace.service.js';
+import { ContractsService } from './services/contracts.service.js';
 
 @Module({
   imports: [IamModule],
@@ -18,6 +20,7 @@ import { MarketplaceService } from './services/marketplace.service.js';
     ProfilesController,
     OrganizationsController,
     MarketplaceController,
+    ContractsController,
   ],
   providers: [
     FreelanceService,
@@ -25,6 +28,7 @@ import { MarketplaceService } from './services/marketplace.service.js';
     OrganizationsService,
     MatchingService,
     MarketplaceService,
+    ContractsService,
     PrismaService,
   ],
   exports: [
@@ -33,6 +37,7 @@ import { MarketplaceService } from './services/marketplace.service.js';
     OrganizationsService,
     MatchingService,
     MarketplaceService,
+    ContractsService,
   ],
 })
 export class FreelanceModule {}

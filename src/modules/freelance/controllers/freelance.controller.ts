@@ -54,7 +54,7 @@ export class FreelanceController {
     return this.freelanceService.acceptProposal(gigId, proposalId, user.universityId, user.sub);
   }
 
-  @Get('contracts')
+  @Get('legacy/contracts')
   getContracts(@CurrentUser() user: AuthenticatedUser) {
     return this.freelanceService.getContracts(user.universityId);
   }

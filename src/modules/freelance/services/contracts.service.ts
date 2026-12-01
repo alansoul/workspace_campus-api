@@ -1,0 +1,673 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import {
+  ContractStatus,
+  DeliverableStatus,
+  DisputeStatus,
+  JobStatus,
+  MilestoneStatus,
+  OrganizationMemberStatus,
+  OrganizationRole,
+  Prisma,
+  ProposalStatus,
+  TaskStatus,
+} from '@prisma/client';
+import * as crypto from 'crypto';
+import { PrismaService } from '../../../prisma.service.js';
+import { toJsonSafe, toMinorBigInt } from '../../../common/utils/bigint-json.util.js';
+import {
+  AcceptProposalContractDto,
+  CreateProjectTaskDto,
+  LogTimeEntryDto,
+  OpenDisputeDto,
+  ReviewDeliverableDto,
+  SubmitContractReviewDto,
+  SubmitDeliverableDto,
+  UpdateProjectTaskDto,
+} from '../dto/contracts.dto.js';
+
+@Injectable()
+export class ContractsService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  private async isOrgActiveMember(orgId: string | null, userId: string): Promise<boolean> {
+    if (!orgId) return false;
+    const member = await this.prisma.organizationMember.findUnique({
+      where: { organizationId_userId: { organizationId: orgId, userId } },
+      select: { status: true },
+    });
+    return member !== null && member.status === OrganizationMemberStatus.ACTIVE;
+  }
+
+  private async isOrgManager(orgId: string | null, userId: string): Promise<boolean> {
+    if (!orgId) return false;
+    const member = await this.prisma.organizationMember.findUnique({
+      where: { organizationId_userId: { organizationId: orgId, userId } },
+      select: { role: true, status: true },
+    });
+    return (
+      member !== null &&
+      member.status === OrganizationMemberStatus.ACTIVE &&
+      (member.role === OrganizationRole.OWNER || member.role === OrganizationRole.MANAGER)
+    );
+  }
+
+  private async requireContractParticipant(contractId: string, actorId: string) {
+    const contract = await this.prisma.contract.findUnique({
+      where: { id: contractId },
+      include: {
+        milestones: { orderBy: { sequenceOrder: 'asc' } },
+      },
+    });
+
+    if (!contract) {
+      throw new NotFoundException('Contract not found');
+    }
+
+    const isDirectParticipant =
+      contract.clientId === actorId || contract.freelancerId === actorId;
+    const isAgencyMember = await this.isOrgActiveMember(contract.organizationId, actorId);
+
+    if (!isDirectParticipant && !isAgencyMember) {
+      throw new ForbiddenException('Access denied: you are not a party to this contract.');
+    }
+
+    return contract;
+  }
+
+  /**
+   * Accepts an eligible job proposal and atomically provisions a Contract, Milestone schedule,
+   * and dedicated private Chat Channel.
+   */
+  async acceptProposalToContract(
+    proposalId: string,
+    clientId: string,
+    dto: AcceptProposalContractDto,
+  ) {
+    const proposal = await this.prisma.proposal.findUnique({
+      where: { id: proposalId },
+      include: {
+        job: true,
+      },
+    });
+
+    if (!proposal || !proposal.job) {
+      throw new NotFoundException('Job proposal not found');
+    }
+
+    const isOrgMgr = await this.isOrgManager(proposal.job.organizationId, clientId);
+    if (proposal.job.clientId !== clientId && !isOrgMgr) {
+      throw new ForbiddenException('Only the hiring client can accept this proposal.');
+    }
+
+    const acceptableStatuses: ProposalStatus[] = [
+      ProposalStatus.SUBMITTED,
+      ProposalStatus.VIEWED,
+      ProposalStatus.SHORTLISTED,
+    ];
+    if (!acceptableStatuses.includes(proposal.status)) {
+      throw new BadRequestException(`Proposal cannot be accepted from state ${proposal.status}.`);
+    }
+
+    const agreedPriceMinor =
+      proposal.bidAmountMinor ?? BigInt(Math.max(1, proposal.bidAmount) * 100);
+
+    let milestoneInputs: Array<{
+      title: string;
+      criteria?: string;
+      amountMinor: bigint;
+      dueAt?: Date | null;
+      sequenceOrder: number;
+    }> = [];
+
+    if (dto.milestones && dto.milestones.length > 0) {
+      milestoneInputs = dto.milestones.map((m, idx) => ({
+        title: m.title.trim(),
+        criteria: m.criteria?.trim(),
+        amountMinor: toMinorBigInt(m.amountMinor, `milestones[${idx}].amountMinor`),
+        dueAt: m.dueAt ? new Date(m.dueAt) : null,
+        sequenceOrder: idx + 1,
+      }));
+    } else if (Array.isArray(proposal.proposedMilestones) && proposal.proposedMilestones.length > 0) {
+      milestoneInputs = (
+        proposal.proposedMilestones as Array<{ title?: string; criteria?: string; amountMinor?: number }>
+      ).map((m, idx) => ({
+        title: (m.title || `Milestone ${idx + 1}`).trim(),
+        criteria: m.criteria,
+        amountMinor: toMinorBigInt(m.amountMinor ?? Number(agreedPriceMinor), 'milestone.amountMinor'),
+        dueAt: null,
+        sequenceOrder: idx + 1,
+      }));
+    } else {
+      milestoneInputs = [
+        {
+          title: `${proposal.job.title} — Primary Delivery`,
+          criteria: 'Full agreed project scope verification.',
+          amountMinor: agreedPriceMinor,
+          dueAt: dto.deadline ? new Date(dto.deadline) : null,
+          sequenceOrder: 1,
+        },
+      ];
+    }
+
+    const totalMilestoneMinor = milestoneInputs.reduce((sum, m) => sum + m.amountMinor, 0n);
+
+    const createdContract = await this.prisma.$transaction(async (tx) => {
+      await tx.proposal.update({
+        where: { id: proposalId },
+        data: { status: ProposalStatus.ACCEPTED },
+      });
+
+      await tx.job.update({
+        where: { id: proposal.job!.id },
+        data: { status: JobStatus.IN_PROGRESS },
+      });
+
+      const channelName = `contract-${proposal.job!.id.slice(0, 8)}-${crypto
+        .randomBytes(3)
+        .toString('hex')}`;
+
+      const membersToCreate =
+        proposal.job!.clientId === proposal.freelancerId
+          ? [{ userId: proposal.job!.clientId, role: 'ADMIN' }]
+          : [
+              { userId: proposal.job!.clientId, role: 'ADMIN' },
+              { userId: proposal.freelancerId, role: 'MEMBER' },
+            ];
+
+      const channel = await tx.channel.create({
+        data: {
+          name: channelName,
+          description: `Contract workspace: ${dto.title?.trim() || proposal.job!.title}`,
+          isDirect: false,
+          createdById: proposal.job!.clientId,
+          members: { create: membersToCreate },
+        },
+      });
+
+      const contract = await tx.contract.create({
+        data: {
+          jobId: proposal.job!.id,
+          proposalId: proposal.id,
+          clientId: proposal.job!.clientId,
+          freelancerId: proposal.freelancerId,
+          organizationId: proposal.organizationId ?? proposal.job!.organizationId ?? null,
+          chatChannelId: channel.id,
+          title: dto.title?.trim() || proposal.job!.title,
+          terms: dto.terms?.trim() || null,
+          contractType: proposal.job!.contractType,
+          agreedPriceMinor: totalMilestoneMinor > 0n ? totalMilestoneMinor : agreedPriceMinor,
+          commissionBps: 1000,
+          currency: proposal.job!.currency,
+          deadline: dto.deadline ? new Date(dto.deadline) : null,
+          milestones: {
+            create: milestoneInputs.map((m) => ({
+              title: m.title,
+              criteria: m.criteria || null,
+              amountMinor: m.amountMinor,
+              currency: proposal.job!.currency,
+              dueAt: m.dueAt ?? null,
+              sequenceOrder: m.sequenceOrder,
+              status: MilestoneStatus.CREATED,
+            })),
+          },
+        },
+        include: {
+          milestones: { orderBy: { sequenceOrder: 'asc' } },
+          client: { select: { id: true, fullName: true, avatarUrl: true, username: true } },
+          freelancer: { select: { id: true, fullName: true, avatarUrl: true, username: true } },
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          actorId: clientId,
+          action: 'CONTRACT_CREATED',
+          targetType: 'Contract',
+          targetId: contract.id,
+          metadata: {
+            proposalId,
+            jobId: proposal.job!.id,
+            agreedPriceMinor: contract.agreedPriceMinor.toString(),
+          },
+        },
+      });
+
+      return contract;
+    });
+
+    return toJsonSafe(createdContract);
+  }
+
+  /**
+   * Lists contracts where the signed-in user is client, freelancer, or active agency member.
+   */
+  async listMyContracts(userId: string) {
+    const contracts = await this.prisma.contract.findMany({
+      where: {
+        OR: [
+          { clientId: userId },
+          { freelancerId: userId },
+          {
+            organization: {
+              members: {
+                some: { userId, status: OrganizationMemberStatus.ACTIVE },
+              },
+            },
+          },
+        ],
+      },
+      orderBy: { updatedAt: 'desc' },
+      include: {
+        milestones: { orderBy: { sequenceOrder: 'asc' } },
+        client: { select: { id: true, fullName: true, username: true, avatarUrl: true } },
+        freelancer: { select: { id: true, fullName: true, username: true, avatarUrl: true } },
+        organization: { select: { id: true, name: true, slug: true } },
+        disputes: { where: { status: { in: [DisputeStatus.OPEN, DisputeStatus.UNDER_REVIEW] } } },
+      },
+    });
+
+    return toJsonSafe(contracts);
+  }
+
+  /**
+   * Returns complete contract workspace (milestones, deliverables, Kanban tasks, time logs, disputes).
+   */
+  async getContractDetail(contractId: string, actorId: string) {
+    await this.requireContractParticipant(contractId, actorId);
+
+    const contract = await this.prisma.contract.findUnique({
+      where: { id: contractId },
+      include: {
+        milestones: {
+          orderBy: { sequenceOrder: 'asc' },
+          include: { deliverables: { orderBy: { createdAt: 'desc' } } },
+        },
+        tasks: {
+          orderBy: { createdAt: 'asc' },
+          include: {
+            assignee: { select: { id: true, fullName: true, avatarUrl: true } },
+          },
+        },
+        timeEntries: {
+          orderBy: { startedAt: 'desc' },
+          include: {
+            user: { select: { id: true, fullName: true, avatarUrl: true } },
+          },
+        },
+        disputes: { orderBy: { createdAt: 'desc' } },
+        reviews: {
+          include: {
+            author: { select: { id: true, fullName: true, avatarUrl: true } },
+          },
+        },
+        client: { select: { id: true, fullName: true, username: true, avatarUrl: true } },
+        freelancer: { select: { id: true, fullName: true, username: true, avatarUrl: true } },
+        organization: { select: { id: true, name: true, slug: true } },
+      },
+    });
+
+    return toJsonSafe(contract);
+  }
+
+  /**
+   * Moves a FUNDED or REVISION_REQUESTED milestone into active IN_PROGRESS execution.
+   * Never permits direct jumps to FUNDED or SETTLED.
+   */
+  async startMilestoneWork(milestoneId: string, actorId: string) {
+    const milestone = await this.prisma.milestone.findUnique({
+      where: { id: milestoneId },
+      include: { contract: true },
+    });
+
+    if (!milestone) {
+      throw new NotFoundException('Milestone not found');
+    }
+
+    const isFreelancer = milestone.contract.freelancerId === actorId;
+    const isAgencyMember = await this.isOrgActiveMember(
+      milestone.contract.organizationId,
+      actorId,
+    );
+    if (!isFreelancer && !isAgencyMember) {
+      throw new ForbiddenException('Only the assigned freelancer or agency team can start milestone work.');
+    }
+
+    if (
+      milestone.status !== MilestoneStatus.FUNDED &&
+      milestone.status !== MilestoneStatus.REVISION_REQUESTED
+    ) {
+      throw new BadRequestException(
+        `Milestone must be FUNDED or REVISION_REQUESTED to start work (current: ${milestone.status}).`,
+      );
+    }
+
+    const updated = await this.prisma.milestone.update({
+      where: { id: milestoneId },
+      data: { status: MilestoneStatus.IN_PROGRESS },
+    });
+
+    return toJsonSafe(updated);
+  }
+
+  /**
+   * Freelancer deliverable submission; blocked unless milestone is FUNDED, IN_PROGRESS, or REVISION_REQUESTED.
+   */
+  async submitDeliverable(milestoneId: string, actorId: string, dto: SubmitDeliverableDto) {
+    const milestone = await this.prisma.milestone.findUnique({
+      where: { id: milestoneId },
+      include: { contract: true },
+    });
+
+    if (!milestone) {
+      throw new NotFoundException('Milestone not found');
+    }
+
+    const isFreelancer = milestone.contract.freelancerId === actorId;
+    const isAgencyMember = await this.isOrgActiveMember(
+      milestone.contract.organizationId,
+      actorId,
+    );
+    if (!isFreelancer && !isAgencyMember) {
+      throw new ForbiddenException('Only the assigned freelancer or agency team can submit deliverables.');
+    }
+
+    const submittableStates: MilestoneStatus[] = [
+      MilestoneStatus.FUNDED,
+      MilestoneStatus.IN_PROGRESS,
+      MilestoneStatus.REVISION_REQUESTED,
+    ];
+    if (!submittableStates.includes(milestone.status)) {
+      throw new BadRequestException(
+        `Deliverables cannot be submitted while milestone is ${milestone.status}. Fund milestone first.`,
+      );
+    }
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      const deliverable = await tx.deliverable.create({
+        data: {
+          milestoneId,
+          submittedById: actorId,
+          notes: dto.notes.trim(),
+          ...(dto.fileRefs !== undefined
+            ? { fileRefs: dto.fileRefs as Prisma.InputJsonValue }
+            : {}),
+          status: DeliverableStatus.SUBMITTED,
+        },
+      });
+
+      const updatedMilestone = await tx.milestone.update({
+        where: { id: milestoneId },
+        data: { status: MilestoneStatus.SUBMITTED },
+      });
+
+      return {
+        deliverable,
+        milestoneStatus: updatedMilestone.status,
+      };
+    });
+
+    return toJsonSafe(result);
+  }
+
+  /**
+   * Client reviews a submitted deliverable and approves (ready for Finance payout release)
+   * or requests revisions.
+   */
+  async reviewMilestoneDeliverable(
+    milestoneId: string,
+    actorId: string,
+    dto: ReviewDeliverableDto,
+  ) {
+    const milestone = await this.prisma.milestone.findUnique({
+      where: { id: milestoneId },
+      include: { contract: true },
+    });
+
+    if (!milestone) {
+      throw new NotFoundException('Milestone not found');
+    }
+
+    const isClientMgr = await this.isOrgManager(milestone.contract.organizationId, actorId);
+    if (milestone.contract.clientId !== actorId && !isClientMgr) {
+      throw new ForbiddenException('Only the hiring client can approve or request milestone revisions.');
+    }
+
+    if (
+      milestone.status !== MilestoneStatus.SUBMITTED &&
+      milestone.status !== MilestoneStatus.UNDER_REVIEW
+    ) {
+      throw new BadRequestException(
+        `Milestone is ${milestone.status}; review requires SUBMITTED or UNDER_REVIEW state.`,
+      );
+    }
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      if (dto.deliverableId) {
+        await tx.deliverable.update({
+          where: { id: dto.deliverableId },
+          data: {
+            status:
+              dto.decision === 'APPROVE'
+                ? DeliverableStatus.ACCEPTED
+                : DeliverableStatus.REVISION_REQUESTED,
+            reviewFeedback: dto.feedback?.trim() || null,
+          },
+        });
+      }
+
+      const nextStatus =
+        dto.decision === 'APPROVE'
+          ? MilestoneStatus.APPROVED
+          : MilestoneStatus.REVISION_REQUESTED;
+
+      return tx.milestone.update({
+        where: { id: milestoneId },
+        data: {
+          status: nextStatus,
+          ...(dto.decision === 'REQUEST_REVISION'
+            ? { revisionCount: { increment: 1 } }
+            : {}),
+        },
+      });
+    });
+
+    return toJsonSafe(result);
+  }
+
+  async createTask(contractId: string, actorId: string, dto: CreateProjectTaskDto) {
+    await this.requireContractParticipant(contractId, actorId);
+    const task = await this.prisma.projectTask.create({
+      data: {
+        contractId,
+        title: dto.title.trim(),
+        description: dto.description?.trim() || null,
+        assigneeId: dto.assigneeId ?? null,
+        priority: dto.priority ?? 'MEDIUM',
+        status: TaskStatus.TODO,
+        dueAt: dto.dueAt ? new Date(dto.dueAt) : null,
+      },
+    });
+    return toJsonSafe(task);
+  }
+
+  async updateTask(
+    contractId: string,
+    taskId: string,
+    actorId: string,
+    dto: UpdateProjectTaskDto,
+  ) {
+    await this.requireContractParticipant(contractId, actorId);
+    const task = await this.prisma.projectTask.findUnique({ where: { id: taskId } });
+    if (!task || task.contractId !== contractId) {
+      throw new NotFoundException('Project task not found');
+    }
+
+    const updated = await this.prisma.projectTask.update({
+      where: { id: taskId },
+      data: {
+        ...(dto.status !== undefined ? { status: dto.status } : {}),
+        ...(dto.priority !== undefined ? { priority: dto.priority } : {}),
+        ...(dto.assigneeId !== undefined ? { assigneeId: dto.assigneeId } : {}),
+      },
+    });
+    return toJsonSafe(updated);
+  }
+
+  async logTimeEntry(contractId: string, actorId: string, dto: LogTimeEntryDto) {
+    const contract = await this.requireContractParticipant(contractId, actorId);
+    const isFreelancer = contract.freelancerId === actorId;
+    const isAgencyMember = await this.isOrgActiveMember(contract.organizationId, actorId);
+    if (!isFreelancer && !isAgencyMember) {
+      throw new ForbiddenException('Only the contracted freelancer or agency member can log work time.');
+    }
+
+    const startedAt = new Date(dto.startedAt);
+    const endedAt = dto.endedAt ? new Date(dto.endedAt) : null;
+    if (endedAt && endedAt < startedAt) {
+      throw new BadRequestException('endedAt cannot precede startedAt.');
+    }
+
+    const entry = await this.prisma.timeEntry.create({
+      data: {
+        contractId,
+        userId: actorId,
+        startedAt,
+        endedAt,
+        durationMinutes: dto.durationMinutes,
+        isBillable: dto.isBillable ?? true,
+        note: dto.note?.trim() || null,
+      },
+    });
+
+    return toJsonSafe(entry);
+  }
+
+  /**
+   * Allows verified contract parties to leave a single review once at least one milestone
+   * has been approved/settled or the contract completed.
+   */
+  async submitReview(contractId: string, actorId: string, dto: SubmitContractReviewDto) {
+    const contract = await this.requireContractParticipant(contractId, actorId);
+
+    const hasVerifiedCompletion =
+      contract.status === ContractStatus.COMPLETED ||
+      contract.milestones.some(
+        (m) => m.status === MilestoneStatus.APPROVED || m.status === MilestoneStatus.SETTLED,
+      );
+
+    if (!hasVerifiedCompletion) {
+      throw new BadRequestException(
+        'Reviews require at least one approved/settled milestone or a completed contract.',
+      );
+    }
+
+    const existing = await this.prisma.review.findUnique({
+      where: { contractId_authorId: { contractId, authorId: actorId } },
+    });
+    if (existing) {
+      throw new ConflictException('You have already submitted a review for this contract.');
+    }
+
+    const targetUserId =
+      contract.clientId === actorId ? contract.freelancerId : contract.clientId;
+
+    const review = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.review.create({
+        data: {
+          contractId,
+          authorId: actorId,
+          targetUserId,
+          rating: dto.rating,
+          comment: dto.comment.trim(),
+        },
+      });
+
+      const stats = await tx.review.aggregate({
+        where: { targetUserId, isModerated: false },
+        _avg: { rating: true },
+      });
+      const avg = stats._avg.rating ?? dto.rating;
+
+      if (targetUserId === contract.freelancerId) {
+        await tx.freelancerProfile.updateMany({
+          where: { userId: targetUserId },
+          data: { averageRating: avg },
+        });
+      } else {
+        await tx.clientProfile.updateMany({
+          where: { userId: targetUserId },
+          data: { averageRating: avg },
+        });
+      }
+
+      return created;
+    });
+
+    return toJsonSafe(review);
+  }
+
+  /**
+   * Opens a formal dispute on a contract or milestone and freezes active progression.
+   */
+  async openDispute(contractId: string, actorId: string, dto: OpenDisputeDto) {
+    const contract = await this.requireContractParticipant(contractId, actorId);
+
+    if (dto.milestoneId) {
+      const targetMilestone = await this.prisma.milestone.findUnique({
+        where: { id: dto.milestoneId },
+        select: { id: true, contractId: true },
+      });
+      if (!targetMilestone || targetMilestone.contractId !== contractId) {
+        throw new BadRequestException('Milestone does not belong to this contract.');
+      }
+    }
+
+    const dispute = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.dispute.create({
+        data: {
+          contractId,
+          milestoneId: dto.milestoneId ?? null,
+          openedById: actorId,
+          reason: dto.reason.trim(),
+          evidenceNotes: dto.evidenceNotes.trim(),
+          ...(dto.evidenceFiles !== undefined
+            ? { evidenceFiles: dto.evidenceFiles as Prisma.InputJsonValue }
+            : {}),
+          status: DisputeStatus.OPEN,
+        },
+      });
+
+      await tx.contract.update({
+        where: { id: contract.id },
+        data: { status: ContractStatus.DISPUTED },
+      });
+
+      if (dto.milestoneId) {
+        await tx.milestone.update({
+          where: { id: dto.milestoneId },
+          data: { status: MilestoneStatus.DISPUTED },
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          actorId,
+          action: 'DISPUTE_OPENED',
+          targetType: 'Dispute',
+          targetId: created.id,
+          metadata: { contractId, milestoneId: dto.milestoneId ?? null },
+        },
+      });
+
+      return created;
+    });
+
+    return toJsonSafe(dispute);
+  }
+}
