@@ -49,4 +49,17 @@ Stores explicit user privacy, notification, and AI consent controls (`userId @un
 ### 6. `chat.blocked_users` (`BlockedUser`)
 Enforces mutual DM & file/message blocking (`@@unique([blockerId, blockedId])`, indexed on `blockedId`):
 
-- Checked in `ChatService.startDirectChat`, `ChatService.createMessage`, `CircleService.getPublicProfile`, and `CircleService.searchUsers`.
+- Checked in `ChatService.startDirectChat`, `ChatService.createMessage`, `CircleService.getPublicProfile`, `CircleService.searchUsers`, and `CircleCallsService.startOrJoinCall`.
+
+### 7. Rich Messaging & Bookmarks (Phase 2)
+- **`chat.message_reactions` (`MessageReaction`)**: Normalized `(messageId, userId, emoji)` toggleable emoji reactions (`@@unique([messageId, userId, emoji])`).
+- **`chat.pinned_messages` (`PinnedMessage`)**: Channel-scoped pinned messages (`@@unique([channelId, messageId])`).
+- **`chat.saved_messages` (`SavedMessage`)**: Private user bookmarks with optional personal notes (`@@unique([userId, messageId])`).
+- **`chat.message_read_receipts` (`MessageReadReceipt`)**: Privacy-aware read receipts (`@@unique([messageId, userId])`), suppressed whenever `CirclePreference.readReceiptsEnabled` is `false`.
+- **`chat.message_drafts` (`MessageDraft`)**: Cross-device composer drafts (`@@unique([channelId, userId])`).
+- `chat.chat_messages`: Extended with `clientMessageId` (`@@unique([senderId, clientMessageId])` for idempotent retries/outbox), `forwardedFromId`, and self-referential `replyTo` relation.
+
+### 8. Cross-Device & Adaptive Video Calls (Phase 2)
+- **`chat.call_sessions` (`CallSession`)**: Tracks `DIRECT_ONE_TO_ONE`, `GROUP_CALL`, `HUDDLE`, and `STAGE` sessions (`RINGING | ACTIVE | ENDED`), with `qualityMode` (`AUTO | HIGH_HD | BALANCED | LOW_BANDWIDTH | AUDIO_ONLY`).
+- **`chat.call_participants` (`CallParticipant`)**: Tracks active devices per user (`@@unique([sessionId, userId, deviceKey])`), enabling simultaneous multi-device call participation, hold (`isOnHold`), screen share, and device-to-device live call transfer (`leftAt`).
+

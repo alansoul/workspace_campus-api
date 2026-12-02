@@ -263,6 +263,16 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     return { status: 'left', channelId };
   }
 
+  emitToChannel(channelId: string, event: string, payload: unknown): void {
+    if (!this.server || !channelId) return;
+    this.server.to(channelId).emit(event, payload);
+  }
+
+  emitToUser(userId: string, event: string, payload: unknown): void {
+    if (!this.server || !userId) return;
+    this.server.to(`user:${userId}`).emit(event, payload);
+  }
+
   @SubscribeMessage('sendMessage')
   async handleMessage(
     @ConnectedSocket() client: Socket,
@@ -270,6 +280,44 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     payload: {
       channelId: string;
       content: string;
+      clientMessageId?: string;
+      forwardedFromId?: string;
+      replyToId?: string;
+      fileUrl?: string;
+      fileType?: string;
+      fileName?: string;
+      fileSize?: number;
+    },
+  ) {
+    return this.handleUnifiedMessageSend(client, payload);
+  }
+
+  @SubscribeMessage('circle:message:send')
+  async handleCircleMessageSend(
+    @ConnectedSocket() client: Socket,
+    @MessageBody()
+    payload: {
+      channelId: string;
+      content: string;
+      clientMessageId?: string;
+      forwardedFromId?: string;
+      replyToId?: string;
+      fileUrl?: string;
+      fileType?: string;
+      fileName?: string;
+      fileSize?: number;
+    },
+  ) {
+    return this.handleUnifiedMessageSend(client, payload);
+  }
+
+  private async handleUnifiedMessageSend(
+    client: Socket,
+    payload: {
+      channelId: string;
+      content: string;
+      clientMessageId?: string;
+      forwardedFromId?: string;
       replyToId?: string;
       fileUrl?: string;
       fileType?: string;
@@ -280,7 +328,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     const user = client.data.user as AuthenticatedUser | undefined;
     if (!user?.sub) {
       client.emit('error', { message: 'Authentication required to post messages.' });
-      return;
+      return { error: 'Unauthorized' };
     }
 
     if (!payload.channelId || (!payload.content?.trim() && !payload.fileUrl)) return;
@@ -294,6 +342,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         senderId: user.sub,
         senderName,
         content: payload.content?.trim() || '',
+        clientMessageId: payload.clientMessageId,
+        forwardedFromId: payload.forwardedFromId,
         replyToId: payload.replyToId,
         fileUrl: payload.fileUrl,
         fileType: payload.fileType,
@@ -304,10 +354,76 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       this.server.to(payload.channelId).emit('newMessage', message);
       return message;
     } catch (err: unknown) {
-      client.emit('error', {
-        message: err instanceof Error ? err.message : 'Unable to send message.',
+      const msg = err instanceof Error ? err.message : 'Unable to send message.';
+      client.emit('error', { message: msg });
+      return { error: msg };
+    }
+  }
+
+  @SubscribeMessage('circle:typing:start')
+  async handleTypingStart(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() payload: { channelId: string },
+  ) {
+    return this.broadcastTyping(client, payload?.channelId, true);
+  }
+
+  @SubscribeMessage('circle:typing:stop')
+  async handleTypingStop(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() payload: { channelId: string },
+  ) {
+    return this.broadcastTyping(client, payload?.channelId, false);
+  }
+
+  private async broadcastTyping(
+    client: Socket,
+    channelId: string | undefined,
+    isTyping: boolean,
+  ) {
+    const user = client.data.user as AuthenticatedUser | undefined;
+    if (!user?.sub || !channelId) return { error: 'Unauthorized' };
+
+    try {
+      await this.chatService.assertChannelAccess(channelId, user.sub);
+      const flags = await this.chatService.getCirclePrivacyFlags(user.sub);
+      if (!flags.typingIndicatorsEnabled) {
+        return { suppressed: true };
+      }
+
+      client.to(channelId).emit('circle:typing:update', {
+        channelId,
+        userId: user.sub,
+        name: user.fullName || user.email?.split('@')[0] || 'Peer',
+        isTyping,
       });
-      return;
+      return { ok: true };
+    } catch (err: unknown) {
+      return { error: err instanceof Error ? err.message : 'Access denied' };
+    }
+  }
+
+  @SubscribeMessage('circle:read:update')
+  async handleReadReceipt(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() payload: { channelId: string; messageId: string },
+  ) {
+    const user = client.data.user as AuthenticatedUser | undefined;
+    if (!user?.sub || !payload?.channelId || !payload?.messageId) {
+      return { error: 'Invalid read receipt payload' };
+    }
+    try {
+      const receipt = await this.chatService.recordReadReceipt(
+        user.sub,
+        payload.channelId,
+        payload.messageId,
+      );
+      if (receipt.recorded) {
+        this.server.to(payload.channelId).emit('circle:read:updated', receipt);
+      }
+      return receipt;
+    } catch (err: unknown) {
+      return { error: err instanceof Error ? err.message : 'Access denied' };
     }
   }
 

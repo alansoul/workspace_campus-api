@@ -207,19 +207,22 @@ export class ChatService implements OnModuleInit {
     if (userId) {
       await this.assertChannelAccess(channelId, userId);
     }
-    return (this.prisma as any).chatMessage.findMany({
+    const rows = await (this.prisma as any).chatMessage.findMany({
       where: { channelId },
       orderBy: { createdAt: 'asc' },
       take: limit,
     });
+    return this.hydrateMessages(rows, userId);
   }
 
-  // Creates text, image, PDF, or document messages
+  // Creates text, image, PDF, or document messages with idempotent clientMessageId support
   async createMessage(data: {
     channelId: string;
     senderId: string;
     senderName: string;
     content: string;
+    clientMessageId?: string;
+    forwardedFromId?: string;
     replyToId?: string;
     fileUrl?: string;
     fileType?: string;
@@ -239,7 +242,197 @@ export class ChatService implements OnModuleInit {
       }
     }
 
-    return (this.prisma as any).chatMessage.create({ data });
+    const cleanClientId = data.clientMessageId?.trim() || undefined;
+    if (cleanClientId && (this.prisma as any).chatMessage?.findFirst) {
+      const existing = await (this.prisma as any).chatMessage.findFirst({
+        where: {
+          senderId: data.senderId,
+          clientMessageId: cleanClientId,
+        },
+      });
+      if (existing) {
+        const [hydrated] = await this.hydrateMessages([existing], data.senderId);
+        return hydrated;
+      }
+    }
+
+    if (data.replyToId && (this.prisma as any).chatMessage?.findUnique) {
+      const parent = await (this.prisma as any).chatMessage.findUnique({
+        where: { id: data.replyToId },
+        select: { id: true, channelId: true },
+      });
+      if (!parent || parent.channelId !== data.channelId) {
+        throw new BadRequestException('Replied-to message does not belong to this channel.');
+      }
+    }
+
+    const created = await (this.prisma as any).chatMessage.create({
+      data: {
+        channelId: data.channelId,
+        senderId: data.senderId,
+        senderName: data.senderName,
+        content: data.content,
+        ...(cleanClientId ? { clientMessageId: cleanClientId } : {}),
+        ...(data.forwardedFromId ? { forwardedFromId: data.forwardedFromId } : {}),
+        ...(data.replyToId ? { replyToId: data.replyToId } : {}),
+        ...(data.fileUrl !== undefined ? { fileUrl: data.fileUrl } : {}),
+        ...(data.fileType !== undefined ? { fileType: data.fileType } : {}),
+        ...(data.fileName !== undefined ? { fileName: data.fileName } : {}),
+        ...(data.fileSize !== undefined ? { fileSize: data.fileSize } : {}),
+      },
+    });
+    const [hydrated] = await this.hydrateMessages([created], data.senderId);
+    return hydrated;
+  }
+
+  async hydrateMessages(messages: any[], viewerId?: string): Promise<any[]> {
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return [];
+    }
+
+    const messageIds = messages.map((m) => m.id).filter(Boolean);
+    const replyIds = Array.from(
+      new Set(messages.map((m) => m.replyToId).filter((id): id is string => Boolean(id))),
+    );
+
+    const reactionRepo = (this.prisma as any).messageReaction;
+    const pinRepo = (this.prisma as any).pinnedMessage;
+    const savedRepo = (this.prisma as any).savedMessage;
+    const receiptRepo = (this.prisma as any).messageReadReceipt;
+    const msgRepo = (this.prisma as any).chatMessage;
+
+    const [reactions, pins, savedRows, receiptRows, parentRows] = await Promise.all([
+      reactionRepo?.findMany && messageIds.length > 0
+        ? reactionRepo.findMany({ where: { messageId: { in: messageIds } } })
+        : [],
+      pinRepo?.findMany && messageIds.length > 0
+        ? pinRepo.findMany({ where: { messageId: { in: messageIds } } })
+        : [],
+      savedRepo?.findMany && viewerId && messageIds.length > 0
+        ? savedRepo.findMany({
+            where: { userId: viewerId, messageId: { in: messageIds } },
+            select: { messageId: true },
+          })
+        : [],
+      receiptRepo?.findMany && messageIds.length > 0
+        ? receiptRepo.findMany({
+            where: { messageId: { in: messageIds } },
+            select: { messageId: true, userId: true },
+          })
+        : [],
+      msgRepo?.findMany && replyIds.length > 0
+        ? msgRepo.findMany({
+            where: { id: { in: replyIds } },
+            select: {
+              id: true,
+              senderId: true,
+              senderName: true,
+              content: true,
+              fileUrl: true,
+              fileType: true,
+              fileName: true,
+              isDeleted: true,
+            },
+          })
+        : [],
+    ]);
+
+    const reactionsMap = new Map<
+      string,
+      Map<string, { emoji: string; count: number; reactedByMe: boolean }>
+    >();
+    for (const r of reactions) {
+      let byEmoji = reactionsMap.get(r.messageId);
+      if (!byEmoji) {
+        byEmoji = new Map();
+        reactionsMap.set(r.messageId, byEmoji);
+      }
+      const existing = byEmoji.get(r.emoji) ?? {
+        emoji: r.emoji,
+        count: 0,
+        reactedByMe: false,
+      };
+      existing.count += 1;
+      if (viewerId && r.userId === viewerId) {
+        existing.reactedByMe = true;
+      }
+      byEmoji.set(r.emoji, existing);
+    }
+
+    const pinByMessageId = new Map<string, string>(
+      pins.map((p: { messageId: string; pinnedById: string }) => [p.messageId, p.pinnedById]),
+    );
+    const savedSet = new Set<string>(
+      savedRows.map((s: { messageId: string }) => s.messageId),
+    );
+
+    const readsMap = new Map<string, Set<string>>();
+    for (const rec of receiptRows) {
+      let set = readsMap.get(rec.messageId);
+      if (!set) {
+        set = new Set();
+        readsMap.set(rec.messageId, set);
+      }
+      set.add(rec.userId);
+    }
+
+    const parentMap = new Map<string, any>(parentRows.map((p: any) => [p.id, p]));
+
+    return messages.map((msg) => {
+      const emojiMap = reactionsMap.get(msg.id);
+      const readers = readsMap.get(msg.id);
+      const pinnedById = pinByMessageId.get(msg.id) ?? null;
+      return {
+        ...msg,
+        replyTo: msg.replyToId ? (parentMap.get(msg.replyToId) ?? null) : null,
+        reactionsSummary: emojiMap ? Array.from(emojiMap.values()) : [],
+        isPinned: pinnedById !== null,
+        pinnedById,
+        isSaved: savedSet.has(msg.id),
+        readByCount: readers ? readers.size : 0,
+      };
+    });
+  }
+
+  async getCirclePrivacyFlags(userId: string): Promise<{
+    typingIndicatorsEnabled: boolean;
+    readReceiptsEnabled: boolean;
+  }> {
+    const repo = (this.prisma as any).circlePreference;
+    if (!repo?.findUnique) {
+      return { typingIndicatorsEnabled: true, readReceiptsEnabled: true };
+    }
+    const prefs = await repo.findUnique({
+      where: { userId },
+      select: { typingIndicatorsEnabled: true, readReceiptsEnabled: true },
+    });
+    return {
+      typingIndicatorsEnabled: prefs?.typingIndicatorsEnabled ?? true,
+      readReceiptsEnabled: prefs?.readReceiptsEnabled ?? true,
+    };
+  }
+
+  async recordReadReceipt(
+    userId: string,
+    channelId: string,
+    messageId: string,
+  ): Promise<{ recorded: boolean; channelId: string; messageId: string; userId: string; readAt: Date }> {
+    await this.assertChannelAccess(channelId, userId);
+    const flags = await this.getCirclePrivacyFlags(userId);
+    const now = new Date();
+    if (!flags.readReceiptsEnabled) {
+      return { recorded: false, channelId, messageId, userId, readAt: now };
+    }
+
+    const repo = (this.prisma as any).messageReadReceipt;
+    if (repo?.upsert) {
+      await repo.upsert({
+        where: { messageId_userId: { messageId, userId } },
+        create: { channelId, messageId, userId, readAt: now },
+        update: { readAt: now },
+      });
+    }
+    return { recorded: true, channelId, messageId, userId, readAt: now };
   }
 
   /**
