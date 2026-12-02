@@ -4,10 +4,11 @@ import {
   ForbiddenException,
   Injectable,
   InternalServerErrorException,
+  NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { Prisma } from '@prisma/client';
+import { OrganizationMemberStatus, Prisma, WorkspaceMode } from '@prisma/client';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../../prisma.service.js';
 import { PasswordService } from './password.service.js';
@@ -20,7 +21,15 @@ import {
   SetPasswordDto,
   ResetPasswordDto,
   UpdateProfileDto,
+  SwitchWorkspaceModeDto,
 } from '../dto/auth.dto.js';
+
+const ADMIN_CAPABLE_ROLES = new Set([
+  'ADMIN',
+  'SUPER_ADMIN',
+  'SUPPORT_OPERATOR',
+  'FINANCE_OPERATOR',
+]);
 
 type UserWithRelations = Prisma.UserGetPayload<{
   include: { university: true; password: true };
@@ -409,7 +418,7 @@ export class AuthService {
     }
 
     // Returning user with password: full login using the exact email they signed in with
-    const accessToken = await this.signToken(
+    const { accessToken, refreshToken } = await this.issueAuthSession(
       user.id,
       normalizedEmail,
       user.role,
@@ -422,6 +431,7 @@ export class AuthService {
       requiresPasswordSetup: false,
       accessToken,
       token: accessToken,
+      refreshToken,
       user: {
         id: user.id,
         email: normalizedEmail,
@@ -493,7 +503,7 @@ export class AuthService {
       throw new InternalServerErrorException('Failed to finalize account.');
     }
 
-    const accessToken = await this.signToken(
+    const { accessToken, refreshToken } = await this.issueAuthSession(
       refreshed.id,
       refreshed.email,
       refreshed.role,
@@ -505,6 +515,7 @@ export class AuthService {
       message: 'Password created. Welcome to Northstar!',
       accessToken,
       token: accessToken,
+      refreshToken,
       user: {
         id: refreshed.id,
         email: refreshed.email,
@@ -597,7 +608,7 @@ export class AuthService {
       include: { university: true },
     });
 
-    const accessToken = await this.signToken(
+    const { accessToken, refreshToken } = await this.issueAuthSession(
       updated.id,
       updated.email,
       updated.role,
@@ -608,6 +619,7 @@ export class AuthService {
     return {
       message: 'Campus email linked successfully!',
       accessToken,
+      refreshToken,
       user: {
         id: updated.id,
         email: updated.email,
@@ -660,7 +672,7 @@ export class AuthService {
         return created;
       });
 
-      const accessToken = await this.signToken(
+      const { accessToken, refreshToken } = await this.issueAuthSession(
         user.id,
         user.email,
         user.role,
@@ -672,6 +684,7 @@ export class AuthService {
         message: 'Registration successful!',
         accessToken,
         token: accessToken,
+        refreshToken,
         user: {
           id: user.id,
           email: user.email,
@@ -701,7 +714,7 @@ export class AuthService {
     return this.verifyOtp({ email, otp, fullName });
   }
 
-  async login(dto: LoginDto) {
+  async login(dto: LoginDto, deviceInfo?: string, ipAddress?: string) {
     const normalizedEmail = dto.email.toLowerCase().trim();
     const user = await this.findUserByAnyEmail(normalizedEmail);
 
@@ -730,17 +743,20 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials');
     }
 
-    const accessToken = await this.signToken(
+    const { accessToken, refreshToken } = await this.issueAuthSession(
       user.id,
       normalizedEmail,
       user.role,
       user.universityId,
       user.fullName,
+      deviceInfo,
+      ipAddress,
     );
 
     return {
       accessToken,
       token: accessToken,
+      refreshToken,
       user: {
         id: user.id,
         email: normalizedEmail,
@@ -802,6 +818,16 @@ export class AuthService {
 
     // Institution and account information
     role: user.role,
+    activeWorkspaceMode: user.activeWorkspaceMode ?? WorkspaceMode.FREELANCER,
+    activeOrganizationId: user.activeOrganizationId ?? null,
+    isClientEnabled: user.isClientEnabled ?? true,
+    isFreelancerEnabled: user.isFreelancerEnabled ?? true,
+    isTwoFactorEnabled: user.isTwoFactorEnabled ?? false,
+    capabilities: {
+      isClientEnabled: user.isClientEnabled ?? true,
+      isFreelancerEnabled: user.isFreelancerEnabled ?? true,
+      isAdminCapable: ADMIN_CAPABLE_ROLES.has(user.role),
+    },
     universityId: user.universityId,
     universityName: user.university?.name ?? null,
     institutionalEmail: user.institutionalEmail ?? null,
@@ -894,7 +920,7 @@ export class AuthService {
       include: { university: true },
     });
 
-    const accessToken = await this.signToken(
+    const { accessToken, refreshToken } = await this.issueAuthSession(
       updated.id,
       updated.email,
       updated.role,
@@ -905,6 +931,7 @@ export class AuthService {
     return {
       message: 'Campus email unlinked successfully.',
       accessToken,
+      refreshToken,
       user: {
         id: updated.id,
         email: updated.email,
@@ -953,7 +980,7 @@ export class AuthService {
       }
     });
 
-    const accessToken = await this.signToken(
+    const { accessToken, refreshToken } = await this.issueAuthSession(
       user.id,
       user.email,
       user.role,
@@ -965,6 +992,7 @@ export class AuthService {
       message: 'Password reset successfully!',
       accessToken,
       token: accessToken,
+      refreshToken,
       user: {
         id: user.id,
         email: user.email,
@@ -1031,16 +1059,18 @@ export class AuthService {
       throw new UnauthorizedException('Your account has been suspended.');
     }
 
-    const accessToken = await this.signToken(
+    const { accessToken, refreshToken } = await this.issueAuthSession(
       user.id,
       user.email,
       user.role,
       user.universityId,
       user.fullName,
+      'Google OAuth Web/App',
     );
 
     return {
       accessToken,
+      refreshToken,
       user: {
         id: user.id,
         email: user.email,
@@ -1068,9 +1098,42 @@ export class AuthService {
     });
   }
 
+  private async issueAuthSession(
+    userId: string,
+    email: string,
+    role: string,
+    universityId: string | null | undefined,
+    fullName: string,
+    deviceInfo?: string,
+    ipAddress?: string,
+  ): Promise<{ accessToken: string; refreshToken: string | null; sessionId: string | null }> {
+    const sessionDelegate = (this.prisma as { session?: { create?: unknown } } | undefined)
+      ?.session;
+    if (typeof sessionDelegate?.create === 'function') {
+      return this.createSession(
+        userId,
+        email,
+        role,
+        universityId,
+        fullName,
+        deviceInfo,
+        ipAddress,
+      );
+    }
+
+    const accessToken = await this.signToken(
+      userId,
+      email,
+      role,
+      universityId,
+      fullName,
+    );
+    return { accessToken, refreshToken: null, sessionId: null };
+  }
+
   /**
-   * Generates a short-lived 15-minute Access Token and a secure random Refresh Token.
-   * Stores the SHA-256 hash of the Refresh Token in the PostgreSQL `Session` table.
+   * Generates a short-lived 15-minute Access Token bound to the database Session ID (`sid`)
+   * and a secure random Refresh Token stored hashed in `Session`.
    */
   async createSession(
     userId: string,
@@ -1081,19 +1144,7 @@ export class AuthService {
     deviceInfo?: string,
     ipAddress?: string,
   ) {
-    // 1. Short-lived Access Token (15 minutes)
-    const accessToken = await this.jwtService.signAsync(
-      {
-        sub: userId,
-        email,
-        role,
-        universityId: universityId || null,
-        fullName,
-      },
-      { expiresIn: '15m' },
-    );
-
-    // 2. Cryptographically secure 64-character random refresh token
+    // 1. Cryptographically secure 64-character random refresh token
     const refreshToken = crypto.randomBytes(32).toString('hex');
     const refreshTokenHash = crypto
       .createHash('sha256')
@@ -1102,7 +1153,7 @@ export class AuthService {
 
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
-    // 3. Persist session in Neon PostgreSQL
+    // 2. Persist session first so access token includes immutable `sid`
     const session = await this.prisma.session.create({
       data: {
         userId,
@@ -1113,6 +1164,19 @@ export class AuthService {
         isRevoked: false,
       },
     });
+
+    // 3. Short-lived Access Token (15 minutes) bound to Session ID
+    const accessToken = await this.jwtService.signAsync(
+      {
+        sub: userId,
+        email,
+        role,
+        universityId: universityId || null,
+        fullName,
+        sid: session.id,
+      },
+      { expiresIn: '15m' },
+    );
 
     return {
       accessToken,
@@ -1200,5 +1264,132 @@ export class AuthService {
       where: { userId },
       data: { isRevoked: true },
     });
+  }
+
+  /**
+   * Switches a single user account between CLIENT, FREELANCER, AGENCY, and verified ADMIN modes.
+   */
+  async switchWorkspaceMode(userId: string, dto: SwitchWorkspaceModeDto) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        role: true,
+        isClientEnabled: true,
+        isFreelancerEnabled: true,
+        activeOrganizationId: true,
+      },
+    });
+
+    if (!user) {
+      throw new UnauthorizedException('User no longer exists.');
+    }
+
+    if (dto.mode === WorkspaceMode.ADMIN && !ADMIN_CAPABLE_ROLES.has(user.role)) {
+      throw new ForbiddenException(
+        'Admin workspace requires verified administrator privileges.',
+      );
+    }
+
+    if (dto.mode === WorkspaceMode.CLIENT && !user.isClientEnabled) {
+      throw new ForbiddenException('Client workspace mode is disabled for this account.');
+    }
+
+    if (dto.mode === WorkspaceMode.FREELANCER && !user.isFreelancerEnabled) {
+      throw new ForbiddenException('Freelancer workspace mode is disabled for this account.');
+    }
+
+    let nextOrganizationId = user.activeOrganizationId ?? null;
+    if (dto.mode === WorkspaceMode.AGENCY || dto.organizationId) {
+      const targetOrganizationId = dto.organizationId ?? user.activeOrganizationId;
+      if (!targetOrganizationId) {
+        throw new ForbiddenException(
+          'Select an active agency organization before entering Agency workspace.',
+        );
+      }
+
+      const membership = await this.prisma.organizationMember.findFirst({
+        where: {
+          organizationId: targetOrganizationId,
+          userId,
+          status: OrganizationMemberStatus.ACTIVE,
+        },
+        select: { id: true, organizationId: true },
+      });
+
+      if (!membership) {
+        throw new ForbiddenException(
+          'Access denied: you must be an active member of this organization.',
+        );
+      }
+      nextOrganizationId = membership.organizationId;
+    }
+
+    const updated = await this.prisma.user.update({
+      where: { id: userId },
+      data: {
+        activeWorkspaceMode: dto.mode,
+        activeOrganizationId: nextOrganizationId,
+      },
+      select: {
+        id: true,
+        activeWorkspaceMode: true,
+        activeOrganizationId: true,
+        isClientEnabled: true,
+        isFreelancerEnabled: true,
+      },
+    });
+
+    return {
+      activeWorkspaceMode: updated.activeWorkspaceMode,
+      activeOrganizationId: updated.activeOrganizationId ?? null,
+      capabilities: {
+        isClientEnabled: updated.isClientEnabled,
+        isFreelancerEnabled: updated.isFreelancerEnabled,
+        isAdminCapable: ADMIN_CAPABLE_ROLES.has(user.role),
+      },
+    };
+  }
+
+  /**
+   * Lists non-sensitive session metadata for security device management.
+   */
+  async listUserSessions(userId: string) {
+    return this.prisma.session.findMany({
+      where: { userId },
+      orderBy: { createdAt: 'desc' },
+      take: 25,
+      select: {
+        id: true,
+        deviceInfo: true,
+        ipAddress: true,
+        isRevoked: true,
+        expiresAt: true,
+        createdAt: true,
+      },
+    });
+  }
+
+  /**
+   * Revokes a single session owned by the authenticated user.
+   */
+  async revokeUserSessionById(userId: string, sessionId: string) {
+    const existing = await this.prisma.session.findUnique({
+      where: { id: sessionId },
+      select: { id: true, userId: true, isRevoked: true },
+    });
+
+    if (!existing || existing.userId !== userId) {
+      throw new NotFoundException('Session not found');
+    }
+
+    if (!existing.isRevoked) {
+      await this.prisma.session.update({
+        where: { id: sessionId },
+        data: { isRevoked: true },
+      });
+    }
+
+    return { revoked: true, sessionId };
   }
 }

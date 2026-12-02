@@ -2,9 +2,11 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
+  Param,
   Patch,
   Post,
   Query,
@@ -27,6 +29,7 @@ import {
   LinkCampusRequestDto,
   LinkCampusVerifyDto,
   UpdateProfileDto,
+  SwitchWorkspaceModeDto,
 } from '../dto/auth.dto.js';
 import { JwtAuthGuard } from '../guards/jwt-auth.guard.js';
 import {
@@ -145,25 +148,24 @@ export class AuthController {
     );
 
     try {
-      const result = await this.authService.handleGoogleOAuthLogin(req.user);
+      const { accessToken, refreshToken, user } = await this.authService.handleGoogleOAuthLogin(req.user);
 
-      // Set cookie on the backend domain
-      res.cookie('token', result.accessToken, COOKIE_OPTIONS);
+      this.applySessionCookies(res, accessToken, refreshToken);
 
       if (nativeRedirect) {
         const nativeUrl = new URL(nativeRedirect);
-        nativeUrl.searchParams.set('token', result.accessToken);
+        nativeUrl.searchParams.set('token', accessToken);
         return res.redirect(nativeUrl.toString());
       }
 
       // Route through the frontend Next.js cookie bridge to set the cookie on vercel.app
       const targetUrl = new URL('/api/auth/callback', frontendUrl);
-      targetUrl.searchParams.set('token', result.accessToken);
-      if (result.user?.role) {
-        targetUrl.searchParams.set('role', result.user.role);
+      targetUrl.searchParams.set('token', accessToken);
+      if (user?.role) {
+        targetUrl.searchParams.set('role', user.role);
       }
-      if (result.user?.accountType) {
-        targetUrl.searchParams.set('accountType', result.user.accountType);
+      if (user?.accountType) {
+        targetUrl.searchParams.set('accountType', user.accountType);
       }
 
       return res.redirect(targetUrl.toString());
@@ -209,6 +211,23 @@ export class AuthController {
     return this.authService.requestOtp(dto);
   }
 
+  private applySessionCookies(
+    res: Response,
+    accessToken?: string | null,
+    refreshToken?: string | null,
+  ) {
+    if (accessToken) {
+      res.cookie('token', accessToken, COOKIE_OPTIONS);
+    }
+    if (refreshToken) {
+      res.cookie('refresh_token', refreshToken, {
+        ...COOKIE_OPTIONS,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+        path: '/api/auth/refresh',
+      });
+    }
+  }
+
   @Post(['verify-otp', 'otp/verify'])
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
@@ -222,16 +241,15 @@ export class AuthController {
       const {
         accessToken: _accessToken,
         token: _token,
+        refreshToken: _refreshToken,
         ...safeData
       } = result as any;
       return safeData;
     }
 
-    const { accessToken, token: _token, ...safeData } = result as any;
+    const { accessToken, token: _token, refreshToken, ...safeData } = result as any;
 
-    if (accessToken) {
-      res.cookie('token', accessToken, COOKIE_OPTIONS);
-    }
+    this.applySessionCookies(res, accessToken, refreshToken);
 
     return safeData;
   }
@@ -244,13 +262,12 @@ export class AuthController {
   ) {
     const result = await this.authService.setPassword(dto);
 
-    if (result.accessToken) {
-      res.cookie('token', result.accessToken, COOKIE_OPTIONS);
-    }
+    this.applySessionCookies(res, result.accessToken, (result as any).refreshToken);
 
     const {
       accessToken: _accessToken,
       token: _token,
+      refreshToken: _refreshToken,
       ...safeData
     } = result as any;
     return safeData;
@@ -265,13 +282,12 @@ export class AuthController {
   ) {
     const result = await this.authService.resetPassword(dto);
 
-    if (result.accessToken) {
-      res.cookie('token', result.accessToken, COOKIE_OPTIONS);
-    }
+    this.applySessionCookies(res, result.accessToken, (result as any).refreshToken);
 
     const {
       accessToken: _accessToken,
       token: _token,
+      refreshToken: _refreshToken,
       ...safeData
     } = result as any;
     return safeData;
@@ -281,18 +297,22 @@ export class AuthController {
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   async login(
+    @Req() req: Request,
     @Body() dto: LoginDto,
     @Res({ passthrough: true }) res: Response,
   ) {
-    const result = await this.authService.login(dto);
+    const result = await this.authService.login(
+      dto,
+      req.headers['user-agent'],
+      this.extractClientIp(req),
+    );
 
-    if (result.accessToken) {
-      res.cookie('token', result.accessToken, COOKIE_OPTIONS);
-    }
+    this.applySessionCookies(res, result.accessToken, (result as any).refreshToken);
 
     const {
       accessToken: _accessToken,
       token: _token,
+      refreshToken: _refreshToken,
       ...safeData
     } = result as any;
     return safeData;
@@ -319,16 +339,14 @@ export class AuthController {
     @Body() dto: LinkCampusVerifyDto,
     @Res({ passthrough: true }) res: Response,
   ) {
-    const { accessToken, ...safeResult } =
+    const { accessToken, refreshToken, ...safeResult } =
       await this.authService.verifyLinkCampus(
         user.sub,
         dto.institutionalEmail,
         dto.otp,
       );
 
-    if (accessToken) {
-      res.cookie('token', accessToken, COOKIE_OPTIONS);
-    }
+    this.applySessionCookies(res, accessToken, refreshToken);
 
     return safeResult;
   }
@@ -348,10 +366,10 @@ export class AuthController {
       dto.nativeChallengeToken,
       dto.nativeChallengeSolution,
     );
-    const { accessToken, token: _token, ...safeData } =
+    const { accessToken, token: _token, refreshToken, ...safeData } =
       await this.authService.verifyAndRegister(dto);
 
-    res.cookie('token', accessToken, COOKIE_OPTIONS);
+    this.applySessionCookies(res, accessToken, refreshToken);
 
     return safeData;
   }
@@ -438,8 +456,34 @@ export class AuthController {
 
   @Post('logout')
   @HttpCode(HttpStatus.OK)
-  logout(@Res({ passthrough: true }) res: Response) {
+  async logout(@Req() req: any, @Res({ passthrough: true }) res: Response) {
+    const rawRefreshToken =
+      req.cookies?.refresh_token ||
+      (req.headers?.['x-refresh-token'] as string | undefined);
+    if (rawRefreshToken) {
+      await this.authService.revokeSession(rawRefreshToken).catch(() => undefined);
+    }
+
+    const token =
+      req.cookies?.token ||
+      (req.headers?.authorization?.startsWith('Bearer ')
+        ? req.headers.authorization.split(' ')[1]
+        : null);
+    if (token) {
+      try {
+        const decoded = this.jwtService.decode(token) as { sub?: string; sid?: string } | null;
+        if (decoded?.sub && decoded?.sid) {
+          await this.authService
+            .revokeUserSessionById(decoded.sub, decoded.sid)
+            .catch(() => undefined);
+        }
+      } catch {
+        // Best-effort revocation for already-expired/malformed tokens
+      }
+    }
+
     res.clearCookie('token', { path: '/' });
+    res.clearCookie('refresh_token', { path: '/api/auth/refresh' });
     res.clearCookie('user_role', { path: '/' });
     res.clearCookie('account_type', { path: '/' });
     return { message: 'Signed out successfully' };
@@ -452,12 +496,10 @@ export class AuthController {
     @CurrentUser() user: AuthenticatedUser,
     @Res({ passthrough: true }) res: Response,
   ) {
-    const { accessToken, ...safeResult } =
+    const { accessToken, refreshToken, ...safeResult } =
       await this.authService.unlinkCampus(user.sub);
 
-    if (accessToken) {
-      res.cookie('token', accessToken, COOKIE_OPTIONS);
-    }
+    this.applySessionCookies(res, accessToken, refreshToken);
 
     res.cookie('account_type', 'INDIVIDUAL', {
       ...COOKIE_OPTIONS,
@@ -465,6 +507,32 @@ export class AuthController {
     });
 
     return safeResult;
+  }
+
+  @Post('switch-mode')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async switchWorkspaceMode(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: SwitchWorkspaceModeDto,
+  ) {
+    return this.authService.switchWorkspaceMode(user.sub, dto);
+  }
+
+  @Get('sessions')
+  @UseGuards(JwtAuthGuard)
+  async listSessions(@CurrentUser() user: AuthenticatedUser) {
+    return this.authService.listUserSessions(user.sub);
+  }
+
+  @Delete('sessions/:sessionId')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async revokeSessionById(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('sessionId') sessionId: string,
+  ) {
+    return this.authService.revokeUserSessionById(user.sub, sessionId);
   }
 }
 

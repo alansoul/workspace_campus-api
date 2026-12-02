@@ -1,12 +1,14 @@
 // campus-api/src/modules/iam/dto/auth.dto.ts
 import {
   IsEmail,
+  IsEnum,
   IsIn,
   IsInt,
   IsNotEmpty,
   IsNumber,
   IsOptional,
   IsString,
+  IsUUID,
   Matches,
   Max,
   MaxLength,
@@ -16,6 +18,7 @@ import {
   ArrayMaxSize,
   IsUrl,
 } from 'class-validator';
+import { WorkspaceMode } from '@prisma/client';
 
 export class RequestOtpDto {
   @IsEmail({}, { message: 'Must be a valid email address.' })
@@ -238,4 +241,15 @@ export class UpdateProfileDto {
   @Min(0)
   @Max(10)
   cgpa?: number | null;
+}
+
+export class SwitchWorkspaceModeDto {
+  @IsEnum(WorkspaceMode, {
+    message: 'Workspace mode must be CLIENT, FREELANCER, AGENCY, or ADMIN.',
+  })
+  mode!: WorkspaceMode;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'organizationId must be a valid UUID.' })
+  organizationId?: string;
 }

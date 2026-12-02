@@ -2,7 +2,7 @@ datasource db {
   provider  = "postgresql"
   url       = env("DATABASE_URL")
   directUrl = env("DIRECT_URL")
-  schemas   = ["iam", "university", "freelance", "chat"]
+  schemas   = ["iam", "university", "freelance", "finance", "chat"]
 }
 
 generator client {

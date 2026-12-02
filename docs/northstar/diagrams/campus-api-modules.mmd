@@ -1,0 +1,40 @@
+flowchart LR
+  App["AppModule<br/>(Global ThrottlerGuard + Sentry)"]
+
+  subgraph IAM["IamModule (/api/auth, /api/iam)"]
+    AuthCtrl["AuthController"]
+    AuthSvc["AuthService"]
+    OtpSvc["OtpService (Redis / Memory)"]
+    MailSvc["MailService (Resend/Brevo/SMTP)"]
+    PwdSvc["PasswordService (Argon2id)"]
+    Guards["JwtAuthGuard + RolesGuard + TurnstileService"]
+  end
+
+  subgraph UNI["UniversityModule (/api/university, /api/admin)"]
+    UniCtrl["UniversityController"]
+    AdminCtrl["AdminController"]
+    UniSvc["UniversityService"]
+    GmailSvc["GoogleGmailService + CampusEmailSyncService"]
+  end
+
+  subgraph CHAT["ChatModule (/api/chat + WebSocket)"]
+    ChatCtrl["ChatController (Multer + LiveKit Tokens)"]
+    ChatGw["ChatGateway (Socket.IO)"]
+    ChatSvc["ChatService"]
+  end
+
+  subgraph FREE["FreelanceModule (/api/freelance)"]
+    FreeCtrl["FreelanceController"]
+    FreeSvc["FreelanceService (Escrow Ledger)"]
+  end
+
+  subgraph AI["AiModule & CopilotModule (/api/ai, /api/copilot)"]
+    AiCtrl["AiController + AiService"]
+    CopilotCtrl["CopilotController + CopilotService"]
+  end
+
+  App --> IAM
+  App --> UNI
+  App --> CHAT
+  App --> FREE
+  App --> AI

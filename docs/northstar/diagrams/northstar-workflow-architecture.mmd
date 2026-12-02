@@ -1,0 +1,60 @@
+flowchart TB
+  subgraph Clients["Cross-Platform Clients (Unified Backend Contract)"]
+    direction LR
+    Web["campus-web (Next.js 16 + React 19)<br/>Public SEO (/, /find-work, /hire-talent)<br/>Workspaces (/workspace, /client, /agency, /admin)"]
+    Mobile["campus_mobile (Flutter 3.13 - Android / iOS)<br/>Adaptive Pastel Bento + Biometric Unlock + Push"]
+    Desktop["campus_mobile (Flutter 3.13 - Windows / macOS / Linux)<br/>Desktop Rail + Global Search + Keyboard Shortcuts"]
+  end
+
+  subgraph Edge["Edge Security & Realtime Transport"]
+    CF["Cloudflare CDN / WAF<br/>DDoS + Login Rate Limit + Bot Turnstile"]
+    Proxy["Next.js Proxy (src/proxy.ts)<br/>JWT Cookie Gate + Active Role Check"]
+    REST["NestJS REST API (/api/*)"]
+    WS["Socket.IO Gateway + Redis Adapter<br/>Presence, Typing, Read Receipts"]
+  end
+
+  subgraph Monolith["campus-api Modular Monolith (NestJS 12 + Global ValidationPipe & ThrottlerGuard)"]
+    IAM["IamModule<br/>JWT, Argon2id, OTP, OAuth, Dual Role Switch, Security Sessions"]
+    Profiles["ProfileModule<br/>FreelancerProfile, ClientProfile, Portfolio, Skills"]
+    Org["OrganizationModule<br/>Agency Profile, Invites, Member RBAC, Revenue Split"]
+    Mkt["MarketplaceModule<br/>Jobs (Global/Campus Scope), Categories, SavedJobs, Search & Explainable Ranking"]
+    Props["ProposalModule<br/>Proposals, Screening Q&A, Invitations, Shortlist & Hire-to-Contract"]
+    Contracts["Contract & ProjectModule<br/>Fixed/Hourly/Milestone Contracts, Kanban Tasks, Deliverables, TimeTracker, Disputes, Reviews"]
+    Finance["Finance & LedgerModule<br/>Payment, ProviderAccount, Idempotent Webhooks, Double-Entry Ledger, Settlement, Payout, Refund, Reconciliation"]
+    Chat["ChatModule<br/>Contract & Direct Threads, Multer/Cloudinary Signed Assets"]
+    Admin["Admin & AuditModule<br/>Moderation, Verification, Fee Config, Reconciliation Ops, Immutable AuditLog"]
+  end
+
+  subgraph Adapters["Sandbox-First PaymentProvider Interface & Infra"]
+    direction LR
+    PayIface{{"PaymentProvider Interface<br/>createVendorAccount · createOrder · verifyWebhook<br/>createTransfer · reverseTransfer · createRefund · fetchSettlement"}}
+    Rzp["RazorpayProvider<br/>(Razorpay Route Linked Accounts)"]
+    Cf["CashfreeProvider<br/>(Cashfree Easy Split Vendors)"]
+    PG[("Neon PostgreSQL 16 (Prisma Multi-Schema)<br/>iam · university · freelance · finance · chat · admin")]
+    Redis[("Upstash Redis<br/>Queues · Webhooks · Rate Limits")]
+    Storage["Cloudinary / S3<br/>Signed Uploads (Portfolios, Deliverables)"]
+    Obs["Sentry + OpenTelemetry<br/>Error & Request Tracing"]
+  end
+
+  Clients --> CF --> REST
+  Clients --> Proxy --> REST
+  Clients --> WS --> Chat
+
+  IAM --> PG
+  Profiles --> PG
+  Org --> PG
+  Mkt --> PG
+  Props --> PG
+  Contracts --> PG
+  Finance --> PG
+  Chat --> PG
+  Admin --> PG
+
+  IAM --> Redis
+  Finance --> Redis
+  Profiles --> Storage
+  Contracts --> Storage
+  Finance --> PayIface
+  PayIface --> Rzp
+  PayIface --> Cf
+  Monolith --> Obs

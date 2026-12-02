@@ -1,0 +1,6 @@
+stateDiagram-v2
+  [*] --> OPEN : Client posts Gig (universityId scoped)
+  OPEN --> IN_PROGRESS : Client accepts Proposal (creates FUNDS_HELD EscrowTransaction)
+  OPEN --> CANCELLED : Client cancels before award
+  IN_PROGRESS --> COMPLETED : Client releases Escrow (FUNDS_HELD -> RELEASED)
+  IN_PROGRESS --> CANCELLED : Refund issued (FUNDS_HELD -> REFUNDED)

@@ -10,6 +10,7 @@ import { HealthController } from './modules/health/health.controller.js';
 import { IamModule } from './modules/iam/iam.module.js';
 import { UniversityModule } from './modules/university/university.module.js';
 import { FreelanceModule } from './modules/freelance/freelance.module.js';
+import { FinanceModule } from './modules/finance/finance.module.js';
 import { ChatModule } from './modules/chat/chat.module.js';
 import { AiModule } from './modules/ai/ai.module.js';
 import { CopilotModule } from './modules/copilot/copilot.module.js';
@@ -24,6 +25,7 @@ import { CopilotModule } from './modules/copilot/copilot.module.js';
     IamModule,
     UniversityModule,
     FreelanceModule,
+    FinanceModule,
     ChatModule,
     AiModule,
     CopilotModule,

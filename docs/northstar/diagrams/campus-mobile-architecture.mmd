@@ -1,0 +1,18 @@
+flowchart TB
+  Boot["main.dart<br/>ProviderScope + SentryFlutter + Adaptive Light/Dark Theme"]
+  AuthState["AuthController -> LoginScreen | DashboardShell"]
+
+  subgraph Responsive["Adaptive DashboardShell (Breakpoint 900px)"]
+    Desktop["Desktop Bento Dashboard (>= 900px)<br/>Rail + Workspace Grid + Mochi Card"]
+    Mobile["Mobile Pastel Studio Bento (< 900px)<br/>Radial Ring + Hatched Pulse + FloatingPastelDock"]
+  end
+
+  subgraph Modules["Implemented Feature Modules (lib/features/*)"]
+    Acad["academics/<br/>Tasks, Assignments, Exams, Practicals, Notes, Events, Desk"]
+    ChatMod["chat/<br/>Channels, Direct Messages, LiveKit Calls"]
+    FreeMod["freelance/<br/>Gigs, Bids, Escrow Release"]
+    CopMod["copilot/ & settings/<br/>Mochi AI Sheet, Custom Coat Studio, Activity Tracker"]
+    AdmMod["admin/<br/>AdminConsoleView, User Status & Ticket Moderation"]
+  end
+
+  Boot --> AuthState --> Responsive --> Modules

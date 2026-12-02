@@ -43,7 +43,7 @@ jobs:
           DIRECT_URL: "postgresql://dummy:dummy@localhost:5432/dummy?sslmode=disable"
 
       - name: Run security regression tests
-        run: npx vitest run test/security/security-hardening.spec.ts
+        run: npx vitest run test/security/
 
       - name: Audit dependencies for critical vulnerabilities
         run: pnpm audit --prod --audit-level=critical

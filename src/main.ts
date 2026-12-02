@@ -18,7 +18,14 @@ async function bootstrap() {
   // Safe ESM body-parser limit (uses default express import)
   // Restrict JSON payload size while allowing multimodal image/video-frame Copilot attachments.
   // Large chat files (up to 100MB) are streamed via Multer in chat.controller.ts.
-  app.use(express.json({ limit: '6mb' }));
+  app.use(
+    express.json({
+      limit: '6mb',
+      verify: (req: express.Request & { rawBody?: Buffer }, _res, buf) => {
+        req.rawBody = buf;
+      },
+    }),
+  );
   app.use(express.urlencoded({ extended: true, limit: '6mb' }));
 
   // Configure Helmet to allow cross-origin communication between port 3000 and port 4000

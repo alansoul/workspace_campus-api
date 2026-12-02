@@ -1,0 +1,311 @@
+enum PaymentProviderType {
+  RAZORPAY_ROUTE
+  CASHFREE_EASY_SPLIT
+
+  @@schema("finance")
+}
+
+enum PaymentOrderStatus {
+  CREATED
+  PENDING
+  CAPTURED
+  FAILED
+  REFUNDED
+
+  @@schema("finance")
+}
+
+enum WebhookProcessingState {
+  RECEIVED
+  PROCESSED
+  IGNORED
+  FAILED
+
+  @@schema("finance")
+}
+
+enum TransferStatus {
+  PENDING
+  SETTLED
+  REVERSED
+  FAILED
+
+  @@schema("finance")
+}
+
+enum PayoutStatus {
+  REQUESTED
+  PROCESSING
+  SETTLED
+  FAILED
+
+  @@schema("finance")
+}
+
+enum RefundStatus {
+  INITIATED
+  PROCESSED
+  FAILED
+
+  @@schema("finance")
+}
+
+enum LedgerAccountType {
+  ASSET
+  LIABILITY
+  REVENUE
+  EXPENSE
+
+  @@schema("finance")
+}
+
+enum LedgerDirection {
+  DEBIT
+  CREDIT
+
+  @@schema("finance")
+}
+
+enum ReconciliationStatus {
+  MATCHED
+  MISMATCH
+  RESOLVED
+
+  @@schema("finance")
+}
+
+model ProviderAccount {
+  id                String              @id @default(uuid())
+  userId            String?
+  user              User?               @relation(fields: [userId], references: [id], onDelete: SetNull)
+  organizationId    String?
+  organization      Organization?       @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  provider          PaymentProviderType
+  externalAccountId String              @unique
+  kycStatus         KycStatus           @default(PENDING)
+  maskedBankLast4   String?
+  isSandbox         Boolean             @default(true)
+
+  transfers         Transfer[]
+  payouts           Payout[]
+
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  @@index([userId])
+  @@schema("finance")
+}
+
+model Payment {
+  id              String              @id @default(uuid())
+  milestoneId     String
+  milestone       Milestone           @relation(fields: [milestoneId], references: [id], onDelete: Cascade)
+  clientId        String
+  client          User                @relation("PaymentClient", fields: [clientId], references: [id], onDelete: Cascade)
+  provider        PaymentProviderType
+  providerOrderId String              @unique
+  amountMinor     BigInt
+  currency        String              @default("INR")
+  status          PaymentOrderStatus  @default(CREATED)
+  idempotencyKey  String              @unique
+  isSandbox       Boolean             @default(true)
+
+  attempts        PaymentAttempt[]
+  transfers       Transfer[]
+  refunds         Refund[]
+  invoices        Invoice[]
+
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  @@index([milestoneId])
+  @@index([clientId])
+  @@schema("finance")
+}
+
+model PaymentAttempt {
+  id                String   @id @default(uuid())
+  paymentId         String
+  payment           Payment  @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  providerPaymentId String?
+  status            String
+  method            String?
+  rawMeta           Json?
+
+  createdAt         DateTime @default(now())
+
+  @@index([paymentId])
+  @@schema("finance")
+}
+
+model ProviderWebhookEvent {
+  id                String                 @id @default(uuid())
+  provider          PaymentProviderType
+  externalEventId   String                 @unique
+  eventType         String
+  signatureVerified Boolean                @default(false)
+  processingState   WebhookProcessingState @default(RECEIVED)
+  payloadHash       String
+  rawPayload        Json?
+  errorMessage      String?
+  processedAt       DateTime?
+
+  createdAt         DateTime               @default(now())
+
+  @@index([provider, eventType])
+  @@schema("finance")
+}
+
+model Transfer {
+  id                 String           @id @default(uuid())
+  paymentId          String
+  payment            Payment          @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  providerAccountId  String?
+  providerAccount    ProviderAccount? @relation(fields: [providerAccountId], references: [id], onDelete: SetNull)
+  providerTransferId String?          @unique
+  amountMinor        BigInt
+  currency           String           @default("INR")
+  status             TransferStatus   @default(PENDING)
+
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+
+  @@index([paymentId])
+  @@schema("finance")
+}
+
+model Payout {
+  id                String           @id @default(uuid())
+  userId            String
+  user              User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  providerAccountId String?
+  providerAccount   ProviderAccount? @relation(fields: [providerAccountId], references: [id], onDelete: SetNull)
+  amountMinor       BigInt
+  currency          String           @default("INR")
+  providerPayoutId  String?          @unique
+  status            PayoutStatus     @default(REQUESTED)
+  failureReason     String?
+
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  @@index([userId, status])
+  @@schema("finance")
+}
+
+model Refund {
+  id               String       @id @default(uuid())
+  paymentId        String
+  payment          Payment      @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  amountMinor      BigInt
+  currency         String       @default("INR")
+  reason           String
+  providerRefundId String?      @unique
+  status           RefundStatus @default(INITIATED)
+
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@index([paymentId])
+  @@schema("finance")
+}
+
+model LedgerAccount {
+  id          String            @id @default(uuid())
+  code        String            @unique
+  accountType LedgerAccountType
+  ownerUserId String?
+  ownerUser   User?             @relation(fields: [ownerUserId], references: [id], onDelete: SetNull)
+  currency    String            @default("INR")
+
+  entries     LedgerEntry[]
+
+  createdAt   DateTime          @default(now())
+
+  @@index([ownerUserId])
+  @@schema("finance")
+}
+
+model LedgerTransaction {
+  id             String        @id @default(uuid())
+  idempotencyKey String        @unique
+  referenceType  String        // PAYMENT | SETTLEMENT | COMMISSION | REFUND | PAYOUT | REVERSAL
+  referenceId    String
+  description    String
+
+  entries        LedgerEntry[]
+
+  createdAt      DateTime      @default(now())
+
+  @@index([referenceType, referenceId])
+  @@schema("finance")
+}
+
+model LedgerEntry {
+  id            String            @id @default(uuid())
+  transactionId String
+  transaction   LedgerTransaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  accountId     String
+  account       LedgerAccount     @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  direction     LedgerDirection
+  amountMinor   BigInt
+  currency      String            @default("INR")
+
+  createdAt     DateTime          @default(now())
+
+  @@index([accountId])
+  @@index([transactionId])
+  @@schema("finance")
+}
+
+model Invoice {
+  id               String    @id @default(uuid())
+  contractId       String
+  contract         Contract  @relation(fields: [contractId], references: [id], onDelete: Cascade)
+  paymentId        String?
+  payment          Payment?  @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+  invoiceNumber    String    @unique
+  subtotalMinor    BigInt
+  platformFeeMinor BigInt
+  taxMinor         BigInt    @default(0)
+  totalMinor       BigInt
+  currency         String    @default("INR")
+
+  createdAt        DateTime  @default(now())
+
+  @@index([contractId])
+  @@schema("finance")
+}
+
+model ReconciliationRecord {
+  id                 String               @id @default(uuid())
+  provider           PaymentProviderType
+  settlementDate     DateTime
+  providerTotalMinor BigInt
+  ledgerTotalMinor   BigInt
+  discrepancyMinor   BigInt
+  status             ReconciliationStatus @default(MATCHED)
+  notes              String?
+
+  createdAt          DateTime             @default(now())
+
+  @@index([provider, settlementDate])
+  @@schema("finance")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  actorId    String?
+  actor      User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  action     String
+  targetType String
+  targetId   String
+  metadata   Json?
+  ipAddress  String?
+
+  createdAt  DateTime @default(now())
+
+  @@index([targetType, targetId])
+  @@index([actorId])
+  @@schema("finance")
+}

@@ -1,0 +1,71 @@
+flowchart TD
+  User(["Student / User<br/>(Web · Mobile · Desktop)"])
+  Clients["UI Clients<br/>campus-web (CopilotApp + Three.js Atlas)<br/>campus_mobile (AtlasCopilotScreen + AtlasAvatarWidget)"]
+
+  subgraph Intake["1. Client Multimodal, Voice & Suggestions Intake"]
+    Voice["Voice & Talk Engine<br/>Web SpeechRecognition (sync start) + SpeechSynthesis<br/>Mobile Dictation Sheet"]
+    Media["Universal Media Processor<br/>Images (canvas <=1280px) · Video Keyframes · PDFs · Code/CSV"]
+    DynSug["GET /api/copilot/suggestions<br/>DB Telemetry + Optional LLM Synthesis + Skill Rotation"]
+    Workspace["Workspace State<br/>Folders · Pinned Threads · Media Library · Scheduled Prompts"]
+  end
+
+  subgraph Gateway["2. NestJS Security, Validation & Quota"]
+    Guard["JwtAuthGuard + ThrottlerGuard (50 req/min)"]
+    Pipe["ValidationPipe (whitelist + forbidNonWhitelisted)<br/>express.json limit: 6mb"]
+    Quota{"Provider == system<br/>& No BYOK Key?"}
+    QuotaCheck{"Daily Count < 20?"}
+    QuotaErr["Return quotaExceeded guidance<br/>(BYOK / Ollama Local)"]
+  end
+
+  subgraph ContextEngine["3. Domain Triage, Clarity & Grounded RAG"]
+    Triage["classifyDomain(prompt, hasAttachments)<br/>GREETING | CODING | ACADEMICS | TIMETABLE | EXAMS | FREELANCE | MULTIMODAL"]
+    ConditionalDB["Conditional Prisma Multi-Schema Queries<br/>AttendanceRecord · Timetable · Assignment · Exam · Notice · StudentTask · Gig"]
+    Citations["Honest Citation Filter<br/>Skip DB citations on GREETING; cite uploaded files & queried tables only"]
+    Clarity["Clarity Contract Injector<br/>balanced | concise | academic | coding | tutor"]
+  end
+
+  subgraph Cascade["4. Multi-Provider LLM Execution & Multimodal Inference"]
+    Router{"Selected Provider & Model ID<br/>(GET /api/copilot/models)"}
+    Gemini["Google Gemini v1beta<br/>(inlineData: image/pdf/audio/video-frame)<br/>gemini-2.5-flash -> 3.5-flash-lite -> 3.8-flash -> 2.0-flash -> 2.5-pro"]
+    Groq["Groq Cloud<br/>llama-3.3-70b -> 3.1-8b -> deepseek-r1-70b"]
+    HF["Hugging Face Router<br/>Qwen2.5-7B -> Llama-3.2-3B -> Mistral-7B"]
+    OpenAI["OpenAI Omni<br/>gpt-4o-mini / gpt-4o (image_url multimodal)"]
+    Local["Local Ollama (Client-side localhost:11434)"]
+  end
+
+  subgraph PostProcess["5. Post-Processing & Presentation"]
+    Extract["Extract <<<FOLLOWUPS>>> JSON<br/>+ Fallback Domain Follow-up Synthesis"]
+    Scrub["Regex PII Email Redaction ([PROTECTED_EMAIL])"]
+    Render["MarkdownRenderer (GFM Tables, Headings, Code Copy)<br/>Downloads (.md / .txt / Print PDF) · Read Aloud · 3D Atlas Act Reaction"]
+  end
+
+  User --> Clients
+  Clients --> Voice
+  Clients --> Media
+  Clients --> DynSug
+  Clients --> Workspace
+  Voice --> Clients
+  Media --> Clients
+
+  Clients -->|"POST /api/copilot/chat"| Guard --> Pipe --> Quota
+  Quota -- Yes --> QuotaCheck
+  Quota -- No --> Triage
+  QuotaCheck -- No --> QuotaErr
+  QuotaCheck -- Yes --> Triage
+
+  Triage --> ConditionalDB --> Citations --> Clarity --> Router
+  Router -- "gemini / system+media" --> Gemini
+  Router -- "groq / system text" --> Groq
+  Router -- "huggingface" --> HF
+  Router -- "openai" --> OpenAI
+  Clients -. "Local provider bypass" .-> Local
+
+  Groq -. "fallback if failed" .-> Gemini
+  HF -. "fallback if failed" .-> Gemini
+
+  Gemini --> Extract
+  Groq --> Extract
+  HF --> Extract
+  OpenAI --> Extract
+
+  Extract --> Scrub --> Render --> Clients

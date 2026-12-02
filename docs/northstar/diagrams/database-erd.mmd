@@ -1,0 +1,254 @@
+erDiagram
+  %% Schema: iam
+  University {
+    uuid id PK
+    string name
+    string shortCode UK
+    enum status "PENDING | ACTIVE | SUSPENDED"
+    string verificationKey
+    string contactEmail
+  }
+
+  UniversityDomain {
+    uuid id PK
+    string domain UK
+    uuid universityId FK
+    boolean isPrimary
+    boolean isVerified
+  }
+
+  User {
+    uuid id PK
+    string email UK
+    string username UK
+    string fullName
+    string branch
+    int batch
+    int semester
+    string section
+    string rollNumber
+    float cgpa
+    enum role "STUDENT | FACULTY | CLUB_HEAD | ADMIN | SUPER_ADMIN"
+    enum status "ACTIVE | SUSPENDED | DEACTIVATED"
+    boolean isEmailVerified
+    uuid universityId FK "onDelete SetNull"
+    string institutionalEmail UK
+  }
+
+  PasswordCredential {
+    uuid id PK
+    uuid userId UK,FK "onDelete Cascade"
+    string passwordHash
+  }
+
+  Session {
+    uuid id PK
+    uuid userId FK "onDelete Cascade"
+    string refreshTokenHash UK
+    boolean isRevoked
+    datetime expiresAt
+  }
+
+  University ||--o{ UniversityDomain : owns
+  University ||--o{ User : enrolls
+  User ||--o| PasswordCredential : secures
+  User ||--o{ Session : tracks
+
+  %% Schema: university
+  Timetable {
+    uuid id PK
+    string universityId
+    string branch
+    int semester
+    json schedule
+  }
+
+  AttendanceRecord {
+    uuid id PK
+    string studentId
+    string subject
+    int totalClasses
+    int attended
+    int missed
+    int attendancePct
+    boolean isWarning
+    string universityId
+  }
+
+  Assignment {
+    uuid id PK
+    string title
+    string subject
+    string status
+    string priority
+    string dueDate
+    string authorId
+    string universityId
+  }
+
+  Practical {
+    uuid id PK
+    string universityId
+    string title
+    string subject
+    boolean completed
+  }
+
+  Exam {
+    uuid id PK
+    string universityId
+    string title
+    string subject
+    string type
+    string dateStr
+  }
+
+  Notice {
+    uuid id PK
+    string title
+    string category
+    boolean isImportant
+    string universityId
+  }
+
+  CampusEvent {
+    uuid id PK
+    string title
+    string category
+    string venue
+    string universityId
+  }
+
+  EventInterest {
+    uuid id PK
+    uuid eventId FK
+    string userId
+  }
+
+  StudentTask {
+    uuid id PK
+    string userId
+    string universityId
+    string title
+    boolean isCompleted
+    string priority
+  }
+
+  FacultyMember {
+    uuid id PK
+    string universityId
+    string name
+    string department
+  }
+
+  LostFoundItem {
+    uuid id PK
+    string universityId
+    string title
+    string location
+    string status
+  }
+
+  UniversityIntegration {
+    uuid id PK
+    string userId
+    string universityId
+    string provider
+    text accessToken
+  }
+
+  Note {
+    uuid id PK
+    string title
+    string subject
+    int semester
+    string branch
+    string fileUrl
+    int downloads
+    uuid authorId FK
+    uuid universityId FK
+  }
+
+  Question {
+    uuid id PK
+    string title
+    string subject
+    uuid authorId FK
+    uuid universityId FK
+  }
+
+  Complaint {
+    uuid id PK
+    string title
+    string category
+    enum status "PENDING | UNDER_REVIEW | RESOLVED"
+    uuid authorId FK
+    uuid universityId FK
+  }
+
+  CampusEvent ||--o{ EventInterest : registers
+  University ||--o{ Note : stores
+  University ||--o{ Question : scopes
+  University ||--o{ Complaint : tracks
+  User ||--o{ Note : uploads
+  User ||--o{ Question : asks
+  User ||--o{ Complaint : submits
+
+  %% Schema: chat
+  Channel {
+    uuid id PK
+    string name UK
+    boolean isDirect
+    string createdById
+  }
+
+  ChannelMember {
+    uuid id PK
+    uuid channelId FK
+    string userId
+    string role "ADMIN | MEMBER"
+  }
+
+  ChatMessage {
+    uuid id PK
+    uuid channelId FK
+    string senderId
+    string content
+    string fileUrl
+    string fileType "IMAGE | PDF | DOCUMENT"
+  }
+
+  Channel ||--o{ ChannelMember : includes
+  Channel ||--o{ ChatMessage : contains
+
+  %% Schema: freelance
+  Gig {
+    uuid id PK
+    string title
+    int budget
+    string category
+    enum status "OPEN | IN_PROGRESS | COMPLETED | CANCELLED"
+    uuid clientId FK
+    uuid universityId FK
+  }
+
+  Proposal {
+    uuid id PK
+    int bidAmount
+    int deliveryDays
+    uuid gigId FK
+    uuid freelancerId FK
+  }
+
+  EscrowTransaction {
+    uuid id PK
+    int amount
+    enum status "FUNDS_HELD | RELEASED | REFUNDED"
+    uuid gigId UK,FK
+  }
+
+  University ||--o{ Gig : scopes
+  User ||--o{ Gig : posts
+  User ||--o{ Proposal : bids
+  Gig ||--o{ Proposal : receives
+  Gig ||--o| EscrowTransaction : locks
