@@ -9,7 +9,7 @@ Visual diagrams live at:
 Prisma schemas in `campus-api/prisma/schema/` partition entities across 5 PostgreSQL schemas:
 1. **`iam`**: `University`, `UniversityDomain`, `User` (`activeWorkspaceMode`, `isClientEnabled`, `isFreelancerEnabled`, `activeOrganizationId`), `FreelancerProfile`, `ClientProfile`, `Organization`, `OrganizationMember`, `PasswordCredential`, `Session`.
 2. **`university`**: Campus academics, timetable, attendance logs, notices, assignments, complaints.
-3. **`freelance`**: Legacy `Gig`/`EscrowTransaction` preserved alongside `Category`, `Skill`, `Job` (`visibilityScope: GLOBAL | CAMPUS`, `universityId`), `SavedJob`, `Proposal`, `Contract` (`agreedPriceMinor`, `commissionBps`, `chatChannelId`), `Milestone` (`13` states, `BigInt amountMinor`), `Deliverable`, `ProjectTask`, `TimeEntry`, `Review`, `Dispute`.
+3. **`freelance`**: Legacy `Gig`/`EscrowTransaction` preserved alongside `Category`, `Skill`, `Job` (`visibilityScope: GLOBAL | CAMPUS`, `universityId`), `SavedJob`, `Proposal`, `Contract` (`clientOrganizationId`, `freelancerOrganizationId`, `agreedPriceMinor`, `commissionBps`, `chatChannelId`), `Milestone` (`13` states, `BigInt amountMinor`), `Deliverable`, `ProjectTask`, `TimeEntry`, `Review`, `Dispute`.
 4. **`finance`**: `ProviderAccount`, `Payment`, `PaymentAttempt`, `ProviderWebhookEvent`, `Transfer`, `Payout`, `Refund`, `LedgerAccount`, `LedgerTransaction` (`idempotencyKey`), `LedgerEntry` (`DEBIT | CREDIT`, `BigInt amountMinor`), `Invoice`, `ReconciliationRecord`, `AuditLog`.
 5. **`chat`**: `Channel`, `ChannelMember`, `ChatMessage`. Contract creation automatically creates a private non-direct `Channel` linking client & freelancer.
 

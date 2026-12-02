@@ -63,7 +63,8 @@ flowchart TB
     IAM["IamModule<br/>JWT, OTP, Argon2id, OAuth, Profile"]
     Uni["UniversityModule<br/>Academics, Tasks, Admin, Gmail Sync"]
     Chat["ChatModule<br/>Channels, DMs, 100MB Uploads, Gateway"]
-    Freelance["FreelanceModule<br/>Gigs, Bids, Escrow Ledger"]
+    Freelance["FreelanceModule<br/>Marketplace, Contracts, 13-State Milestones"]
+    Finance["FinanceModule<br/>Dual Gateways, Webhooks, Ledger, Admin"]
     AI["AiModule<br/>Drawer Proxy & Multimodal OCR"]
     Copilot["CopilotModule<br/>Intent Triage + 20/day Quota"]
     Prisma["PrismaService<br/>Multi-Schema ORM Client"]
@@ -71,7 +72,7 @@ flowchart TB
 
   subgraph Infra["Databases & Cloud Providers"]
     direction LR
-    PG[("PostgreSQL 16 (Neon)<br/>Schemas: iam, university, chat, freelance")]
+    PG[("PostgreSQL 16 (Neon)<br/>Schemas: iam, university, chat, freelance, finance")]
     Redis[("Upstash Redis<br/>OTP Cache + Dev Memory Fallback")]
     Mail["Mail Providers<br/>Resend / Brevo / Gmail SMTP"]
     LLM["AI Providers<br/>Gemini / Groq / OpenAI / Hugging Face"]
