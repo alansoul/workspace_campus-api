@@ -32,23 +32,32 @@ model ChannelMember {
 }
 
 model ChatMessage {
-  id         String    @id @default(uuid())
-  content    String
-  channelId  String
-  channel    Channel   @relation(fields: [channelId], references: [id], onDelete: Cascade)
-  senderId   String
-  senderName String
-  fileUrl    String?
-  fileType   String?   // 'IMAGE' | 'PDF' | 'DOCUMENT' | 'AUDIO' | 'VIDEO'
-  fileName   String?
-  fileSize   Int?
-  replyToId  String?
-  status     String    @default("SENT") // SENDING | SENT | DELIVERED | READ | FAILED | DELETED | EDITED | SCHEDULED
-  isEdited   Boolean   @default(false)
-  editedAt   DateTime?
-  isDeleted  Boolean   @default(false)
-  createdAt  DateTime  @default(now())
+  id              String               @id @default(uuid())
+  content         String
+  channelId       String
+  channel         Channel              @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  senderId        String
+  senderName      String
+  clientMessageId String?
+  forwardedFromId String?
+  fileUrl         String?
+  fileType        String?              // 'IMAGE' | 'PDF' | 'DOCUMENT' | 'AUDIO' | 'VIDEO'
+  fileName        String?
+  fileSize        Int?
+  replyToId       String?
+  replyTo         ChatMessage?         @relation("MessageReplies", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies         ChatMessage[]        @relation("MessageReplies")
+  status          String               @default("SENT") // SENDING | SENT | DELIVERED | READ | FAILED | DELETED | EDITED | SCHEDULED
+  isEdited        Boolean              @default(false)
+  editedAt        DateTime?
+  isDeleted       Boolean              @default(false)
+  createdAt       DateTime             @default(now())
+  reactions       MessageReaction[]
+  pins            PinnedMessage[]
+  savedBy         SavedMessage[]
+  readReceipts    MessageReadReceipt[]
 
+  @@unique([senderId, clientMessageId])
   @@index([channelId, createdAt])
   @@index([senderId])
   @@schema("chat")
@@ -118,4 +127,114 @@ model BlockedUser {
   @@index([blockedId])
   @@schema("chat")
   @@map("blocked_users")
+}
+
+model MessageReaction {
+  id        String      @id @default(uuid())
+  messageId String
+  message   ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String
+  emoji     String      @db.VarChar(32)
+  createdAt DateTime    @default(now())
+
+  @@unique([messageId, userId, emoji])
+  @@index([messageId])
+  @@schema("chat")
+  @@map("message_reactions")
+}
+
+model PinnedMessage {
+  id         String      @id @default(uuid())
+  channelId  String
+  messageId  String
+  message    ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  pinnedById String
+  pinnedAt   DateTime    @default(now())
+
+  @@unique([channelId, messageId])
+  @@index([channelId, pinnedAt])
+  @@schema("chat")
+  @@map("pinned_messages")
+}
+
+model SavedMessage {
+  id        String      @id @default(uuid())
+  userId    String
+  messageId String
+  message   ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  channelId String
+  note      String?     @db.VarChar(240)
+  savedAt   DateTime    @default(now())
+
+  @@unique([userId, messageId])
+  @@index([userId, savedAt])
+  @@schema("chat")
+  @@map("saved_messages")
+}
+
+model MessageReadReceipt {
+  id        String      @id @default(uuid())
+  channelId String
+  messageId String
+  message   ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String
+  readAt    DateTime    @default(now())
+
+  @@unique([messageId, userId])
+  @@index([channelId, userId])
+  @@schema("chat")
+  @@map("message_read_receipts")
+}
+
+model MessageDraft {
+  id        String   @id @default(uuid())
+  channelId String
+  userId    String
+  content   String   @db.Text
+  replyToId String?
+  updatedAt DateTime @updatedAt
+
+  @@unique([channelId, userId])
+  @@schema("chat")
+  @@map("message_drafts")
+}
+
+model CallSession {
+  id            String            @id @default(uuid())
+  channelId     String
+  roomName      String
+  mode          String            @default("DIRECT_ONE_TO_ONE") // DIRECT_ONE_TO_ONE | GROUP_CALL | HUDDLE | STAGE
+  initiatedById String
+  isVideo       Boolean           @default(true)
+  qualityMode   String            @default("AUTO") // AUTO | HIGH_HD | BALANCED | LOW_BANDWIDTH | AUDIO_ONLY
+  status        String            @default("ACTIVE") // RINGING | ACTIVE | ENDED
+  startedAt     DateTime          @default(now())
+  endedAt       DateTime?
+  participants  CallParticipant[]
+
+  @@index([channelId, status])
+  @@index([status, startedAt])
+  @@schema("chat")
+  @@map("call_sessions")
+}
+
+model CallParticipant {
+  id             String      @id @default(uuid())
+  sessionId      String
+  session        CallSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  userId         String
+  deviceKey      String      @default("primary")
+  platform       String      @default("WEB")
+  networkProfile String      @default("AUTO") // AUTO | HIGH_HD | BALANCED | LOW_BANDWIDTH | AUDIO_ONLY
+  audioMuted     Boolean     @default(false)
+  videoEnabled   Boolean     @default(true)
+  screenSharing  Boolean     @default(false)
+  isOnHold       Boolean     @default(false)
+  joinedAt       DateTime    @default(now())
+  leftAt         DateTime?
+
+  @@unique([sessionId, userId, deviceKey])
+  @@index([userId, leftAt])
+  @@schema("chat")
+  @@map("call_participants")
 }

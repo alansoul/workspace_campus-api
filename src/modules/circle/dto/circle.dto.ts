@@ -14,6 +14,16 @@ import { CIRCLE_PRESENCE_STATUSES } from '../../chat/chat.service.js';
 
 export const VISIBILITY_OPTIONS = ['EVERYONE', 'CONTACTS', 'NOBODY'] as const;
 export const DEVICE_PLATFORMS = ['WEB', 'ANDROID', 'IOS', 'WINDOWS', 'MACOS', 'LINUX'] as const;
+export const CALL_MODES = ['DIRECT_ONE_TO_ONE', 'GROUP_CALL', 'HUDDLE', 'STAGE'] as const;
+export const CALL_NETWORK_PROFILES = [
+  'AUTO',
+  'HIGH_HD',
+  'BALANCED',
+  'LOW_BANDWIDTH',
+  'AUDIO_ONLY',
+] as const;
+
+export type CallNetworkProfile = (typeof CALL_NETWORK_PROFILES)[number];
 
 export class UpdateCircleProfileDto {
   @IsOptional()
@@ -157,4 +167,184 @@ export class SearchCircleQueryDto {
   @Min(1)
   @Max(50)
   limit?: number;
+}
+
+export class SendCircleMessageDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(8000)
+  content?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  clientMessageId?: string;
+
+  @IsOptional()
+  @IsString()
+  replyToId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  fileUrl?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  fileType?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  fileName?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  fileSize?: number;
+}
+
+export class ToggleReactionDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(32)
+  emoji!: string;
+}
+
+export class SaveMessageDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(240)
+  note?: string;
+}
+
+export class ForwardMessageDto {
+  @IsString()
+  @IsNotEmpty()
+  targetChannelId!: string;
+}
+
+export class MarkReadDto {
+  @IsString()
+  @IsNotEmpty()
+  messageId!: string;
+}
+
+export class UpsertDraftDto {
+  @IsString()
+  @MaxLength(8000)
+  content!: string;
+
+  @IsOptional()
+  @IsString()
+  replyToId?: string | null;
+}
+
+export class StartCallDto {
+  @IsString()
+  @IsNotEmpty()
+  channelId!: string;
+
+  @IsOptional()
+  @IsBoolean()
+  isVideo?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(CALL_MODES)
+  mode?: (typeof CALL_MODES)[number];
+
+  @IsOptional()
+  @IsString()
+  @IsIn(CALL_NETWORK_PROFILES)
+  qualityMode?: CallNetworkProfile;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  deviceKey?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(DEVICE_PLATFORMS)
+  platform?: (typeof DEVICE_PLATFORMS)[number];
+
+  @IsOptional()
+  @IsString()
+  targetUserId?: string;
+}
+
+export class CallTokenQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  deviceKey?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(DEVICE_PLATFORMS)
+  platform?: (typeof DEVICE_PLATFORMS)[number];
+
+  @IsOptional()
+  @IsString()
+  @IsIn(CALL_NETWORK_PROFILES)
+  networkProfile?: CallNetworkProfile;
+}
+
+export class UpdateCallParticipantDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  deviceKey?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(CALL_NETWORK_PROFILES)
+  networkProfile?: CallNetworkProfile;
+
+  @IsOptional()
+  @IsBoolean()
+  audioMuted?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  videoEnabled?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  screenSharing?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isOnHold?: boolean;
+}
+
+export class TransferCallDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
+  targetDeviceKey!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  fromDeviceKey?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(DEVICE_PLATFORMS)
+  platform?: (typeof DEVICE_PLATFORMS)[number];
+}
+
+export class LeaveCallDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  deviceKey?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  endForAll?: boolean;
 }

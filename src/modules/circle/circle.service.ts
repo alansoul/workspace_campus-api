@@ -9,6 +9,7 @@ import { ChatGateway } from '../chat/chat.gateway.js';
 import { ChatService } from '../chat/chat.service.js';
 import {
   RegisterCircleDeviceDto,
+  SendCircleMessageDto,
   UpdateCirclePreferencesDto,
   UpdateCircleProfileDto,
 } from './dto/circle.dto.js';
@@ -504,7 +505,8 @@ export class CircleService {
 
     const hasMore = rows.length > safeLimit;
     const pageDesc = hasMore ? rows.slice(0, safeLimit) : rows;
-    const messages = [...pageDesc].reverse();
+    const rawMessages = [...pageDesc].reverse();
+    const messages = await this.chatService.hydrateMessages(rawMessages, userId);
     const nextCursor = hasMore && messages.length > 0 ? messages[0].id : null;
 
     return {
@@ -512,6 +514,293 @@ export class CircleService {
       hasMore,
       nextCursor,
     };
+  }
+
+  async sendMessage(userId: string, channelId: string, dto: SendCircleMessageDto) {
+    const trimmed = dto.content?.trim() || '';
+    if (!trimmed && !dto.fileUrl) {
+      throw new BadRequestException('Message content or attachment is required.');
+    }
+
+    await this.chatService.assertChannelAccess(channelId, userId);
+
+    const user = (this.prisma as any).user?.findUnique
+      ? await (this.prisma as any).user.findUnique({
+          where: { id: userId },
+          select: { fullName: true, email: true },
+        })
+      : null;
+
+    const senderName =
+      user?.fullName || user?.email?.split('@')[0] || 'Campus Peer';
+
+    const message = await this.chatService.createMessage({
+      channelId,
+      senderId: userId,
+      senderName,
+      content: trimmed,
+      clientMessageId: dto.clientMessageId,
+      replyToId: dto.replyToId,
+      fileUrl: dto.fileUrl,
+      fileType: dto.fileType,
+      fileName: dto.fileName,
+      fileSize: dto.fileSize,
+    });
+
+    this.chatGateway.emitToChannel?.(channelId, 'newMessage', message);
+    return message;
+  }
+
+  async toggleReaction(userId: string, messageId: string, emoji: string) {
+    const cleanEmoji = emoji.trim();
+    if (!cleanEmoji) {
+      throw new BadRequestException('Emoji is required.');
+    }
+
+    const message = await (this.prisma as any).chatMessage.findUnique({
+      where: { id: messageId },
+    });
+    if (!message || message.isDeleted) {
+      throw new NotFoundException('Message not found or already removed.');
+    }
+
+    await this.chatService.assertChannelAccess(message.channelId, userId);
+
+    const reactionRepo = (this.prisma as any).messageReaction;
+    const existing = await reactionRepo.findUnique({
+      where: {
+        messageId_userId_emoji: {
+          messageId,
+          userId,
+          emoji: cleanEmoji,
+        },
+      },
+    });
+
+    let active = false;
+    if (existing) {
+      await reactionRepo.delete({ where: { id: existing.id } });
+    } else {
+      await reactionRepo.create({
+        data: { messageId, userId, emoji: cleanEmoji },
+      });
+      active = true;
+    }
+
+    const [hydrated] = await this.chatService.hydrateMessages([message], userId);
+    const reactionsSummary = hydrated?.reactionsSummary ?? [];
+
+    this.chatGateway.emitToChannel?.(message.channelId, 'circle:reaction:updated', {
+      channelId: message.channelId,
+      messageId,
+      reactionsSummary,
+    });
+
+    return { active, messageId, reactionsSummary };
+  }
+
+  async listChannelPins(userId: string, channelId: string) {
+    await this.chatService.assertChannelAccess(channelId, userId);
+    const rows = await (this.prisma as any).pinnedMessage.findMany({
+      where: { channelId },
+      orderBy: { pinnedAt: 'desc' },
+      include: { message: true },
+    });
+    const nonDeleted = rows
+      .filter((r: any) => r.message && !r.message.isDeleted)
+      .map((r: any) => ({ ...r.message, pinnedAt: r.pinnedAt, pinnedById: r.pinnedById }));
+    return this.chatService.hydrateMessages(nonDeleted, userId);
+  }
+
+  async pinMessage(userId: string, messageId: string) {
+    const message = await (this.prisma as any).chatMessage.findUnique({
+      where: { id: messageId },
+    });
+    if (!message || message.isDeleted) {
+      throw new NotFoundException('Message not found.');
+    }
+    await this.chatService.assertChannelAccess(message.channelId, userId);
+
+    const pin = await (this.prisma as any).pinnedMessage.upsert({
+      where: {
+        channelId_messageId: {
+          channelId: message.channelId,
+          messageId,
+        },
+      },
+      create: {
+        channelId: message.channelId,
+        messageId,
+        pinnedById: userId,
+      },
+      update: { pinnedById: userId },
+    });
+
+    this.chatGateway.emitToChannel?.(message.channelId, 'circle:pin:updated', {
+      channelId: message.channelId,
+      messageId,
+      isPinned: true,
+      pinnedById: userId,
+    });
+
+    return pin;
+  }
+
+  async unpinMessage(userId: string, messageId: string) {
+    const message = await (this.prisma as any).chatMessage.findUnique({
+      where: { id: messageId },
+      select: { id: true, channelId: true },
+    });
+    if (!message) {
+      throw new NotFoundException('Message not found.');
+    }
+    await this.chatService.assertChannelAccess(message.channelId, userId);
+
+    await (this.prisma as any).pinnedMessage.deleteMany({
+      where: { channelId: message.channelId, messageId },
+    });
+
+    this.chatGateway.emitToChannel?.(message.channelId, 'circle:pin:updated', {
+      channelId: message.channelId,
+      messageId,
+      isPinned: false,
+      pinnedById: null,
+    });
+
+    return { unpinned: true, messageId };
+  }
+
+  async listSavedMessages(userId: string) {
+    const rows = await (this.prisma as any).savedMessage.findMany({
+      where: { userId },
+      orderBy: { savedAt: 'desc' },
+      include: { message: true },
+    });
+    const valid = rows.filter((r: any) => r.message && !r.message.isDeleted);
+    const hydrated = await this.chatService.hydrateMessages(
+      valid.map((r: any) => r.message),
+      userId,
+    );
+    const byId = new Map<string, any>(hydrated.map((m) => [m.id, m]));
+    return valid.map((row: any) => ({
+      id: row.id,
+      note: row.note ?? null,
+      savedAt: row.savedAt,
+      channelId: row.channelId,
+      message: byId.get(row.messageId) ?? row.message,
+    }));
+  }
+
+  async saveMessage(userId: string, messageId: string, note?: string) {
+    const message = await (this.prisma as any).chatMessage.findUnique({
+      where: { id: messageId },
+      select: { id: true, channelId: true, isDeleted: true },
+    });
+    if (!message || message.isDeleted) {
+      throw new NotFoundException('Message not found.');
+    }
+    await this.chatService.assertChannelAccess(message.channelId, userId);
+
+    return (this.prisma as any).savedMessage.upsert({
+      where: { userId_messageId: { userId, messageId } },
+      create: {
+        userId,
+        messageId,
+        channelId: message.channelId,
+        note: note?.trim() || null,
+      },
+      update: note !== undefined ? { note: note?.trim() || null } : {},
+    });
+  }
+
+  async unsaveMessage(userId: string, messageId: string) {
+    await (this.prisma as any).savedMessage.deleteMany({
+      where: { userId, messageId },
+    });
+    return { removed: true, messageId };
+  }
+
+  async forwardMessage(userId: string, messageId: string, targetChannelId: string) {
+    const source = await (this.prisma as any).chatMessage.findUnique({
+      where: { id: messageId },
+    });
+    if (!source || source.isDeleted) {
+      throw new NotFoundException('Source message unavailable to forward.');
+    }
+
+    await Promise.all([
+      this.chatService.assertChannelAccess(source.channelId, userId),
+      this.chatService.assertChannelAccess(targetChannelId, userId),
+    ]);
+
+    const user = (this.prisma as any).user?.findUnique
+      ? await (this.prisma as any).user.findUnique({
+          where: { id: userId },
+          select: { fullName: true, email: true },
+        })
+      : null;
+
+    const senderName =
+      user?.fullName || user?.email?.split('@')[0] || 'Campus Peer';
+
+    const forwarded = await this.chatService.createMessage({
+      channelId: targetChannelId,
+      senderId: userId,
+      senderName,
+      content: source.content,
+      forwardedFromId: source.id,
+      fileUrl: source.fileUrl ?? undefined,
+      fileType: source.fileType ?? undefined,
+      fileName: source.fileName ?? undefined,
+      fileSize: source.fileSize ?? undefined,
+    });
+
+    this.chatGateway.emitToChannel?.(targetChannelId, 'newMessage', forwarded);
+    return forwarded;
+  }
+
+  async markMessageRead(userId: string, channelId: string, messageId: string) {
+    const receipt = await this.chatService.recordReadReceipt(userId, channelId, messageId);
+    if (receipt.recorded) {
+      this.chatGateway.emitToChannel?.(channelId, 'circle:read:updated', receipt);
+    }
+    return receipt;
+  }
+
+  async getDraft(userId: string, channelId: string) {
+    await this.chatService.assertChannelAccess(channelId, userId);
+    const repo = (this.prisma as any).messageDraft;
+    if (!repo?.findUnique) return null;
+    return repo.findUnique({
+      where: { channelId_userId: { channelId, userId } },
+    });
+  }
+
+  async upsertDraft(
+    userId: string,
+    channelId: string,
+    content: string,
+    replyToId?: string | null,
+  ) {
+    await this.chatService.assertChannelAccess(channelId, userId);
+    const repo = (this.prisma as any).messageDraft;
+    if (!content.trim() && !replyToId) {
+      await repo.deleteMany({ where: { channelId, userId } });
+      return { cleared: true, channelId };
+    }
+    return repo.upsert({
+      where: { channelId_userId: { channelId, userId } },
+      create: {
+        channelId,
+        userId,
+        content,
+        replyToId: replyToId || null,
+      },
+      update: {
+        content,
+        replyToId: replyToId === undefined ? undefined : replyToId,
+      },
+    });
   }
 
   async searchMessages(

@@ -6,6 +6,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -16,10 +17,16 @@ import { CircleService } from './circle.service.js';
 import {
   BlockUserDto,
   CursorMessagesQueryDto,
+  ForwardMessageDto,
+  MarkReadDto,
   RegisterCircleDeviceDto,
+  SaveMessageDto,
   SearchCircleQueryDto,
+  SendCircleMessageDto,
+  ToggleReactionDto,
   UpdateCirclePreferencesDto,
   UpdateCircleProfileDto,
+  UpsertDraftDto,
 } from './dto/circle.dto.js';
 
 @Controller('circle')
@@ -115,6 +122,114 @@ export class CircleController {
       channelId,
       query.cursor,
       query.limit ?? 30,
+    );
+  }
+
+  @Post('conversations/:channelId/messages')
+  sendMessage(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId') channelId: string,
+    @Body() body: SendCircleMessageDto,
+  ) {
+    return this.circleService.sendMessage(user.sub, channelId, body);
+  }
+
+  @Get('conversations/:channelId/pins')
+  listChannelPins(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId') channelId: string,
+  ) {
+    return this.circleService.listChannelPins(user.sub, channelId);
+  }
+
+  @Post('conversations/:channelId/read')
+  markRead(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId') channelId: string,
+    @Body() body: MarkReadDto,
+  ) {
+    return this.circleService.markMessageRead(user.sub, channelId, body.messageId);
+  }
+
+  @Get('conversations/:channelId/draft')
+  getDraft(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId') channelId: string,
+  ) {
+    return this.circleService.getDraft(user.sub, channelId);
+  }
+
+  @Put('conversations/:channelId/draft')
+  upsertDraft(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId') channelId: string,
+    @Body() body: UpsertDraftDto,
+  ) {
+    return this.circleService.upsertDraft(
+      user.sub,
+      channelId,
+      body.content,
+      body.replyToId,
+    );
+  }
+
+  @Post('messages/:messageId/reactions')
+  toggleReaction(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('messageId') messageId: string,
+    @Body() body: ToggleReactionDto,
+  ) {
+    return this.circleService.toggleReaction(user.sub, messageId, body.emoji);
+  }
+
+  @Post('messages/:messageId/pin')
+  pinMessage(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('messageId') messageId: string,
+  ) {
+    return this.circleService.pinMessage(user.sub, messageId);
+  }
+
+  @Delete('messages/:messageId/pin')
+  unpinMessage(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('messageId') messageId: string,
+  ) {
+    return this.circleService.unpinMessage(user.sub, messageId);
+  }
+
+  @Get('saved')
+  listSavedMessages(@CurrentUser() user: AuthenticatedUser) {
+    return this.circleService.listSavedMessages(user.sub);
+  }
+
+  @Post('messages/:messageId/save')
+  saveMessage(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('messageId') messageId: string,
+    @Body() body: SaveMessageDto,
+  ) {
+    return this.circleService.saveMessage(user.sub, messageId, body?.note);
+  }
+
+  @Delete('messages/:messageId/save')
+  unsaveMessage(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('messageId') messageId: string,
+  ) {
+    return this.circleService.unsaveMessage(user.sub, messageId);
+  }
+
+  @Post('messages/:messageId/forward')
+  forwardMessage(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('messageId') messageId: string,
+    @Body() body: ForwardMessageDto,
+  ) {
+    return this.circleService.forwardMessage(
+      user.sub,
+      messageId,
+      body.targetChannelId,
     );
   }
 

@@ -80,6 +80,7 @@ export class ChatController {
   async getLiveKitToken(
     @CurrentUser() user: AuthenticatedUser,
     @Query('room') room: string,
+    @Query('deviceKey') deviceKey?: string,
   ) {
     if (!room) {
       throw new BadRequestException('Room query parameter is required.');
@@ -105,12 +106,17 @@ export class ChatController {
       );
     }
 
-    const identity = user.sub;
+    const cleanDeviceKey = deviceKey?.trim();
+    const identity = cleanDeviceKey ? `${user.sub}::${cleanDeviceKey}` : user.sub;
     const name = user.fullName || user.email?.split('@')[0] || 'Campus Peer';
 
     const at = new AccessToken(apiKey, apiSecret, {
       identity,
       name,
+      metadata: JSON.stringify({
+        userId: user.sub,
+        deviceKey: cleanDeviceKey || 'primary',
+      }),
       ttl: '4h',
     });
 
@@ -122,7 +128,7 @@ export class ChatController {
       canPublishData: true,
     });
 
-    return { token: await at.toJwt() };
+    return { token: await at.toJwt(), identity };
   }
 
   @Get('channels')
