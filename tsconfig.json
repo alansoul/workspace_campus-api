@@ -1,11 +1,10 @@
 {
   "compilerOptions": {
-    "module": "nodenext",
-    "moduleResolution": "nodenext",
-    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "target": "ES2022",
     "outDir": "./dist",
     "rootDir": ".",
-    "ignoreDeprecations": "6.0",
     "strict": true,
     "strictPropertyInitialization": false,
     "noImplicitAny": true,
