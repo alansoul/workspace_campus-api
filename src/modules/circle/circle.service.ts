@@ -1,0 +1,638 @@
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { PrismaService } from '../../prisma.service.js';
+import { ChatGateway } from '../chat/chat.gateway.js';
+import { ChatService } from '../chat/chat.service.js';
+import {
+  RegisterCircleDeviceDto,
+  UpdateCirclePreferencesDto,
+  UpdateCircleProfileDto,
+} from './dto/circle.dto.js';
+
+@Injectable()
+export class CircleService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly chatService: ChatService,
+    private readonly chatGateway: ChatGateway,
+  ) {}
+
+  private defaultPreferences(userId: string) {
+    return {
+      userId,
+      lastSeenVisibility: 'EVERYONE',
+      onlineStatusVisibility: 'EVERYONE',
+      readReceiptsEnabled: true,
+      typingIndicatorsEnabled: true,
+      allowDmFromNonCampus: true,
+      aiAssistEnabled: false,
+      voiceTranscriptionEnabled: false,
+      privateNotificationPreview: false,
+      quietHoursStart: null,
+      quietHoursEnd: null,
+    };
+  }
+
+  async getOrCreatePreferences(userId: string) {
+    const repo = (this.prisma as any).circlePreference;
+    if (!repo?.findUnique) {
+      return this.defaultPreferences(userId);
+    }
+    const existing = await repo.findUnique({ where: { userId } });
+    if (existing) return existing;
+
+    if (!repo.create) {
+      return this.defaultPreferences(userId);
+    }
+    return repo.create({
+      data: {
+        userId,
+        lastSeenVisibility: 'EVERYONE',
+        onlineStatusVisibility: 'EVERYONE',
+        readReceiptsEnabled: true,
+        typingIndicatorsEnabled: true,
+        allowDmFromNonCampus: true,
+        aiAssistEnabled: false,
+        voiceTranscriptionEnabled: false,
+        privateNotificationPreview: false,
+      },
+    });
+  }
+
+  async getMe(userId: string) {
+    const user = await (this.prisma as any).user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        email: true,
+        username: true,
+        fullName: true,
+        bio: true,
+        avatarUrl: true,
+        branch: true,
+        batch: true,
+        role: true,
+        status: true,
+        universityId: true,
+        institutionalEmail: true,
+        university: {
+          select: { id: true, name: true, shortCode: true },
+        },
+      },
+    });
+
+    if (!user) {
+      throw new NotFoundException('User account not found.');
+    }
+
+    const [presence, preferences, devices, blockedUsers] = await Promise.all([
+      this.chatService.getPresence(userId),
+      this.getOrCreatePreferences(userId),
+      this.listDevices(userId),
+      this.listBlockedUsers(userId),
+    ]);
+
+    const livePresence = this.chatGateway.getLiveStatusForUser?.(userId);
+
+    return {
+      user,
+      presence: {
+        ...presence,
+        status: livePresence?.status ?? presence.status,
+        customText: livePresence?.customText ?? presence.customText,
+        customEmoji: livePresence?.customEmoji ?? presence.customEmoji,
+        customStatus: livePresence?.customText ?? presence.customText,
+        activeSocketCount: livePresence?.activeSocketCount ?? presence.activeSocketCount,
+      },
+      preferences,
+      stats: {
+        activeDeviceCount: devices.length,
+        blockedUserCount: blockedUsers.length,
+      },
+    };
+  }
+
+  private async hasSharedContactChannel(userAId: string, userBId: string): Promise<boolean> {
+    if (userAId === userBId) return true;
+    const channelRepo = (this.prisma as any).channel;
+    if (!channelRepo?.findFirst) return false;
+    const shared = await channelRepo.findFirst({
+      where: {
+        AND: [
+          { members: { some: { userId: userAId } } },
+          { members: { some: { userId: userBId } } },
+        ],
+      },
+      select: { id: true },
+    });
+    return Boolean(shared);
+  }
+
+  async getPublicProfile(viewerId: string, targetUserId: string) {
+    const user = await (this.prisma as any).user.findUnique({
+      where: { id: targetUserId },
+      select: {
+        id: true,
+        username: true,
+        fullName: true,
+        bio: true,
+        avatarUrl: true,
+        branch: true,
+        batch: true,
+        role: true,
+        status: true,
+        universityId: true,
+        university: {
+          select: { id: true, name: true, shortCode: true },
+        },
+      },
+    });
+
+    if (!user) {
+      throw new NotFoundException('User not found.');
+    }
+
+    const [blockedByMe, blockedEither, targetPreferences, targetPresence, sharedContact] =
+      await Promise.all([
+        (this.prisma as any).blockedUser?.findFirst
+          ? Boolean(
+              await (this.prisma as any).blockedUser.findFirst({
+                where: { blockerId: viewerId, blockedId: targetUserId },
+                select: { id: true },
+              }),
+            )
+          : false,
+        this.chatService.isBlockedBetween(viewerId, targetUserId),
+        this.getOrCreatePreferences(targetUserId),
+        this.chatService.getPresence(targetUserId),
+        this.hasSharedContactChannel(viewerId, targetUserId),
+      ]);
+
+    const isSelf = viewerId === targetUserId;
+    if (blockedEither && !isSelf) {
+      return {
+        ...user,
+        isBlocked: true,
+        blockedByMe,
+        canDirectMessage: false,
+        presence: null,
+      };
+    }
+
+    const canSeeOnline =
+      isSelf ||
+      targetPreferences.onlineStatusVisibility === 'EVERYONE' ||
+      (targetPreferences.onlineStatusVisibility === 'CONTACTS' && sharedContact);
+    const canSeeLastSeen =
+      isSelf ||
+      targetPreferences.lastSeenVisibility === 'EVERYONE' ||
+      (targetPreferences.lastSeenVisibility === 'CONTACTS' && sharedContact);
+
+    const livePresence = this.chatGateway.getLiveStatusForUser?.(targetUserId);
+    const rawStatus = livePresence?.status ?? targetPresence.status;
+    const maskedStatus = rawStatus === 'INVISIBLE' && !isSelf ? 'OFFLINE' : rawStatus;
+
+    return {
+      ...user,
+      isBlocked: false,
+      blockedByMe: false,
+      canDirectMessage: true,
+      presence: {
+        status: canSeeOnline ? maskedStatus : 'HIDDEN',
+        customText: canSeeOnline ? (livePresence?.customText ?? targetPresence.customText) : null,
+        customEmoji: canSeeOnline ? (livePresence?.customEmoji ?? targetPresence.customEmoji) : null,
+        lastSeenAt: canSeeLastSeen ? targetPresence.lastSeenAt : null,
+      },
+    };
+  }
+
+  async updateProfile(userId: string, dto: UpdateCircleProfileDto) {
+    const userUpdates: Record<string, string> = {};
+    if (dto.fullName !== undefined) userUpdates.fullName = dto.fullName.trim();
+    if (dto.bio !== undefined) userUpdates.bio = dto.bio.trim();
+    if (dto.avatarUrl !== undefined) userUpdates.avatarUrl = dto.avatarUrl.trim();
+
+    if (Object.keys(userUpdates).length > 0) {
+      await (this.prisma as any).user.update({
+        where: { id: userId },
+        data: userUpdates,
+      });
+    }
+
+    if (
+      dto.status !== undefined ||
+      dto.customText !== undefined ||
+      dto.customEmoji !== undefined
+    ) {
+      const updatedPresence = await this.chatService.updatePresence(
+        userId,
+        dto.status,
+        dto.customText,
+        dto.customEmoji,
+      );
+      await this.chatGateway.syncUserPresenceBroadcast?.(
+        userId,
+        updatedPresence.status,
+        updatedPresence.customText,
+        updatedPresence.customEmoji,
+      );
+    }
+
+    return this.getMe(userId);
+  }
+
+  async updatePreferences(userId: string, dto: UpdateCirclePreferencesDto) {
+    const updatePayload: Record<string, unknown> = {};
+    if (dto.lastSeenVisibility !== undefined) {
+      updatePayload.lastSeenVisibility = dto.lastSeenVisibility;
+    }
+    if (dto.onlineStatusVisibility !== undefined) {
+      updatePayload.onlineStatusVisibility = dto.onlineStatusVisibility;
+    }
+    if (dto.readReceiptsEnabled !== undefined) {
+      updatePayload.readReceiptsEnabled = dto.readReceiptsEnabled;
+    }
+    if (dto.typingIndicatorsEnabled !== undefined) {
+      updatePayload.typingIndicatorsEnabled = dto.typingIndicatorsEnabled;
+    }
+    if (dto.allowDmFromNonCampus !== undefined) {
+      updatePayload.allowDmFromNonCampus = dto.allowDmFromNonCampus;
+    }
+    if (dto.aiAssistEnabled !== undefined) {
+      updatePayload.aiAssistEnabled = dto.aiAssistEnabled;
+    }
+    if (dto.voiceTranscriptionEnabled !== undefined) {
+      updatePayload.voiceTranscriptionEnabled = dto.voiceTranscriptionEnabled;
+    }
+    if (dto.privateNotificationPreview !== undefined) {
+      updatePayload.privateNotificationPreview = dto.privateNotificationPreview;
+    }
+    if (dto.quietHoursStart !== undefined) {
+      updatePayload.quietHoursStart = dto.quietHoursStart?.trim() || null;
+    }
+    if (dto.quietHoursEnd !== undefined) {
+      updatePayload.quietHoursEnd = dto.quietHoursEnd?.trim() || null;
+    }
+
+    const defaults = this.defaultPreferences(userId);
+    return (this.prisma as any).circlePreference.upsert({
+      where: { userId },
+      create: {
+        ...defaults,
+        ...updatePayload,
+      },
+      update: updatePayload,
+    });
+  }
+
+  async listDevices(userId: string) {
+    const repo = (this.prisma as any).userDevice;
+    if (!repo?.findMany) return [];
+    return repo.findMany({
+      where: { userId, isRevoked: false },
+      orderBy: { lastActiveAt: 'desc' },
+    });
+  }
+
+  async registerDevice(userId: string, dto: RegisterCircleDeviceDto) {
+    const now = new Date();
+    return (this.prisma as any).userDevice.upsert({
+      where: {
+        userId_deviceKey: {
+          userId,
+          deviceKey: dto.deviceKey.trim(),
+        },
+      },
+      create: {
+        userId,
+        deviceKey: dto.deviceKey.trim(),
+        platform: dto.platform ?? 'WEB',
+        deviceName: dto.deviceName.trim(),
+        pushToken: dto.pushToken?.trim() || null,
+        appVersion: dto.appVersion?.trim() || null,
+        isRevoked: false,
+        lastActiveAt: now,
+      },
+      update: {
+        platform: dto.platform ?? 'WEB',
+        deviceName: dto.deviceName.trim(),
+        pushToken: dto.pushToken?.trim() || null,
+        appVersion: dto.appVersion?.trim() || null,
+        isRevoked: false,
+        lastActiveAt: now,
+      },
+    });
+  }
+
+  async revokeDevice(userId: string, deviceId: string) {
+    const repo = (this.prisma as any).userDevice;
+    const device = await repo.findUnique({ where: { id: deviceId } });
+    if (!device) {
+      throw new NotFoundException('Registered device not found.');
+    }
+    if (device.userId !== userId) {
+      throw new ForbiddenException('You can only revoke your own devices.');
+    }
+    return repo.update({
+      where: { id: deviceId },
+      data: { isRevoked: true },
+    });
+  }
+
+  async listBlockedUsers(userId: string) {
+    const repo = (this.prisma as any).blockedUser;
+    if (!repo?.findMany) return [];
+    const blocks = await repo.findMany({
+      where: { blockerId: userId },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!blocks.length || !(this.prisma as any).user?.findMany) {
+      return blocks;
+    }
+
+    const targetIds = blocks.map((b: { blockedId: string }) => b.blockedId);
+    const users = await (this.prisma as any).user.findMany({
+      where: { id: { in: targetIds } },
+      select: { id: true, fullName: true, username: true, email: true, avatarUrl: true },
+    });
+    const byId = new Map<string, any>(users.map((u: any) => [u.id, u]));
+
+    return blocks.map((block: any) => ({
+      ...block,
+      blockedUser: byId.get(block.blockedId) ?? null,
+    }));
+  }
+
+  async blockUser(userId: string, targetUserId: string, reason?: string) {
+    if (!targetUserId || targetUserId === userId) {
+      throw new BadRequestException('You cannot block yourself.');
+    }
+
+    const target = await (this.prisma as any).user.findUnique({
+      where: { id: targetUserId },
+      select: { id: true },
+    });
+    if (!target) {
+      throw new NotFoundException('Target user not found.');
+    }
+
+    return (this.prisma as any).blockedUser.upsert({
+      where: {
+        blockerId_blockedId: {
+          blockerId: userId,
+          blockedId: targetUserId,
+        },
+      },
+      create: {
+        blockerId: userId,
+        blockedId: targetUserId,
+        reason: reason?.trim() || null,
+      },
+      update: {
+        reason: reason?.trim() || null,
+      },
+    });
+  }
+
+  async unblockUser(userId: string, targetUserId: string) {
+    await (this.prisma as any).blockedUser.deleteMany({
+      where: { blockerId: userId, blockedId: targetUserId },
+    });
+    return { unblocked: true, blockedId: targetUserId };
+  }
+
+  async listConversations(userId: string) {
+    const [channels, directConversations, blockedRows] = await Promise.all([
+      (this.prisma as any).channel.findMany({
+        where: {
+          isDirect: false,
+          isArchived: false,
+          OR: [
+            { createdById: 'system' },
+            { createdById: userId },
+            { members: { some: { userId } } },
+          ],
+        },
+        include: {
+          members: true,
+          messages: {
+            take: 1,
+            orderBy: { createdAt: 'desc' },
+          },
+        },
+        orderBy: { createdAt: 'asc' },
+      }),
+      this.chatService.getDirectConversations(userId),
+      (this.prisma as any).blockedUser?.findMany
+        ? (this.prisma as any).blockedUser.findMany({
+            where: { OR: [{ blockerId: userId }, { blockedId: userId }] },
+            select: { blockerId: true, blockedId: true },
+          })
+        : [],
+    ]);
+
+    const blockedSet = new Set<string>(
+      blockedRows.map((b: { blockerId: string; blockedId: string }) =>
+        b.blockerId === userId ? b.blockedId : b.blockerId,
+      ),
+    );
+
+    const formattedChannels = channels.map((ch: any) => ({
+      id: ch.id,
+      name: ch.name,
+      description: ch.description,
+      topic: ch.topic ?? null,
+      type: ch.type ?? 'TEXT',
+      isDirect: false,
+      isPrivate: Boolean(ch.isPrivate),
+      slowModeSeconds: ch.slowModeSeconds ?? 0,
+      memberCount: Array.isArray(ch.members) ? ch.members.length : 0,
+      lastMessage: ch.messages?.[0] ?? null,
+      updatedAt: ch.updatedAt ?? ch.createdAt,
+    }));
+
+    const formattedDirects = (directConversations as any[]).map((dm: any) => ({
+      id: dm.id,
+      name: dm.name,
+      description: dm.description,
+      topic: dm.topic ?? null,
+      type: 'DIRECT',
+      isDirect: true,
+      isPrivate: true,
+      slowModeSeconds: dm.slowModeSeconds ?? 0,
+      friend: dm.friend,
+      isBlocked: dm.friend?.id ? blockedSet.has(dm.friend.id) : false,
+      lastMessage: dm.messages?.[0] ?? null,
+      updatedAt: dm.updatedAt ?? dm.createdAt,
+    }));
+
+    return {
+      channels: formattedChannels,
+      directs: formattedDirects,
+    };
+  }
+
+  async getConversationMessages(
+    userId: string,
+    channelId: string,
+    cursor?: string,
+    limit = 30,
+  ) {
+    await this.chatService.assertChannelAccess(channelId, userId);
+
+    const safeLimit = Math.min(Math.max(limit, 1), 100);
+    if (cursor) {
+      const anchor = await (this.prisma as any).chatMessage.findUnique({
+        where: { id: cursor },
+        select: { id: true, channelId: true },
+      });
+      if (!anchor || anchor.channelId !== channelId) {
+        throw new BadRequestException('Invalid pagination cursor for this conversation.');
+      }
+    }
+
+    const rows = await (this.prisma as any).chatMessage.findMany({
+      where: { channelId },
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: safeLimit + 1,
+    });
+
+    const hasMore = rows.length > safeLimit;
+    const pageDesc = hasMore ? rows.slice(0, safeLimit) : rows;
+    const messages = [...pageDesc].reverse();
+    const nextCursor = hasMore && messages.length > 0 ? messages[0].id : null;
+
+    return {
+      messages,
+      hasMore,
+      nextCursor,
+    };
+  }
+
+  async searchMessages(
+    userId: string,
+    query?: string,
+    channelId?: string,
+    limit = 25,
+  ) {
+    const q = query?.trim();
+    if (!q) {
+      return { results: [], total: 0 };
+    }
+
+    let targetChannelIds: string[] = [];
+    if (channelId) {
+      await this.chatService.assertChannelAccess(channelId, userId);
+      targetChannelIds = [channelId];
+    } else {
+      const accessible = await (this.prisma as any).channel.findMany({
+        where: {
+          OR: [
+            { createdById: 'system' },
+            { createdById: userId },
+            { members: { some: { userId } } },
+          ],
+        },
+        select: { id: true },
+      });
+      targetChannelIds = accessible.map((c: { id: string }) => c.id);
+    }
+
+    if (targetChannelIds.length === 0) {
+      return { results: [], total: 0 };
+    }
+
+    const safeLimit = Math.min(Math.max(limit, 1), 50);
+    const results = await (this.prisma as any).chatMessage.findMany({
+      where: {
+        channelId: { in: targetChannelIds },
+        isDeleted: false,
+        content: { contains: q, mode: 'insensitive' },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: safeLimit,
+      include: {
+        channel: {
+          select: { id: true, name: true, isDirect: true, type: true },
+        },
+      },
+    });
+
+    return {
+      results,
+      total: results.length,
+    };
+  }
+
+  async searchUsers(viewerId: string, query?: string, limit = 20) {
+    const q = query?.trim();
+    const safeLimit = Math.min(Math.max(limit, 1), 50);
+
+    const blockedRows = (this.prisma as any).blockedUser?.findMany
+      ? await (this.prisma as any).blockedUser.findMany({
+          where: { OR: [{ blockerId: viewerId }, { blockedId: viewerId }] },
+          select: { blockerId: true, blockedId: true },
+        })
+      : [];
+
+    const excludedIds = [
+      viewerId,
+      ...blockedRows.map((b: { blockerId: string; blockedId: string }) =>
+        b.blockerId === viewerId ? b.blockedId : b.blockerId,
+      ),
+    ];
+
+    const users = await (this.prisma as any).user.findMany({
+      where: {
+        id: { notIn: excludedIds },
+        status: 'ACTIVE',
+        ...(q
+          ? {
+              OR: [
+                { fullName: { contains: q, mode: 'insensitive' } },
+                { username: { contains: q, mode: 'insensitive' } },
+                { email: { contains: q, mode: 'insensitive' } },
+              ],
+            }
+          : {}),
+      },
+      select: {
+        id: true,
+        fullName: true,
+        username: true,
+        email: true,
+        avatarUrl: true,
+        bio: true,
+        branch: true,
+        university: { select: { id: true, name: true, shortCode: true } },
+      },
+      orderBy: { fullName: 'asc' },
+      take: safeLimit,
+    });
+
+    const userIds = users.map((u: { id: string }) => u.id);
+    const presences =
+      userIds.length > 0 && (this.prisma as any).userPresence?.findMany
+        ? await (this.prisma as any).userPresence.findMany({
+            where: { userId: { in: userIds } },
+            select: { userId: true, status: true, customText: true, customEmoji: true },
+          })
+        : [];
+    const presenceByUser = new Map<string, any>(presences.map((p: any) => [p.userId, p]));
+
+    return users.map((u: any) => {
+      const p = presenceByUser.get(u.id);
+      const rawStatus = p?.status ?? 'OFFLINE';
+      return {
+        ...u,
+        presenceStatus: rawStatus === 'INVISIBLE' ? 'OFFLINE' : rawStatus,
+        customText: rawStatus === 'INVISIBLE' ? null : (p?.customText ?? null),
+      };
+    });
+  }
+}
