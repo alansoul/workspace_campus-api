@@ -130,22 +130,23 @@ export class ProfilesService {
     const limit = Math.min(50, Math.max(1, query.limit ?? 20));
     const skip = (page - 1) * limit;
 
+    if (query.scope === 'CAMPUS' && !viewerUniversityId) {
+      return {
+        items: [],
+        total: 0,
+        page,
+        limit,
+      };
+    }
+
     const search = query.search?.trim();
     const scopedUniversityId =
-      query.scope === 'CAMPUS' ? query.universityId ?? viewerUniversityId ?? undefined : undefined;
+      query.scope === 'CAMPUS' ? viewerUniversityId ?? undefined : undefined;
 
     const where: Prisma.FreelancerProfileWhereInput = {
       user: {
         status: 'ACTIVE',
         ...(scopedUniversityId ? { universityId: scopedUniversityId } : {}),
-        ...(search
-          ? {
-              OR: [
-                { fullName: { contains: search, mode: 'insensitive' } },
-                { username: { contains: search, mode: 'insensitive' } },
-              ],
-            }
-          : {}),
       },
       ...(query.skill?.trim() ? { skills: { has: query.skill.trim() } } : {}),
       ...(query.experienceLevel ? { experienceLevel: query.experienceLevel } : {}),
@@ -157,6 +158,7 @@ export class ProfilesService {
               { bio: { contains: search, mode: 'insensitive' } },
               { skills: { has: search } },
               { user: { fullName: { contains: search, mode: 'insensitive' } } },
+              { user: { username: { contains: search, mode: 'insensitive' } } },
             ],
           }
         : {}),

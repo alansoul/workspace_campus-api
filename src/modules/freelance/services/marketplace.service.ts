@@ -564,7 +564,7 @@ export class MarketplaceService {
           deliveryDays: dto.deliveryDays,
           status: nextStatus,
           ...(dto.proposedMilestones !== undefined
-            ? { proposedMilestones: dto.proposedMilestones as Prisma.InputJsonValue }
+            ? { proposedMilestones: dto.proposedMilestones as unknown as Prisma.InputJsonValue }
             : {}),
           ...(dto.screeningAnswers !== undefined
             ? { screeningAnswers: dto.screeningAnswers as Prisma.InputJsonValue }
@@ -698,7 +698,7 @@ export class MarketplaceService {
     const proposal = await this.prisma.proposal.findUnique({
       where: { id: proposalId },
       include: {
-        job: { select: { id: true, clientId: true, organizationId: true } },
+        job: { select: { id: true, clientId: true, organizationId: true, status: true } },
       },
     });
 
@@ -732,6 +732,22 @@ export class MarketplaceService {
       if (proposal.freelancerId !== actorId || proposal.status !== ProposalStatus.DRAFT) {
         throw new ForbiddenException('Only a draft author can submit this proposal.');
       }
+      if (proposal.job.status !== JobStatus.OPEN) {
+        throw new BadRequestException('Proposals can only be submitted to OPEN jobs.');
+      }
+
+      const submitted = await this.prisma.$transaction(async (tx) => {
+        const updatedProposal = await tx.proposal.update({
+          where: { id: proposalId },
+          data: { status: ProposalStatus.SUBMITTED },
+        });
+        await tx.job.update({
+          where: { id: proposal.job!.id },
+          data: { proposalCount: { increment: 1 } },
+        });
+        return updatedProposal;
+      });
+      return toJsonSafe(submitted);
     } else {
       throw new BadRequestException(
         'Proposal acceptance creates a contract via the contract hiring endpoint.',

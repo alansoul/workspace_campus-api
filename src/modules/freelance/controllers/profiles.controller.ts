@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Param, Put, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../../iam/guards/jwt-auth.guard.js';
+import { OptionalJwtAuthGuard } from '../../iam/guards/optional-jwt-auth.guard.js';
 import { CurrentUser } from '../../iam/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../../iam/guards/jwt-auth.guard.js';
 import { ProfilesService } from '../services/profiles.service.js';
@@ -38,8 +39,12 @@ export class ProfilesController {
   }
 
   @Get('talent')
-  async listPublicTalent(@Query() query: ListTalentQueryDto) {
-    return this.profilesService.listPublicTalent(query, query.universityId ?? null);
+  @UseGuards(OptionalJwtAuthGuard)
+  async listPublicTalent(
+    @Query() query: ListTalentQueryDto,
+    @CurrentUser() user?: AuthenticatedUser | null,
+  ) {
+    return this.profilesService.listPublicTalent(query, user?.universityId ?? null);
   }
 
   @Get('talent/:userId')

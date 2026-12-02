@@ -57,6 +57,22 @@ export class ContractsService {
     );
   }
 
+  private async isClientActor(
+    contract: { clientId: string; clientOrganizationId?: string | null },
+    actorId: string,
+  ): Promise<boolean> {
+    if (contract.clientId === actorId) return true;
+    return this.isOrgManager(contract.clientOrganizationId ?? null, actorId);
+  }
+
+  private async isFreelancerActor(
+    contract: { freelancerId: string; freelancerOrganizationId?: string | null },
+    actorId: string,
+  ): Promise<boolean> {
+    if (contract.freelancerId === actorId) return true;
+    return this.isOrgActiveMember(contract.freelancerOrganizationId ?? null, actorId);
+  }
+
   private async requireContractParticipant(contractId: string, actorId: string) {
     const contract = await this.prisma.contract.findUnique({
       where: { id: contractId },
@@ -71,9 +87,16 @@ export class ContractsService {
 
     const isDirectParticipant =
       contract.clientId === actorId || contract.freelancerId === actorId;
-    const isAgencyMember = await this.isOrgActiveMember(contract.organizationId, actorId);
+    const isClientAgencyMember = await this.isOrgActiveMember(
+      contract.clientOrganizationId ?? null,
+      actorId,
+    );
+    const isFreelancerAgencyMember = await this.isOrgActiveMember(
+      contract.freelancerOrganizationId ?? null,
+      actorId,
+    );
 
-    if (!isDirectParticipant && !isAgencyMember) {
+    if (!isDirectParticipant && !isClientAgencyMember && !isFreelancerAgencyMember) {
       throw new ForbiddenException('Access denied: you are not a party to this contract.');
     }
 
@@ -135,14 +158,35 @@ export class ContractsService {
       }));
     } else if (Array.isArray(proposal.proposedMilestones) && proposal.proposedMilestones.length > 0) {
       milestoneInputs = (
-        proposal.proposedMilestones as Array<{ title?: string; criteria?: string; amountMinor?: number }>
-      ).map((m, idx) => ({
-        title: (m.title || `Milestone ${idx + 1}`).trim(),
-        criteria: m.criteria,
-        amountMinor: toMinorBigInt(m.amountMinor ?? Number(agreedPriceMinor), 'milestone.amountMinor'),
-        dueAt: null,
-        sequenceOrder: idx + 1,
-      }));
+        proposal.proposedMilestones as Array<{
+          title?: unknown;
+          criteria?: unknown;
+          amountMinor?: unknown;
+        }>
+      ).map((m, idx) => {
+        if (!m || typeof m !== 'object' || m.amountMinor === undefined) {
+          throw new BadRequestException(`Invalid proposed milestone at index ${idx}.`);
+        }
+        let parsedAmount: bigint;
+        try {
+          parsedAmount = toMinorBigInt(m.amountMinor as number | string | bigint, `proposedMilestones[${idx}].amountMinor`);
+        } catch {
+          throw new BadRequestException(`Invalid milestone amount at index ${idx}.`);
+        }
+        if (parsedAmount <= 0n) {
+          throw new BadRequestException(`Milestone amount must be positive at index ${idx}.`);
+        }
+        return {
+          title:
+            typeof m.title === 'string' && m.title.trim().length > 0
+              ? m.title.trim()
+              : `Milestone ${idx + 1}`,
+          criteria: typeof m.criteria === 'string' ? m.criteria.trim() : undefined,
+          amountMinor: parsedAmount,
+          dueAt: null,
+          sequenceOrder: idx + 1,
+        };
+      });
     } else {
       milestoneInputs = [
         {
@@ -196,7 +240,8 @@ export class ContractsService {
           proposalId: proposal.id,
           clientId: proposal.job!.clientId,
           freelancerId: proposal.freelancerId,
-          organizationId: proposal.organizationId ?? proposal.job!.organizationId ?? null,
+          clientOrganizationId: proposal.job!.organizationId ?? null,
+          freelancerOrganizationId: proposal.organizationId ?? null,
           chatChannelId: channel.id,
           title: dto.title?.trim() || proposal.job!.title,
           terms: dto.terms?.trim() || null,
@@ -254,7 +299,14 @@ export class ContractsService {
           { clientId: userId },
           { freelancerId: userId },
           {
-            organization: {
+            clientOrganization: {
+              members: {
+                some: { userId, status: OrganizationMemberStatus.ACTIVE },
+              },
+            },
+          },
+          {
+            freelancerOrganization: {
               members: {
                 some: { userId, status: OrganizationMemberStatus.ACTIVE },
               },
@@ -267,12 +319,18 @@ export class ContractsService {
         milestones: { orderBy: { sequenceOrder: 'asc' } },
         client: { select: { id: true, fullName: true, username: true, avatarUrl: true } },
         freelancer: { select: { id: true, fullName: true, username: true, avatarUrl: true } },
-        organization: { select: { id: true, name: true, slug: true } },
+        clientOrganization: { select: { id: true, name: true, slug: true } },
+        freelancerOrganization: { select: { id: true, name: true, slug: true } },
         disputes: { where: { status: { in: [DisputeStatus.OPEN, DisputeStatus.UNDER_REVIEW] } } },
       },
     });
 
-    return toJsonSafe(contracts);
+    return toJsonSafe(
+      contracts.map((c) => ({
+        ...c,
+        organization: c.freelancerOrganization ?? c.clientOrganization ?? null,
+      })),
+    );
   }
 
   /**
@@ -308,11 +366,19 @@ export class ContractsService {
         },
         client: { select: { id: true, fullName: true, username: true, avatarUrl: true } },
         freelancer: { select: { id: true, fullName: true, username: true, avatarUrl: true } },
-        organization: { select: { id: true, name: true, slug: true } },
+        clientOrganization: { select: { id: true, name: true, slug: true } },
+        freelancerOrganization: { select: { id: true, name: true, slug: true } },
       },
     });
 
-    return toJsonSafe(contract);
+    return toJsonSafe(
+      contract
+        ? {
+            ...contract,
+            organization: contract.freelancerOrganization ?? contract.clientOrganization ?? null,
+          }
+        : null,
+    );
   }
 
   /**
@@ -329,12 +395,14 @@ export class ContractsService {
       throw new NotFoundException('Milestone not found');
     }
 
-    const isFreelancer = milestone.contract.freelancerId === actorId;
-    const isAgencyMember = await this.isOrgActiveMember(
-      milestone.contract.organizationId,
-      actorId,
-    );
-    if (!isFreelancer && !isAgencyMember) {
+    if (milestone.contract.status && milestone.contract.status !== ContractStatus.ACTIVE) {
+      throw new BadRequestException(
+        `Contract is ${milestone.contract.status}; active contract status is required to start milestone work.`,
+      );
+    }
+
+    const allowedFreelancer = await this.isFreelancerActor(milestone.contract, actorId);
+    if (!allowedFreelancer) {
       throw new ForbiddenException('Only the assigned freelancer or agency team can start milestone work.');
     }
 
@@ -368,12 +436,14 @@ export class ContractsService {
       throw new NotFoundException('Milestone not found');
     }
 
-    const isFreelancer = milestone.contract.freelancerId === actorId;
-    const isAgencyMember = await this.isOrgActiveMember(
-      milestone.contract.organizationId,
-      actorId,
-    );
-    if (!isFreelancer && !isAgencyMember) {
+    if (milestone.contract.status && milestone.contract.status !== ContractStatus.ACTIVE) {
+      throw new BadRequestException(
+        `Contract is ${milestone.contract.status}; deliverables cannot be submitted while frozen or closed.`,
+      );
+    }
+
+    const allowedFreelancer = await this.isFreelancerActor(milestone.contract, actorId);
+    if (!allowedFreelancer) {
       throw new ForbiddenException('Only the assigned freelancer or agency team can submit deliverables.');
     }
 
@@ -433,8 +503,14 @@ export class ContractsService {
       throw new NotFoundException('Milestone not found');
     }
 
-    const isClientMgr = await this.isOrgManager(milestone.contract.organizationId, actorId);
-    if (milestone.contract.clientId !== actorId && !isClientMgr) {
+    if (milestone.contract.status && milestone.contract.status !== ContractStatus.ACTIVE) {
+      throw new BadRequestException(
+        `Contract is ${milestone.contract.status}; deliverables cannot be reviewed while frozen or closed.`,
+      );
+    }
+
+    const allowedClient = await this.isClientActor(milestone.contract, actorId);
+    if (!allowedClient) {
       throw new ForbiddenException('Only the hiring client can approve or request milestone revisions.');
     }
 
@@ -449,6 +525,14 @@ export class ContractsService {
 
     const result = await this.prisma.$transaction(async (tx) => {
       if (dto.deliverableId) {
+        const existingDeliverable = await tx.deliverable.findUnique({
+          where: { id: dto.deliverableId },
+          select: { id: true, milestoneId: true },
+        });
+        if (!existingDeliverable || existingDeliverable.milestoneId !== milestoneId) {
+          throw new BadRequestException('Deliverable does not belong to this milestone.');
+        }
+
         await tx.deliverable.update({
           where: { id: dto.deliverableId },
           data: {
@@ -521,9 +605,8 @@ export class ContractsService {
 
   async logTimeEntry(contractId: string, actorId: string, dto: LogTimeEntryDto) {
     const contract = await this.requireContractParticipant(contractId, actorId);
-    const isFreelancer = contract.freelancerId === actorId;
-    const isAgencyMember = await this.isOrgActiveMember(contract.organizationId, actorId);
-    if (!isFreelancer && !isAgencyMember) {
+    const allowedFreelancer = await this.isFreelancerActor(contract, actorId);
+    if (!allowedFreelancer) {
       throw new ForbiddenException('Only the contracted freelancer or agency member can log work time.');
     }
 
@@ -618,13 +701,32 @@ export class ContractsService {
   async openDispute(contractId: string, actorId: string, dto: OpenDisputeDto) {
     const contract = await this.requireContractParticipant(contractId, actorId);
 
+    if (
+      contract.status === ContractStatus.COMPLETED ||
+      contract.status === ContractStatus.CANCELLED
+    ) {
+      throw new BadRequestException(
+        `Cannot open a dispute on a ${contract.status} contract.`,
+      );
+    }
+
     if (dto.milestoneId) {
       const targetMilestone = await this.prisma.milestone.findUnique({
         where: { id: dto.milestoneId },
-        select: { id: true, contractId: true },
+        select: { id: true, contractId: true, status: true },
       });
       if (!targetMilestone || targetMilestone.contractId !== contractId) {
         throw new BadRequestException('Milestone does not belong to this contract.');
+      }
+      if (
+        targetMilestone.status === MilestoneStatus.SETTLED ||
+        targetMilestone.status === MilestoneStatus.REFUNDED ||
+        targetMilestone.status === MilestoneStatus.CANCELLED ||
+        targetMilestone.status === MilestoneStatus.SETTLEMENT_PENDING
+      ) {
+        throw new BadRequestException(
+          `Cannot dispute milestone in ${targetMilestone.status} state.`,
+        );
       }
     }
 

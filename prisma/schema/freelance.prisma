@@ -254,13 +254,15 @@ model Contract {
   job              Job?           @relation(fields: [jobId], references: [id], onDelete: SetNull)
   proposalId       String?        @unique
   proposal         Proposal?      @relation(fields: [proposalId], references: [id], onDelete: SetNull)
-  clientId         String
-  client           User           @relation("ContractClient", fields: [clientId], references: [id], onDelete: Cascade)
-  freelancerId     String
-  freelancer       User           @relation("ContractFreelancer", fields: [freelancerId], references: [id], onDelete: Cascade)
-  organizationId   String?
-  organization     Organization?  @relation(fields: [organizationId], references: [id], onDelete: SetNull)
-  chatChannelId    String?
+  clientId                 String
+  client                   User           @relation("ContractClient", fields: [clientId], references: [id], onDelete: Cascade)
+  freelancerId             String
+  freelancer               User           @relation("ContractFreelancer", fields: [freelancerId], references: [id], onDelete: Cascade)
+  clientOrganizationId     String?
+  clientOrganization       Organization?  @relation("ContractClientOrg", fields: [clientOrganizationId], references: [id], onDelete: SetNull)
+  freelancerOrganizationId String?
+  freelancerOrganization   Organization?  @relation("ContractFreelancerOrg", fields: [freelancerOrganizationId], references: [id], onDelete: SetNull)
+  chatChannelId            String?
 
   title            String
   terms            String?        @db.Text
@@ -284,6 +286,8 @@ model Contract {
 
   @@index([clientId])
   @@index([freelancerId])
+  @@index([clientOrganizationId])
+  @@index([freelancerOrganizationId])
   @@schema("freelance")
 }
 

@@ -1,8 +1,10 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import * as crypto from 'crypto';
 import {
   ContractStatus,
   DisputeStatus,
@@ -14,6 +16,7 @@ import {
   PaymentProviderType,
   ReconciliationStatus,
   RefundStatus,
+  TransferStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service.js';
 import { toJsonSafe, toMinorBigInt } from '../../../common/utils/bigint-json.util.js';
@@ -123,6 +126,13 @@ export class AdminFinanceService {
   async reviewKycVerification(adminId: string, dto: ReviewKycDto) {
     return this.prisma.$transaction(async (tx) => {
       if (dto.targetType === 'FREELANCER') {
+        const existing = await tx.freelancerProfile.findUnique({
+          where: { id: dto.targetId },
+          select: { id: true },
+        });
+        if (!existing) {
+          throw new NotFoundException('Freelancer profile not found');
+        }
         const updated = await tx.freelancerProfile.update({
           where: { id: dto.targetId },
           data: { kycStatus: dto.status },
@@ -139,6 +149,13 @@ export class AdminFinanceService {
         return toJsonSafe(updated);
       }
 
+      const existing = await tx.providerAccount.findUnique({
+        where: { id: dto.targetId },
+        select: { id: true },
+      });
+      if (!existing) {
+        throw new NotFoundException('Provider payout account not found');
+      }
       const updated = await tx.providerAccount.update({
         where: { id: dto.targetId },
         data: { kycStatus: dto.status },
@@ -229,15 +246,70 @@ export class AdminFinanceService {
           'A captured milestone payment is required to execute a client refund.',
         );
       }
+      if (
+        milestone.status === MilestoneStatus.SETTLED ||
+        milestone.status === MilestoneStatus.REFUNDED ||
+        milestone.status === MilestoneStatus.CANCELLED ||
+        milestone.status === MilestoneStatus.SETTLEMENT_PENDING
+      ) {
+        throw new BadRequestException(
+          `Milestone is ${milestone.status} and cannot be refunded cleanly from dispute resolution.`,
+        );
+      }
+      if (capturedPayment.status !== PaymentOrderStatus.CAPTURED) {
+        throw new BadRequestException(
+          `Payment ${capturedPayment.id} is ${capturedPayment.status} and cannot be refunded.`,
+        );
+      }
+
+      const claim = await this.prisma.milestone.updateMany({
+        where: {
+          id: milestone.id,
+          status: {
+            notIn: [
+              MilestoneStatus.SETTLED,
+              MilestoneStatus.REFUNDED,
+              MilestoneStatus.CANCELLED,
+              MilestoneStatus.SETTLEMENT_PENDING,
+            ],
+          },
+        },
+        data: { status: MilestoneStatus.SETTLEMENT_PENDING },
+      });
+      if (claim.count !== 1) {
+        throw new ConflictException('Milestone refund is already in progress or settled.');
+      }
 
       const adapter = this.getProviderAdapter(capturedPayment.provider);
-      const gatewayRefund = await adapter.initiateRefund({
-        paymentOrderId: capturedPayment.providerOrderId,
-        amountMinor: milestone.amountMinor,
-        reason: dto.resolutionNotes,
-      });
+      let gatewayRefund: Awaited<ReturnType<PaymentProvider['initiateRefund']>>;
+      try {
+        gatewayRefund = await adapter.initiateRefund({
+          paymentOrderId: capturedPayment.providerOrderId,
+          amountMinor: milestone.amountMinor,
+          reason: dto.resolutionNotes,
+        });
+      } catch (err) {
+        await this.prisma.milestone
+          .updateMany({
+            where: { id: milestone.id, status: MilestoneStatus.SETTLEMENT_PENDING },
+            data: { status: milestone.status },
+          })
+          .catch(() => undefined);
+        throw err;
+      }
 
       const resolved = await this.prisma.$transaction(async (tx) => {
+        const disputeClaim = await tx.dispute.updateMany({
+          where: {
+            id: dispute.id,
+            status: { in: [DisputeStatus.OPEN, DisputeStatus.UNDER_REVIEW] },
+          },
+          data: { resolvedById: adminId },
+        });
+        if (disputeClaim.count !== 1) {
+          throw new ConflictException('Dispute has already been resolved concurrently.');
+        }
+
         await tx.refund.create({
           data: {
             paymentId: capturedPayment.id,
@@ -261,9 +333,47 @@ export class AdminFinanceService {
           data: { status: MilestoneStatus.REFUNDED },
         });
 
+        const [openDisputes, remainingActive, settledCount] = await Promise.all([
+          tx.dispute.count({
+            where: {
+              contractId: dispute.contractId,
+              id: { not: dispute.id },
+              status: { in: [DisputeStatus.OPEN, DisputeStatus.UNDER_REVIEW] },
+            },
+          }),
+          tx.milestone.count({
+            where: {
+              contractId: dispute.contractId,
+              id: { not: milestone.id },
+              status: {
+                notIn: [
+                  MilestoneStatus.SETTLED,
+                  MilestoneStatus.CANCELLED,
+                  MilestoneStatus.REFUNDED,
+                ],
+              },
+            },
+          }),
+          tx.milestone.count({
+            where: {
+              contractId: dispute.contractId,
+              status: MilestoneStatus.SETTLED,
+            },
+          }),
+        ]);
+
+        const derivedContractStatus =
+          openDisputes > 0
+            ? ContractStatus.DISPUTED
+            : remainingActive > 0
+              ? ContractStatus.ACTIVE
+              : settledCount > 0
+                ? ContractStatus.COMPLETED
+                : ContractStatus.CANCELLED;
+
         await tx.contract.update({
           where: { id: dispute.contractId },
-          data: { status: ContractStatus.CANCELLED },
+          data: { status: derivedContractStatus },
         });
 
         await this.ledgerService.recordBalancedTransaction(tx, {
@@ -323,6 +433,16 @@ export class AdminFinanceService {
           'A captured milestone payment is required to release escrow to freelancer.',
         );
       }
+      if (
+        milestone.status === MilestoneStatus.SETTLED ||
+        milestone.status === MilestoneStatus.REFUNDED ||
+        milestone.status === MilestoneStatus.CANCELLED ||
+        milestone.status === MilestoneStatus.SETTLEMENT_PENDING
+      ) {
+        throw new BadRequestException(
+          `Milestone is ${milestone.status} and cannot be released again.`,
+        );
+      }
 
       const amountMinor = milestone.amountMinor;
       const platformFeeMinor =
@@ -330,15 +450,94 @@ export class AdminFinanceService {
       const netMinor = amountMinor - platformFeeMinor;
 
       const resolved = await this.prisma.$transaction(async (tx) => {
+        const disputeClaim = await tx.dispute.updateMany({
+          where: {
+            id: dispute.id,
+            status: { in: [DisputeStatus.OPEN, DisputeStatus.UNDER_REVIEW] },
+          },
+          data: { resolvedById: adminId },
+        });
+        if (disputeClaim.count !== 1) {
+          throw new ConflictException('Dispute has already been resolved concurrently.');
+        }
+
         await tx.milestone.update({
           where: { id: milestone.id },
           data: { status: MilestoneStatus.SETTLED },
         });
 
+        await tx.transfer.create({
+          data: {
+            paymentId: capturedPayment.id,
+            providerTransferId: `tr_disp_${dispute.id.slice(0, 8)}`,
+            amountMinor: netMinor,
+            currency: milestone.currency,
+            status: TransferStatus.SETTLED,
+          },
+        });
+
+        await tx.invoice.create({
+          data: {
+            contractId: dispute.contractId,
+            paymentId: capturedPayment.id,
+            invoiceNumber: `INV-${new Date().getUTCFullYear()}-${crypto
+              .randomBytes(4)
+              .toString('hex')
+              .toUpperCase()}`,
+            subtotalMinor: amountMinor,
+            platformFeeMinor,
+            taxMinor: 0n,
+            totalMinor: amountMinor,
+            currency: milestone.currency,
+          },
+        });
+
+        await tx.clientProfile.updateMany({
+          where: { userId: dispute.contract.clientId },
+          data: { totalSpentMinor: { increment: amountMinor } },
+        });
+
+        const [openDisputes, remainingActive] = await Promise.all([
+          tx.dispute.count({
+            where: {
+              contractId: dispute.contractId,
+              id: { not: dispute.id },
+              status: { in: [DisputeStatus.OPEN, DisputeStatus.UNDER_REVIEW] },
+            },
+          }),
+          tx.milestone.count({
+            where: {
+              contractId: dispute.contractId,
+              id: { not: milestone.id },
+              status: {
+                notIn: [
+                  MilestoneStatus.SETTLED,
+                  MilestoneStatus.CANCELLED,
+                  MilestoneStatus.REFUNDED,
+                ],
+              },
+            },
+          }),
+        ]);
+
+        const derivedContractStatus =
+          openDisputes > 0
+            ? ContractStatus.DISPUTED
+            : remainingActive === 0
+              ? ContractStatus.COMPLETED
+              : ContractStatus.ACTIVE;
+
         await tx.contract.update({
           where: { id: dispute.contractId },
-          data: { status: ContractStatus.ACTIVE },
+          data: { status: derivedContractStatus },
         });
+
+        if (openDisputes === 0 && remainingActive === 0) {
+          await tx.freelancerProfile.updateMany({
+            where: { userId: dispute.contract.freelancerId },
+            data: { completedJobs: { increment: 1 } },
+          });
+        }
 
         const postings: LedgerPostingInput[] = [
           {
@@ -405,6 +604,17 @@ export class AdminFinanceService {
     }
 
     const closed = await this.prisma.$transaction(async (tx) => {
+      const disputeClaim = await tx.dispute.updateMany({
+        where: {
+          id: dispute.id,
+          status: { in: [DisputeStatus.OPEN, DisputeStatus.UNDER_REVIEW] },
+        },
+        data: { resolvedById: adminId },
+      });
+      if (disputeClaim.count !== 1) {
+        throw new ConflictException('Dispute has already been resolved concurrently.');
+      }
+
       const updated = await tx.dispute.update({
         where: { id: dispute.id },
         data: {
@@ -413,9 +623,24 @@ export class AdminFinanceService {
           resolvedById: adminId,
         },
       });
+      if (milestone && milestone.status === MilestoneStatus.DISPUTED) {
+        await tx.milestone.update({
+          where: { id: milestone.id },
+          data: { status: MilestoneStatus.FUNDED },
+        });
+      }
+      const remainingDisputes = await tx.dispute.count({
+        where: {
+          contractId: dispute.contractId,
+          id: { not: dispute.id },
+          status: { in: [DisputeStatus.OPEN, DisputeStatus.UNDER_REVIEW] },
+        },
+      });
       await tx.contract.update({
         where: { id: dispute.contractId },
-        data: { status: ContractStatus.ACTIVE },
+        data: {
+          status: remainingDisputes > 0 ? ContractStatus.DISPUTED : ContractStatus.ACTIVE,
+        },
       });
       await tx.auditLog.create({
         data: {
@@ -440,11 +665,13 @@ export class AdminFinanceService {
     const end = new Date(start);
     end.setUTCDate(end.getUTCDate() + 1);
 
+    const currency = dto.currency?.trim() || 'INR';
     const capturedPayments = await this.prisma.payment.findMany({
       where: {
         provider: dto.provider,
+        currency,
         status: PaymentOrderStatus.CAPTURED,
-        createdAt: { gte: start, lt: end },
+        updatedAt: { gte: start, lt: end },
       },
       select: { amountMinor: true },
     });
@@ -491,16 +718,38 @@ export class AdminFinanceService {
     return this.prisma.$transaction(async (tx) => {
       let updated: unknown;
       if (dto.entityType === 'JOB') {
+        const existing = await tx.job.findUnique({ where: { id: dto.entityId }, select: { id: true } });
+        if (!existing) throw new NotFoundException('Job not found');
         updated = await tx.job.update({
           where: { id: dto.entityId },
           data: { isModerated: moderated },
         });
       } else if (dto.entityType === 'REVIEW') {
+        const existing = await tx.review.findUnique({
+          where: { id: dto.entityId },
+          select: { id: true, targetUserId: true },
+        });
+        if (!existing) throw new NotFoundException('Review not found');
         updated = await tx.review.update({
           where: { id: dto.entityId },
           data: { isModerated: moderated },
         });
+        const agg = await tx.review.aggregate({
+          where: { targetUserId: existing.targetUserId, isModerated: false },
+          _avg: { rating: true },
+        });
+        const newAvg = agg._avg.rating ?? 0;
+        await tx.freelancerProfile.updateMany({
+          where: { userId: existing.targetUserId },
+          data: { averageRating: newAvg },
+        });
+        await tx.clientProfile.updateMany({
+          where: { userId: existing.targetUserId },
+          data: { averageRating: newAvg },
+        });
       } else {
+        const existing = await tx.user.findUnique({ where: { id: dto.entityId }, select: { id: true } });
+        if (!existing) throw new NotFoundException('User not found');
         updated = await tx.user.update({
           where: { id: dto.entityId },
           data: { status: moderated ? 'SUSPENDED' : 'ACTIVE' },

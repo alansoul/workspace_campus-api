@@ -5,6 +5,7 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  ParseEnumPipe,
   Post,
   Query,
   UseGuards,
@@ -46,7 +47,10 @@ export class AdminFinanceController {
 
   @Get('disputes')
   @Roles('ADMIN', 'SUPER_ADMIN', 'FINANCE_OPERATOR', 'SUPPORT_OPERATOR')
-  async listDisputes(@Query('status') status?: DisputeStatus) {
+  async listDisputes(
+    @Query('status', new ParseEnumPipe(DisputeStatus, { optional: true }))
+    status?: DisputeStatus,
+  ) {
     return this.adminFinanceService.listDisputes(status);
   }
 

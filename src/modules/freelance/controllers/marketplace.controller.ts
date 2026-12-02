@@ -6,6 +6,7 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  ParseEnumPipe,
   Patch,
   Post,
   Query,
@@ -120,7 +121,8 @@ export class MarketplaceController {
   @UseGuards(JwtAuthGuard)
   async listMyProposals(
     @CurrentUser() user: AuthenticatedUser,
-    @Query('status') status?: ProposalStatus,
+    @Query('status', new ParseEnumPipe(ProposalStatus, { optional: true }))
+    status?: ProposalStatus,
   ) {
     return this.marketplaceService.listMyProposals(user.sub, status);
   }

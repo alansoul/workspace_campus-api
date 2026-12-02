@@ -18,7 +18,7 @@ import {
   PaymentOrderStatus,
   PaymentProviderType,
   PayoutStatus,
-  RefundStatus,
+  Prisma,
   TransferStatus,
   WebhookProcessingState,
 } from '@prisma/client';
@@ -81,9 +81,18 @@ export class FinanceService {
       throw new NotFoundException('Milestone not found');
     }
 
-    const isOrgMgr = await this.isOrgManager(milestone.contract.organizationId, clientId);
+    const isOrgMgr = await this.isOrgManager(
+      milestone.contract.clientOrganizationId ?? null,
+      clientId,
+    );
     if (milestone.contract.clientId !== clientId && !isOrgMgr) {
       throw new ForbiddenException('Only the hiring client can fund this milestone.');
+    }
+
+    if (milestone.contract.status && milestone.contract.status !== ContractStatus.ACTIVE) {
+      throw new BadRequestException(
+        `Contract is ${milestone.contract.status}; milestone funding requires an ACTIVE contract.`,
+      );
     }
 
     if (
@@ -106,6 +115,30 @@ export class FinanceService {
       return toJsonSafe(existing);
     }
 
+    if (!dto.idempotencyKey && this.prisma.payment.findFirst) {
+      const reusablePending = await this.prisma.payment.findFirst({
+        where: {
+          milestoneId: milestone.id,
+          provider: dto.provider,
+          currency: milestone.currency,
+          status: { in: [PaymentOrderStatus.CREATED, PaymentOrderStatus.PENDING] },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (reusablePending) {
+        return toJsonSafe({
+          payment: reusablePending,
+          checkout: {
+            gateway: reusablePending.provider,
+            orderId: reusablePending.providerOrderId,
+            amountMinor: Number(reusablePending.amountMinor),
+            currency: reusablePending.currency,
+          },
+          reused: true,
+        });
+      }
+    }
+
     const adapter = this.getProviderAdapter(dto.provider);
     const order = await adapter.createFundingOrder({
       amountMinor: milestone.amountMinor,
@@ -119,6 +152,16 @@ export class FinanceService {
     });
 
     const payment = await this.prisma.$transaction(async (tx) => {
+      if (tx.payment.updateMany) {
+        await tx.payment.updateMany({
+          where: {
+            milestoneId: milestone.id,
+            status: { in: [PaymentOrderStatus.CREATED, PaymentOrderStatus.PENDING] },
+          },
+          data: { status: PaymentOrderStatus.FAILED },
+        });
+      }
+
       const created = await tx.payment.create({
         data: {
           milestoneId: milestone.id,
@@ -180,74 +223,114 @@ export class FinanceService {
       where: { externalEventId: parsed.externalEventId },
     });
 
-    if (existingEvent && existingEvent.processingState === WebhookProcessingState.PROCESSED) {
-      return {
-        status: 'duplicate_ignored',
-        externalEventId: parsed.externalEventId,
-      };
+    if (existingEvent) {
+      if (existingEvent.processingState === WebhookProcessingState.PROCESSED) {
+        return {
+          status: 'duplicate_ignored',
+          externalEventId: parsed.externalEventId,
+        };
+      }
+      if (existingEvent.processingState === WebhookProcessingState.IGNORED) {
+        return {
+          status: 'ignored',
+          externalEventId: parsed.externalEventId,
+        };
+      }
     }
 
-    return this.prisma.$transaction(async (tx) => {
-      if (parsed.eventType !== 'PAYMENT_CAPTURED' || !parsed.providerOrderId) {
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        if (parsed.eventType !== 'PAYMENT_CAPTURED' || !parsed.providerOrderId) {
+          await tx.providerWebhookEvent.create({
+            data: {
+              provider,
+              externalEventId: parsed.externalEventId,
+              eventType: parsed.eventType,
+              signatureVerified: true,
+              processingState: WebhookProcessingState.IGNORED,
+              payloadHash,
+              rawPayload: payload as any,
+              processedAt: new Date(),
+            },
+          });
+          return {
+            status: 'ignored',
+            externalEventId: parsed.externalEventId,
+          };
+        }
+
+        const payment = await tx.payment.findUnique({
+          where: { providerOrderId: parsed.providerOrderId },
+          include: {
+            milestone: { select: { id: true, status: true } },
+          },
+        });
+
+        if (!payment) {
+          await tx.providerWebhookEvent.create({
+            data: {
+              provider,
+              externalEventId: parsed.externalEventId,
+              eventType: parsed.eventType,
+              signatureVerified: true,
+              processingState: WebhookProcessingState.IGNORED,
+              payloadHash,
+              errorMessage: 'Referenced provider order does not match any payment record',
+              processedAt: new Date(),
+            },
+          });
+          return {
+            status: 'ignored',
+            externalEventId: parsed.externalEventId,
+          };
+        }
+
+        if (parsed.amountMinor !== undefined && parsed.amountMinor !== payment.amountMinor) {
+          throw new BadRequestException('Captured webhook amount does not match expected milestone amount.');
+        }
+
+        const isPendingOrder =
+          payment.status === PaymentOrderStatus.CREATED ||
+          payment.status === PaymentOrderStatus.PENDING;
+        const milestoneNeedsFunding =
+          !payment.milestone ||
+          payment.milestone.status === MilestoneStatus.CREATED ||
+          payment.milestone.status === MilestoneStatus.FUNDING_PENDING;
+
+        if (!isPendingOrder || !milestoneNeedsFunding) {
+          await tx.providerWebhookEvent.create({
+            data: {
+              provider,
+              externalEventId: parsed.externalEventId,
+              eventType: parsed.eventType,
+              signatureVerified: true,
+              processingState: WebhookProcessingState.IGNORED,
+              payloadHash,
+              errorMessage: `Payment (${payment.status}) or milestone (${payment.milestone?.status}) is not eligible for capture`,
+              processedAt: new Date(),
+            },
+          });
+          return {
+            status: 'ignored',
+            externalEventId: parsed.externalEventId,
+            paymentId: payment.id,
+            milestoneId: payment.milestoneId,
+          };
+        }
+
         await tx.providerWebhookEvent.create({
           data: {
             provider,
             externalEventId: parsed.externalEventId,
             eventType: parsed.eventType,
             signatureVerified: true,
-            processingState: WebhookProcessingState.IGNORED,
+            processingState: WebhookProcessingState.PROCESSED,
             payloadHash,
             rawPayload: payload as any,
             processedAt: new Date(),
           },
         });
-        return {
-          status: 'ignored',
-          externalEventId: parsed.externalEventId,
-        };
-      }
 
-      const payment = await tx.payment.findUnique({
-        where: { providerOrderId: parsed.providerOrderId },
-      });
-
-      if (!payment) {
-        await tx.providerWebhookEvent.create({
-          data: {
-            provider,
-            externalEventId: parsed.externalEventId,
-            eventType: parsed.eventType,
-            signatureVerified: true,
-            processingState: WebhookProcessingState.IGNORED,
-            payloadHash,
-            errorMessage: 'Referenced provider order does not match any payment record',
-            processedAt: new Date(),
-          },
-        });
-        return {
-          status: 'ignored',
-          externalEventId: parsed.externalEventId,
-        };
-      }
-
-      if (parsed.amountMinor !== undefined && parsed.amountMinor !== payment.amountMinor) {
-        throw new BadRequestException('Captured webhook amount does not match expected milestone amount.');
-      }
-
-      await tx.providerWebhookEvent.create({
-        data: {
-          provider,
-          externalEventId: parsed.externalEventId,
-          eventType: parsed.eventType,
-          signatureVerified: true,
-          processingState: WebhookProcessingState.PROCESSED,
-          payloadHash,
-          rawPayload: payload as any,
-          processedAt: new Date(),
-        },
-      });
-
-      if (payment.status !== PaymentOrderStatus.CAPTURED) {
         await tx.paymentAttempt.create({
           data: {
             paymentId: payment.id,
@@ -290,15 +373,26 @@ export class FinanceService {
             },
           ],
         });
-      }
 
-      return {
-        status: 'processed',
-        externalEventId: parsed.externalEventId,
-        paymentId: payment.id,
-        milestoneId: payment.milestoneId,
-      };
-    });
+        return {
+          status: 'processed',
+          externalEventId: parsed.externalEventId,
+          paymentId: payment.id,
+          milestoneId: payment.milestoneId,
+        };
+      });
+    } catch (err) {
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === 'P2002'
+      ) {
+        return {
+          status: 'duplicate_ignored',
+          externalEventId: parsed.externalEventId,
+        };
+      }
+      throw err;
+    }
   }
 
   /**
@@ -322,9 +416,18 @@ export class FinanceService {
       throw new NotFoundException('Milestone not found');
     }
 
-    const isOrgMgr = await this.isOrgManager(milestone.contract.organizationId, clientId);
+    const isOrgMgr = await this.isOrgManager(
+      milestone.contract.clientOrganizationId ?? null,
+      clientId,
+    );
     if (milestone.contract.clientId !== clientId && !isOrgMgr) {
       throw new ForbiddenException('Only the hiring client can release milestone escrow.');
+    }
+
+    if (milestone.contract.status && milestone.contract.status !== ContractStatus.ACTIVE) {
+      throw new BadRequestException(
+        `Contract is ${milestone.contract.status}; escrow release requires an ACTIVE contract.`,
+      );
     }
 
     if (milestone.status !== MilestoneStatus.APPROVED) {
@@ -343,6 +446,18 @@ export class FinanceService {
       (amountMinor * BigInt(milestone.contract.commissionBps)) / 10000n;
     const netFreelancerMinor = amountMinor - platformFeeMinor;
 
+    // Atomically lock APPROVED -> SETTLEMENT_PENDING before triggering external transfer
+    const lockClaim = await this.prisma.milestone.updateMany({
+      where: {
+        id: milestone.id,
+        status: MilestoneStatus.APPROVED,
+      },
+      data: { status: MilestoneStatus.SETTLEMENT_PENDING },
+    });
+    if (lockClaim.count !== 1) {
+      throw new ConflictException('Milestone escrow release is already in progress or completed.');
+    }
+
     const adapter = this.getProviderAdapter(payment.provider);
     const linkedAccount = await Promise.resolve(
       this.prisma.providerAccount?.findMany?.({
@@ -356,18 +471,38 @@ export class FinanceService {
       .then((rows) => (Array.isArray(rows) && rows.length > 0 ? rows[0] : null))
       .catch(() => null);
 
-    const transferResult = await adapter.executeTransfer({
-      paymentOrderId: payment.providerOrderId,
-      linkedAccountId: linkedAccount?.externalAccountId ?? milestone.contract.freelancerId,
-      amountMinor: netFreelancerMinor,
-      currency: milestone.currency,
-    });
+    let transferResult: Awaited<ReturnType<PaymentProvider['executeTransfer']>>;
+    try {
+      transferResult = await adapter.executeTransfer({
+        paymentOrderId: payment.providerOrderId,
+        linkedAccountId: linkedAccount?.externalAccountId ?? milestone.contract.freelancerId,
+        amountMinor: netFreelancerMinor,
+        currency: milestone.currency,
+      });
+    } catch (err) {
+      await this.prisma.milestone
+        .updateMany({
+          where: {
+            id: milestone.id,
+            status: MilestoneStatus.SETTLEMENT_PENDING,
+          },
+          data: { status: MilestoneStatus.APPROVED },
+        })
+        .catch(() => undefined);
+      throw err;
+    }
 
     const releaseSummary = await this.prisma.$transaction(async (tx) => {
-      await tx.milestone.update({
-        where: { id: milestone.id },
+      const finalized = await tx.milestone.updateMany({
+        where: {
+          id: milestone.id,
+          status: MilestoneStatus.SETTLEMENT_PENDING,
+        },
         data: { status: MilestoneStatus.SETTLED },
       });
+      if (finalized.count !== 1) {
+        throw new ConflictException('Milestone settlement state conflict.');
+      }
 
       const transfer = await tx.transfer.create({
         data: {
@@ -434,6 +569,11 @@ export class FinanceService {
         },
       });
 
+      await tx.clientProfile.updateMany({
+        where: { userId: milestone.contract.clientId },
+        data: { totalSpentMinor: { increment: amountMinor } },
+      });
+
       const remainingOpen = await tx.milestone.count({
         where: {
           contractId: milestone.contractId,
@@ -449,10 +589,6 @@ export class FinanceService {
         await tx.freelancerProfile.updateMany({
           where: { userId: milestone.contract.freelancerId },
           data: { completedJobs: { increment: 1 } },
-        });
-        await tx.clientProfile.updateMany({
-          where: { userId: milestone.contract.clientId },
-          data: { totalSpentMinor: { increment: amountMinor } },
         });
       }
 
@@ -520,20 +656,76 @@ export class FinanceService {
       throw new ForbiddenException('Payout account must pass KYC verification before withdrawals.');
     }
 
-    const payout = await this.prisma.$transaction(async (tx) => {
-      const availableMinor = await this.ledgerService.getCreditMinusDebitBalanceMinor(
-        tx,
-        `USER_AVAILABLE:${userId}:${currency}`,
-      );
+    const payoutId = crypto.randomUUID();
 
-      if (availableMinor < requestedMinor) {
-        throw new BadRequestException(
-          `Insufficient available balance (${availableMinor.toString()} minor units available).`,
+    // Step 1: Reserve funds inside a Serializable transaction before calling payment gateway
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await this.prisma.$transaction(
+          async (tx) => {
+            const availableMinor = await this.ledgerService.getCreditMinusDebitBalanceMinor(
+              tx,
+              `USER_AVAILABLE:${userId}:${currency}`,
+            );
+
+            if (availableMinor < requestedMinor) {
+              throw new BadRequestException(
+                `Insufficient available balance (${availableMinor.toString()} minor units available).`,
+              );
+            }
+
+            await tx.payout.create({
+              data: {
+                id: payoutId,
+                userId,
+                providerAccountId: providerAccount.id,
+                amountMinor: requestedMinor,
+                currency,
+                providerPayoutId: `pending_${payoutId}`,
+                status: PayoutStatus.REQUESTED,
+              },
+            });
+
+            await this.ledgerService.recordBalancedTransaction(tx, {
+              idempotencyKey: `payout:${payoutId}`,
+              referenceType: 'PAYOUT',
+              referenceId: payoutId,
+              description: `Withdrawal to ${providerAccount.provider} (*${providerAccount.maskedBankLast4 || '0000'})`,
+              postings: [
+                {
+                  accountCode: `USER_AVAILABLE:${userId}:${currency}`,
+                  accountType: LedgerAccountType.LIABILITY,
+                  ownerUserId: userId,
+                  direction: LedgerDirection.DEBIT,
+                  amountMinor: requestedMinor,
+                  currency,
+                },
+                {
+                  accountCode: `USER_WITHDRAWN:${userId}:${currency}`,
+                  accountType: LedgerAccountType.ASSET,
+                  ownerUserId: userId,
+                  direction: LedgerDirection.CREDIT,
+                  amountMinor: requestedMinor,
+                  currency,
+                },
+              ],
+            });
+          },
+          { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
         );
+        break;
+      } catch (err) {
+        const isSerializationConflict =
+          err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2034';
+        if (isSerializationConflict && attempt < 2) {
+          continue;
+        }
+        throw err;
       }
+    }
 
-      const adapter = this.getProviderAdapter(providerAccount.provider);
-      const payoutId = crypto.randomUUID();
+    const adapter = this.getProviderAdapter(providerAccount.provider);
+    try {
       const gatewayResult = await adapter.initiatePayout({
         payoutId,
         beneficiaryAccountId: providerAccount.externalAccountId,
@@ -541,47 +733,47 @@ export class FinanceService {
         currency,
       });
 
-      const created = await tx.payout.create({
+      const finalized = await this.prisma.payout.update({
+        where: { id: payoutId },
         data: {
-          id: payoutId,
-          userId,
-          providerAccountId: providerAccount.id,
-          amountMinor: requestedMinor,
-          currency,
           providerPayoutId: gatewayResult.providerPayoutId,
           status: gatewayResult.settled ? PayoutStatus.SETTLED : PayoutStatus.PROCESSING,
         },
       });
-
-      await this.ledgerService.recordBalancedTransaction(tx, {
-        idempotencyKey: `payout:${created.id}`,
-        referenceType: 'PAYOUT',
-        referenceId: created.id,
-        description: `Withdrawal to ${providerAccount.provider} (*${providerAccount.maskedBankLast4 || '0000'})`,
-        postings: [
-          {
-            accountCode: `USER_AVAILABLE:${userId}:${currency}`,
-            accountType: LedgerAccountType.LIABILITY,
-            ownerUserId: userId,
-            direction: LedgerDirection.DEBIT,
-            amountMinor: requestedMinor,
-            currency,
-          },
-          {
-            accountCode: `USER_WITHDRAWN:${userId}:${currency}`,
-            accountType: LedgerAccountType.ASSET,
-            ownerUserId: userId,
-            direction: LedgerDirection.CREDIT,
-            amountMinor: requestedMinor,
-            currency,
-          },
-        ],
+      return toJsonSafe(finalized);
+    } catch (err) {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.payout.update({
+          where: { id: payoutId },
+          data: { status: PayoutStatus.FAILED },
+        });
+        await this.ledgerService.recordBalancedTransaction(tx, {
+          idempotencyKey: `payout_reversal:${payoutId}`,
+          referenceType: 'PAYOUT_REVERSAL',
+          referenceId: payoutId,
+          description: `Reversed failed payout ${payoutId}`,
+          postings: [
+            {
+              accountCode: `USER_WITHDRAWN:${userId}:${currency}`,
+              accountType: LedgerAccountType.ASSET,
+              ownerUserId: userId,
+              direction: LedgerDirection.DEBIT,
+              amountMinor: requestedMinor,
+              currency,
+            },
+            {
+              accountCode: `USER_AVAILABLE:${userId}:${currency}`,
+              accountType: LedgerAccountType.LIABILITY,
+              ownerUserId: userId,
+              direction: LedgerDirection.CREDIT,
+              amountMinor: requestedMinor,
+              currency,
+            },
+          ],
+        });
       });
-
-      return created;
-    });
-
-    return toJsonSafe(payout);
+      throw err;
+    }
   }
 
   /**
@@ -649,44 +841,52 @@ export class FinanceService {
   /**
    * Returns complete ledger-backed balances, payouts, payments, and beneficiary accounts.
    */
-  async getFinancialOverview(userId: string) {
-    const [balances, payments, payouts, invoices, providerAccounts] = await Promise.all([
-      this.ledgerService.getUserFinancialBalances(userId, 'INR'),
-      this.prisma.payment.findMany({
-        where: {
-          OR: [
-            { clientId: userId },
-            { milestone: { contract: { freelancerId: userId } } },
-          ],
-        },
-        orderBy: { createdAt: 'desc' },
-        take: 30,
-        include: {
-          milestone: { select: { id: true, title: true, status: true, contractId: true } },
-        },
-      }),
-      this.prisma.payout.findMany({
-        where: { userId },
-        orderBy: { createdAt: 'desc' },
-        take: 30,
-      }),
-      this.prisma.invoice.findMany({
-        where: {
-          contract: {
-            OR: [{ clientId: userId }, { freelancerId: userId }],
+  async getFinancialOverview(userId: string, preferredCurrency = 'INR') {
+    const [inrBalances, usdBalances, payments, payouts, invoices, providerAccounts] =
+      await Promise.all([
+        this.ledgerService.getUserFinancialBalances(userId, 'INR'),
+        this.ledgerService.getUserFinancialBalances(userId, 'USD'),
+        this.prisma.payment.findMany({
+          where: {
+            OR: [
+              { clientId: userId },
+              { milestone: { contract: { freelancerId: userId } } },
+            ],
           },
-        },
-        orderBy: { createdAt: 'desc' },
-        take: 30,
-      }),
-      this.prisma.providerAccount.findMany({
-        where: { userId },
-        orderBy: { createdAt: 'desc' },
-      }),
-    ]);
+          orderBy: { createdAt: 'desc' },
+          take: 30,
+          include: {
+            milestone: { select: { id: true, title: true, status: true, contractId: true } },
+          },
+        }),
+        this.prisma.payout.findMany({
+          where: { userId },
+          orderBy: { createdAt: 'desc' },
+          take: 30,
+        }),
+        this.prisma.invoice.findMany({
+          where: {
+            contract: {
+              OR: [{ clientId: userId }, { freelancerId: userId }],
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 30,
+        }),
+        this.prisma.providerAccount.findMany({
+          where: { userId },
+          orderBy: { createdAt: 'desc' },
+        }),
+      ]);
+
+    const balances = preferredCurrency === 'USD' ? usdBalances : inrBalances;
 
     return toJsonSafe({
       balances,
+      balancesByCurrency: {
+        INR: inrBalances,
+        USD: usdBalances,
+      },
       payments,
       payouts,
       invoices,

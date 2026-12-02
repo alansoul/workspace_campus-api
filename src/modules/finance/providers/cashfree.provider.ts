@@ -69,14 +69,16 @@ export class CashfreeProvider implements PaymentProvider {
     const order = data.order as Record<string, any> | undefined;
     const payment = data.payment as Record<string, any> | undefined;
 
+    const cfPaymentId = payment?.cf_payment_id ? String(payment.cf_payment_id) : undefined;
+    const orderId = order?.order_id ? String(order.order_id) : undefined;
+    const payloadEventId = payload.id ? String(payload.id) : undefined;
+
     const externalEventId =
       headerEventId ||
-      String(
-        payload.event_time ||
-          payment?.cf_payment_id ||
-          order?.order_id ||
-          crypto.randomUUID(),
-      );
+      payloadEventId ||
+      (cfPaymentId ? `cf_${type}:${cfPaymentId}` : undefined) ||
+      (orderId ? `cf_${type}:${orderId}` : undefined) ||
+      crypto.randomUUID();
 
     if (type === 'PAYMENT_SUCCESS_WEBHOOK') {
       return {

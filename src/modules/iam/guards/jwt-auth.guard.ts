@@ -14,6 +14,7 @@ export interface AuthenticatedUser {
   role: string;
   universityId: string;
   fullName: string;
+  sid?: string;
 }
 
 @Injectable()
@@ -62,9 +63,21 @@ export class JwtAuthGuard implements CanActivate {
     }
 
     // ✅ NEW (safe check for both Gmail and University users):
-if (user.university && user.university.status !== 'ACTIVE') {
-  throw new UnauthorizedException('Your university workspace is currently suspended.');
-}
+    if (user.university && user.university.status !== 'ACTIVE') {
+      throw new UnauthorizedException('Your university workspace is currently suspended.');
+    }
+
+    const sessionDelegate = (this.prisma as { session?: { findUnique?: unknown } } | undefined)
+      ?.session;
+    if (payload.sid && typeof sessionDelegate?.findUnique === 'function') {
+      const session = await this.prisma.session.findUnique({
+        where: { id: payload.sid },
+        select: { isRevoked: true, expiresAt: true },
+      });
+      if (!session || session.isRevoked || session.expiresAt < new Date()) {
+        throw new UnauthorizedException('Session has been revoked or expired.');
+      }
+    }
 
     // Keep payload role synchronized with current database record
     payload.role = user.role;

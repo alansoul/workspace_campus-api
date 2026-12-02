@@ -19,9 +19,20 @@ describe('Northstar Task 5: Double-Entry Ledger, Dual Payment Providers & Signed
     ledgerAccount: { findUnique: vi.fn(), create: vi.fn() },
     ledgerTransaction: { findUnique: vi.fn(), create: vi.fn() },
     ledgerEntry: { aggregate: vi.fn(), findMany: vi.fn() },
-    milestone: { findUnique: vi.fn(), update: vi.fn(), count: vi.fn() },
+    milestone: {
+      findUnique: vi.fn(),
+      update: vi.fn(),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+      count: vi.fn(),
+    },
     contract: { update: vi.fn() },
-    payment: { findUnique: vi.fn(), findFirst: vi.fn(), create: vi.fn(), update: vi.fn() },
+    payment: {
+      findUnique: vi.fn(),
+      findFirst: vi.fn().mockResolvedValue(null),
+      create: vi.fn(),
+      update: vi.fn(),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+    },
     paymentAttempt: { create: vi.fn() },
     providerWebhookEvent: { findUnique: vi.fn(), create: vi.fn() },
     providerAccount: { findUnique: vi.fn(), findMany: vi.fn(), create: vi.fn() },
@@ -166,6 +177,7 @@ describe('Northstar Task 5: Double-Entry Ledger, Dual Payment Providers & Signed
       amountMinor: BigInt(500000),
       currency: 'INR',
       status: PaymentOrderStatus.PENDING,
+      milestone: { id: 'ms-1', status: MilestoneStatus.FUNDING_PENDING },
     });
     mockPrisma.ledgerTransaction.findUnique.mockResolvedValueOnce(null);
     mockPrisma.ledgerAccount.findUnique

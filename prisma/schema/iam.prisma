@@ -213,11 +213,12 @@ model Organization {
   ownerId         String
   owner           User                 @relation("OwnedOrganizations", fields: [ownerId], references: [id], onDelete: Cascade)
 
-  members         OrganizationMember[]
-  jobs            Job[]
-  proposals       Proposal[]
-  contracts       Contract[]
-  providerAccounts ProviderAccount[]
+  members             OrganizationMember[]
+  jobs                Job[]
+  proposals           Proposal[]
+  clientContracts     Contract[]           @relation("ContractClientOrg")
+  freelancerContracts Contract[]           @relation("ContractFreelancerOrg")
+  providerAccounts    ProviderAccount[]
 
   createdAt       DateTime             @default(now())
   updatedAt       DateTime             @updatedAt

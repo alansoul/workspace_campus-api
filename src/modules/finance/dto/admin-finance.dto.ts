@@ -50,6 +50,11 @@ export class ReconcileSettlementDto {
   @IsDateString()
   settlementDate!: string;
 
+  @IsOptional()
+  @IsString()
+  @MaxLength(8)
+  currency?: string;
+
   @IsInt()
   @Min(0)
   @Max(10000000000)

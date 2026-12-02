@@ -13,6 +13,7 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import {
@@ -228,6 +229,25 @@ export class ListJobsQueryDto {
   limit?: number;
 }
 
+export class ProposedMilestoneItemDto {
+  @IsString()
+  @IsNotEmpty()
+  @MinLength(2)
+  @MaxLength(160)
+  title!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  criteria?: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(100)
+  @Max(1000000000)
+  amountMinor!: number;
+}
+
 export class SubmitJobProposalDto {
   @IsInt()
   @Min(100)
@@ -246,7 +266,11 @@ export class SubmitJobProposalDto {
   deliveryDays!: number;
 
   @IsOptional()
-  proposedMilestones?: unknown;
+  @IsArray()
+  @ArrayMaxSize(25)
+  @ValidateNested({ each: true })
+  @Type(() => ProposedMilestoneItemDto)
+  proposedMilestones?: ProposedMilestoneItemDto[];
 
   @IsOptional()
   screeningAnswers?: unknown;

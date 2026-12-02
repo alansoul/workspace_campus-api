@@ -338,7 +338,9 @@ export class OrganizationsService {
         },
       }),
       this.prisma.contract.findMany({
-        where: { organizationId: orgId },
+        where: {
+          OR: [{ clientOrganizationId: orgId }, { freelancerOrganizationId: orgId }],
+        },
         select: {
           id: true,
           title: true,
@@ -354,7 +356,11 @@ export class OrganizationsService {
       }),
       this.prisma.proposal.count({ where: { organizationId: orgId } }),
       this.prisma.timeEntry.findMany({
-        where: { contract: { organizationId: orgId } },
+        where: {
+          contract: {
+            OR: [{ clientOrganizationId: orgId }, { freelancerOrganizationId: orgId }],
+          },
+        },
         select: { durationMinutes: true },
       }),
     ]);
