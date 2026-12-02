@@ -113,4 +113,117 @@ describe('Native Auth Challenge & Account Resolution', () => {
       accountRole: 'ADMIN',
     });
   });
+
+  it('uses minimal column select on resolveDomain and requestLinkCampus without fetching unreferenced user columns', async () => {
+    const prismaMock = {
+      universityDomain: {
+        findFirst: vi.fn().mockResolvedValue({
+          domain: 'iiitnr.edu.in',
+          university: {
+            id: 'uni-1',
+            name: 'IIIT Naya Raipur',
+            shortCode: 'IIITNR',
+          },
+        }),
+      },
+      user: {
+        findFirst: vi
+          .fn()
+          .mockResolvedValueOnce(null) // getSafeAccountFlags in resolveDomain
+          .mockResolvedValueOnce(null), // conflict check in requestLinkCampus
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'u-gmail',
+          universityId: null,
+          institutionalEmail: null,
+        }),
+      },
+    };
+    const otpServiceMock = {
+      generateAndSaveOtp: vi.fn().mockResolvedValue('123456'),
+    };
+
+    const service = new AuthService(
+      prismaMock as any,
+      {} as any,
+      otpServiceMock as any,
+      new JwtService({ secret: 'test' }),
+    );
+
+    const res = await service.requestLinkCampus(
+      'u-gmail',
+      'rohan25100@iiitnr.edu.in',
+    );
+    expect(res).toEqual({
+      message: 'Verification code sent to rohan25100@iiitnr.edu.in',
+      universityName: 'IIIT Naya Raipur',
+    });
+
+    const resolveDomainUserQuery = prismaMock.user.findFirst.mock.calls[0]?.[0];
+    expect(resolveDomainUserQuery?.select).toEqual({
+      id: true,
+      role: true,
+      password: { select: { id: true } },
+    });
+
+    const meQuery = prismaMock.user.findUnique.mock.calls[0]?.[0];
+    expect(meQuery?.select).toEqual({
+      id: true,
+      universityId: true,
+      institutionalEmail: true,
+    });
+
+    const conflictQuery = prismaMock.user.findFirst.mock.calls[1]?.[0];
+    expect(conflictQuery?.select).toEqual({ id: true });
+  });
+
+  it('includes consistent name and workspace fields in login response payload', async () => {
+    const prismaMock = {
+      user: {
+        findFirst: vi.fn().mockResolvedValue({
+          id: 'u-1',
+          email: 'alan@gmail.com',
+          username: 'alan',
+          fullName: 'Alan Scholar',
+          branch: null,
+          role: 'STUDENT',
+          status: 'ACTIVE',
+          isEmailVerified: true,
+          universityId: null,
+          institutionalEmail: null,
+          activeWorkspaceMode: 'FREELANCER',
+          activeOrganizationId: null,
+          isClientEnabled: true,
+          isFreelancerEnabled: true,
+          isTwoFactorEnabled: false,
+          university: null,
+          password: { userId: 'u-1', passwordHash: 'hashed' },
+        }),
+      },
+    };
+    const passwordServiceMock = {
+      verify: vi.fn().mockResolvedValue(true),
+    };
+
+    const service = new AuthService(
+      prismaMock as any,
+      passwordServiceMock as any,
+      {} as any,
+      new JwtService({ secret: 'test' }),
+    );
+
+    const result = await service.login({
+      email: 'alan@gmail.com',
+      password: 'Password123!',
+    });
+
+    expect(result.user).toMatchObject({
+      id: 'u-1',
+      email: 'alan@gmail.com',
+      fullName: 'Alan Scholar',
+      name: 'Alan Scholar',
+      activeWorkspaceMode: 'FREELANCER',
+      isClientEnabled: true,
+      isFreelancerEnabled: true,
+    });
+  });
 });

@@ -54,6 +54,25 @@ export interface DomainResolutionResult {
   accountRole?: string | null;
 }
 
+type SerializableAuthUser = {
+  id: string;
+  email: string;
+  username?: string | null;
+  fullName: string;
+  avatarUrl?: string | null;
+  branch?: string | null;
+  role: string;
+  activeWorkspaceMode?: WorkspaceMode | null;
+  activeOrganizationId?: string | null;
+  isClientEnabled?: boolean | null;
+  isFreelancerEnabled?: boolean | null;
+  isTwoFactorEnabled?: boolean | null;
+  universityId?: string | null;
+  university?: { name: string } | null;
+  institutionalEmail?: string | null;
+  isEmailVerified?: boolean | null;
+};
+
 @Injectable()
 export class AuthService {
   constructor(
@@ -62,6 +81,38 @@ export class AuthService {
     private readonly otpService: OtpService,
     private readonly jwtService: JwtService,
   ) {}
+
+  private serializeAuthUser(user: SerializableAuthUser, activeEmail: string) {
+    const isClientEnabled = user.isClientEnabled ?? true;
+    const isFreelancerEnabled = user.isFreelancerEnabled ?? true;
+    return {
+      id: user.id,
+      email: activeEmail,
+      username: user.username ?? undefined,
+      fullName: user.fullName,
+      name: user.fullName,
+      avatarUrl: user.avatarUrl ?? null,
+      branch: user.branch || null,
+      role: user.role,
+      activeWorkspaceMode: user.activeWorkspaceMode ?? WorkspaceMode.FREELANCER,
+      activeOrganizationId: user.activeOrganizationId ?? null,
+      isClientEnabled,
+      isFreelancerEnabled,
+      isTwoFactorEnabled: user.isTwoFactorEnabled ?? false,
+      capabilities: {
+        isClientEnabled,
+        isFreelancerEnabled,
+        isAdminCapable: ADMIN_CAPABLE_ROLES.has(user.role),
+      },
+      universityId: user.universityId ?? null,
+      universityName: user.university ? user.university.name : null,
+      institutionalEmail: user.institutionalEmail ?? null,
+      isEmailVerified: user.isEmailVerified ?? false,
+      accountType: (user.universityId ? 'INSTITUTIONAL' : 'INDIVIDUAL') as
+        | 'INSTITUTIONAL'
+        | 'INDIVIDUAL',
+    };
+  }
 
   /**
    * Helper to find user by EITHER primary email OR linked institutional email
@@ -156,7 +207,20 @@ export class AuthService {
     normalizedEmail: string,
     isUniversity: boolean,
   ) {
-    const existing = await this.findUserByAnyEmail(normalizedEmail);
+    // Select only identity/credential flags so domain resolution never queries unrelated columns or secrets.
+    const existing = await this.prisma.user.findFirst({
+      where: {
+        OR: [
+          { email: normalizedEmail },
+          { institutionalEmail: normalizedEmail },
+        ],
+      },
+      select: {
+        id: true,
+        role: true,
+        password: { select: { id: true } },
+      },
+    });
     return {
       accountExists: Boolean(existing),
       hasPassword: Boolean(existing?.password),
@@ -402,18 +466,7 @@ export class AuthService {
       return {
         message: 'Email verified. Please create your password.',
         requiresPasswordSetup: true,
-        user: {
-          id: user.id,
-          email: normalizedEmail,
-          username: user.username,
-          fullName: user.fullName,
-          role: user.role,
-          universityId: user.universityId,
-          universityName: user.university ? user.university.name : null,
-          institutionalEmail: user.institutionalEmail ?? null,
-          isEmailVerified: user.isEmailVerified,
-          accountType: user.universityId ? 'INSTITUTIONAL' : 'INDIVIDUAL',
-        },
+        user: this.serializeAuthUser(user, normalizedEmail),
       };
     }
 
@@ -432,19 +485,7 @@ export class AuthService {
       accessToken,
       token: accessToken,
       refreshToken,
-      user: {
-        id: user.id,
-        email: normalizedEmail,
-        username: user.username,
-        fullName: user.fullName,
-        branch: user.branch || null,
-        role: user.role,
-        universityId: user.universityId,
-        universityName: user.university ? user.university.name : null,
-        institutionalEmail: user.institutionalEmail ?? null,
-        isEmailVerified: user.isEmailVerified,
-        accountType: user.universityId ? 'INSTITUTIONAL' : 'INDIVIDUAL',
-      },
+      user: this.serializeAuthUser(user, normalizedEmail),
     };
   }
 
@@ -516,19 +557,7 @@ export class AuthService {
       accessToken,
       token: accessToken,
       refreshToken,
-      user: {
-        id: refreshed.id,
-        email: refreshed.email,
-        username: refreshed.username,
-        fullName: refreshed.fullName,
-        branch: refreshed.branch || null,
-        role: refreshed.role,
-        universityId: refreshed.universityId,
-        universityName: refreshed.university ? refreshed.university.name : null,
-        institutionalEmail: refreshed.institutionalEmail ?? null, // 🔧 UPDATED: Removed '(refreshed as any)'
-        isEmailVerified: refreshed.isEmailVerified,
-        accountType: refreshed.universityId ? 'INSTITUTIONAL' : 'INDIVIDUAL',
-      },
+      user: this.serializeAuthUser(refreshed, refreshed.email),
     };
   }
 
@@ -549,10 +578,16 @@ export class AuthService {
       );
     }
 
-    const me = await this.prisma.user.findUnique({ where: { id: userId } });
+    const me = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        universityId: true,
+        institutionalEmail: true,
+      },
+    });
     if (!me) throw new UnauthorizedException('User no longer exists.');
 
-    // 🔧 UPDATED: Safely checked `me.institutionalEmail` directly without `as any`
     if (me.universityId && me.institutionalEmail) {
       throw new ConflictException(
         'A university email is already linked to this account.',
@@ -561,10 +596,10 @@ export class AuthService {
 
     const taken = await this.prisma.user.findFirst({
       where: {
-        // 🔧 UPDATED: Removed `as any` from the OR clause since Prisma now correctly knows this field
         OR: [{ email: normalized }, { institutionalEmail: normalized }],
         NOT: { id: userId },
       },
+      select: { id: true },
     });
 
     if (taken) {
@@ -600,7 +635,6 @@ export class AuthService {
 
     const updated = await this.prisma.user.update({
       where: { id: userId },
-      // 🔧 UPDATED: Removed `as any` from data payload
       data: {
         institutionalEmail: normalized,
         universityId: resolution.university.id,
@@ -621,16 +655,8 @@ export class AuthService {
       accessToken,
       refreshToken,
       user: {
-        id: updated.id,
-        email: updated.email,
-        username: updated.username,
-        fullName: updated.fullName,
-        branch: updated.branch || null,
-        role: updated.role,
-        universityId: updated.universityId,
-        universityName: updated.university?.name ?? null,
-        institutionalEmail: updated.institutionalEmail ?? normalized, // 🔧 UPDATED: Removed '(updated as any)'
-        isEmailVerified: updated.isEmailVerified,
+        ...this.serializeAuthUser(updated, updated.email),
+        institutionalEmail: updated.institutionalEmail ?? normalized,
         accountType: 'INSTITUTIONAL' as const,
       },
     };
@@ -686,16 +712,7 @@ export class AuthService {
         token: accessToken,
         refreshToken,
         user: {
-          id: user.id,
-          email: user.email,
-          username: user.username,
-          fullName: user.fullName,
-          branch: user.branch || null,
-          role: user.role,
-          universityId: user.universityId,
-          universityName: user.university ? user.university.name : null,
-          institutionalEmail: user.institutionalEmail ?? null, // 🔧 UPDATED: Consistent typing added
-          isEmailVerified: user.isEmailVerified,
+          ...this.serializeAuthUser(user, user.email),
           accountType: 'INSTITUTIONAL' as const,
         },
       };
@@ -757,84 +774,67 @@ export class AuthService {
       accessToken,
       token: accessToken,
       refreshToken,
-      user: {
-        id: user.id,
-        email: normalizedEmail,
-        username: user.username,
-        fullName: user.fullName,
-        branch: user.branch || null,
-        role: user.role,
-        universityId: user.universityId,
-        universityName: user.university ? user.university.name : null,
-        institutionalEmail: user.institutionalEmail ?? null,
-        isEmailVerified: user.isEmailVerified,
-        accountType: user.universityId ? 'INSTITUTIONAL' : 'INDIVIDUAL',
-      },
+      user: this.serializeAuthUser(user, normalizedEmail),
     };
   }
 
   async getProfile(userId: string, sessionEmail?: string) {
-  const user = await this.prisma.user.findUnique({
-    where: { id: userId },
-    include: {
-      university: { select: { id: true, name: true, shortCode: true } },
-    },
-  });
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        email: true,
+        username: true,
+        fullName: true,
+        avatarUrl: true,
+        bio: true,
+        phone: true,
+        branch: true,
+        batch: true,
+        rollNumber: true,
+        semester: true,
+        section: true,
+        cgpa: true,
+        skills: true,
+        githubUrl: true,
+        linkedinUrl: true,
+        role: true,
+        activeWorkspaceMode: true,
+        activeOrganizationId: true,
+        isClientEnabled: true,
+        isFreelancerEnabled: true,
+        isTwoFactorEnabled: true,
+        universityId: true,
+        institutionalEmail: true,
+        isEmailVerified: true,
+        university: { select: { id: true, name: true, shortCode: true } },
+      },
+    });
 
-  if (!user) throw new UnauthorizedException('User no longer exists.');
+    if (!user) throw new UnauthorizedException('User no longer exists.');
 
-  // Preserve the email used for the current login session.
-  const activeLoginEmail =
-    sessionEmail &&
-    (sessionEmail === user.email || sessionEmail === user.institutionalEmail)
-      ? sessionEmail
-      : user.email;
+    // Preserve the email used for the current login session.
+    const activeLoginEmail =
+      sessionEmail &&
+      (sessionEmail === user.email || sessionEmail === user.institutionalEmail)
+        ? sessionEmail
+        : user.email;
 
-  return {
-    id: user.id,
-    email: activeLoginEmail,
-    primaryEmail: user.email,
-    username: user.username,
-
-    // Basic profile
-    fullName: user.fullName,
-    name: user.fullName,
-    avatarUrl: user.avatarUrl,
-    bio: user.bio,
-    phone: user.phone,
-
-    // Academic information
-    branch: user.branch || null,
-    batch: user.batch,
-    rollNumber: user.rollNumber,
-    semester: user.semester,
-    section: user.section,
-    cgpa: user.cgpa,
-
-    // Professional information
-    skills: user.skills,
-    githubUrl: user.githubUrl,
-    linkedinUrl: user.linkedinUrl,
-
-    // Institution and account information
-    role: user.role,
-    activeWorkspaceMode: user.activeWorkspaceMode ?? WorkspaceMode.FREELANCER,
-    activeOrganizationId: user.activeOrganizationId ?? null,
-    isClientEnabled: user.isClientEnabled ?? true,
-    isFreelancerEnabled: user.isFreelancerEnabled ?? true,
-    isTwoFactorEnabled: user.isTwoFactorEnabled ?? false,
-    capabilities: {
-      isClientEnabled: user.isClientEnabled ?? true,
-      isFreelancerEnabled: user.isFreelancerEnabled ?? true,
-      isAdminCapable: ADMIN_CAPABLE_ROLES.has(user.role),
-    },
-    universityId: user.universityId,
-    universityName: user.university?.name ?? null,
-    institutionalEmail: user.institutionalEmail ?? null,
-    isEmailVerified: user.isEmailVerified,
-    accountType: user.universityId ? 'INSTITUTIONAL' : 'INDIVIDUAL',
-  };
-}
+    return {
+      ...this.serializeAuthUser(user, activeLoginEmail),
+      primaryEmail: user.email,
+      bio: user.bio,
+      phone: user.phone,
+      batch: user.batch,
+      rollNumber: user.rollNumber,
+      semester: user.semester,
+      section: user.section,
+      cgpa: user.cgpa,
+      skills: user.skills,
+      githubUrl: user.githubUrl,
+      linkedinUrl: user.linkedinUrl,
+    };
+  }
 
   async updateProfile(
   userId: string,
@@ -933,16 +933,10 @@ export class AuthService {
       accessToken,
       refreshToken,
       user: {
-        id: updated.id,
-        email: updated.email,
-        username: updated.username,
-        fullName: updated.fullName,
-        branch: updated.branch || null,
-        role: updated.role,
+        ...this.serializeAuthUser(updated, updated.email),
         universityId: null,
         universityName: null,
         institutionalEmail: null,
-        isEmailVerified: updated.isEmailVerified,
         accountType: 'INDIVIDUAL' as const,
       },
     };
@@ -993,19 +987,7 @@ export class AuthService {
       accessToken,
       token: accessToken,
       refreshToken,
-      user: {
-        id: user.id,
-        email: user.email,
-        username: user.username,
-        fullName: user.fullName,
-        branch: user.branch || null,
-        role: user.role,
-        universityId: user.universityId,
-        universityName: user.university ? user.university.name : null,
-        institutionalEmail: user.institutionalEmail ?? null, // 🔧 UPDATED: Removed '(user as any)'
-        isEmailVerified: user.isEmailVerified,
-        accountType: user.universityId ? 'INSTITUTIONAL' : 'INDIVIDUAL',
-      },
+      user: this.serializeAuthUser(user, user.email),
     };
   }
 
@@ -1071,14 +1053,7 @@ export class AuthService {
     return {
       accessToken,
       refreshToken,
-      user: {
-        id: user.id,
-        email: user.email,
-        role: user.role,
-        universityName: user.university?.name ?? null,
-        institutionalEmail: user.institutionalEmail ?? null, // 🔧 UPDATED: Added for consistency
-        accountType: user.universityId ? 'INSTITUTIONAL' : 'INDIVIDUAL',
-      },
+      user: this.serializeAuthUser(user, user.email),
     };
   }
 
@@ -1204,7 +1179,17 @@ export class AuthService {
 
     const existingSession = await this.prisma.session.findUnique({
       where: { refreshTokenHash: incomingHash },
-      include: { user: true },
+      include: {
+        user: {
+          select: {
+            id: true,
+            email: true,
+            role: true,
+            universityId: true,
+            fullName: true,
+          },
+        },
+      },
     });
 
     // Anomaly Detection: Token reuse or expired session
