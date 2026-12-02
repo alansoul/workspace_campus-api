@@ -218,6 +218,20 @@ model SavedJob {
   @@schema("freelance")
 }
 
+model SavedTalent {
+  id               String   @id @default(uuid())
+  clientId         String
+  client           User     @relation("SavedTalentClient", fields: [clientId], references: [id], onDelete: Cascade)
+  freelancerUserId String
+  freelancerUser   User     @relation("SavedTalentFreelancer", fields: [freelancerUserId], references: [id], onDelete: Cascade)
+  note             String?  @db.VarChar(500)
+  createdAt        DateTime @default(now())
+
+  @@unique([clientId, freelancerUserId])
+  @@index([clientId])
+  @@schema("freelance")
+}
+
 model Proposal {
   id                 String         @id @default(uuid())
   bidAmount          Int            // Legacy INR rupees

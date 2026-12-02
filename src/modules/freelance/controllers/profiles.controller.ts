@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Put, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Post, Put, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../../iam/guards/jwt-auth.guard.js';
 import { OptionalJwtAuthGuard } from '../../iam/guards/optional-jwt-auth.guard.js';
 import { CurrentUser } from '../../iam/decorators/current-user.decorator.js';
@@ -6,6 +6,7 @@ import type { AuthenticatedUser } from '../../iam/guards/jwt-auth.guard.js';
 import { ProfilesService } from '../services/profiles.service.js';
 import {
   ListTalentQueryDto,
+  SaveTalentDto,
   UpsertClientProfileDto,
   UpsertFreelancerProfileDto,
 } from '../dto/profiles-organizations.dto.js';
@@ -38,6 +39,18 @@ export class ProfilesController {
     return this.profilesService.upsertClientProfile(user.sub, dto);
   }
 
+  @Get('analytics/me')
+  @UseGuards(JwtAuthGuard)
+  async getMyAnalytics(@CurrentUser() user: AuthenticatedUser) {
+    return this.profilesService.getMyAnalytics(user.sub);
+  }
+
+  @Get('reviews/me')
+  @UseGuards(JwtAuthGuard)
+  async getMyReviews(@CurrentUser() user: AuthenticatedUser) {
+    return this.profilesService.getMyReviews(user.sub);
+  }
+
   @Get('talent')
   @UseGuards(OptionalJwtAuthGuard)
   async listPublicTalent(
@@ -45,6 +58,34 @@ export class ProfilesController {
     @CurrentUser() user?: AuthenticatedUser | null,
   ) {
     return this.profilesService.listPublicTalent(query, user?.universityId ?? null);
+  }
+
+  // Declared before talent/:userId so /talent/saved never collides with :userId
+  @Get('talent/saved')
+  @UseGuards(JwtAuthGuard)
+  async listSavedTalent(@CurrentUser() user: AuthenticatedUser) {
+    return this.profilesService.listSavedTalent(user.sub);
+  }
+
+  @Post('talent/:userId/save')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async saveTalent(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('userId') freelancerUserId: string,
+    @Body() dto: SaveTalentDto,
+  ) {
+    return this.profilesService.saveTalent(user.sub, freelancerUserId, dto?.note);
+  }
+
+  @Delete('talent/:userId/save')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async unsaveTalent(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('userId') freelancerUserId: string,
+  ) {
+    return this.profilesService.unsaveTalent(user.sub, freelancerUserId);
   }
 
   @Get('talent/:userId')

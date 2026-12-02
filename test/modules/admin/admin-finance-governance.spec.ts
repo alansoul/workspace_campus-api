@@ -17,7 +17,7 @@ import { CashfreeProvider } from '../../../src/modules/finance/providers/cashfre
 describe('Northstar Task 6: Admin Marketplace Governance, KYC & Dispute Adjudication', () => {
   const mockPrisma = {
     user: { count: vi.fn(), findUnique: vi.fn() },
-    job: { count: vi.fn(), findUnique: vi.fn() },
+    job: { count: vi.fn(), findUnique: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
     contract: { count: vi.fn(), update: vi.fn() },
     dispute: {
       count: vi.fn().mockResolvedValue(0),
@@ -37,7 +37,7 @@ describe('Northstar Task 6: Admin Marketplace Governance, KYC & Dispute Adjudica
     transfer: { create: vi.fn() },
     invoice: { create: vi.fn() },
     clientProfile: { updateMany: vi.fn() },
-    review: { findUnique: vi.fn(), update: vi.fn(), aggregate: vi.fn() },
+    review: { findUnique: vi.fn(), update: vi.fn(), aggregate: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
     refund: { create: vi.fn() },
     payout: { findMany: vi.fn() },
     ledgerAccount: { findUnique: vi.fn(), create: vi.fn() },
