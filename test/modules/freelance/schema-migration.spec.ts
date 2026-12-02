@@ -67,6 +67,10 @@ describe('Northstar Workflow Multi-Schema Prisma Definitions', () => {
     const milestoneModel = Prisma.dmmf.datamodel.models.find((m) => m.name === 'Milestone');
     const amountField = milestoneModel?.fields.find((f) => f.name === 'amountMinor');
     expect(amountField?.type).toBe('BigInt');
+
+    const proposalModel = Prisma.dmmf.datamodel.models.find((m) => m.name === 'Proposal');
+    const proposalUpdatedAt = proposalModel?.fields.find((f) => f.name === 'updatedAt');
+    expect(proposalUpdatedAt?.hasDefaultValue).toBe(true);
   });
 
   it('serializes nested Prisma BigInt minor currency fields safely for JSON responses', async () => {
