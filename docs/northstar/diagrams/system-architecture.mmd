@@ -1,0 +1,73 @@
+flowchart TB
+  subgraph Clients["Global Cross-Platform Clients"]
+    direction LR
+    Web["campus-web<br/>Next.js App Router + Edge Proxy"]
+    Mobile["campus_mobile (Android .apk)<br/>Pastel Studio Bento UI + Riverpod"]
+    Desktop["campus_mobile (Windows .exe)<br/>Desktop Bento + Obsidian Theme"]
+  end
+
+  subgraph Transport["Edge Proxy & Real-Time Channels"]
+    NextProxy["src/proxy.ts<br/>JWT Cookie Gate + /api Rewrite"]
+    RestHTTP["HTTPS / REST API (/api/*)"]
+    SocketIO["Socket.IO Gateway"]
+    WebRTC["LiveKit WebRTC SFU"]
+  end
+
+  subgraph Backend["campus-api (NestJS 12 + Global ThrottlerGuard 50 req/min)"]
+    AppMod["AppModule + HealthController"]
+    IAM["IamModule<br/>JWT, OTP, Argon2id, OAuth, Profile"]
+    Uni["UniversityModule<br/>Academics, Tasks, Admin, Gmail Sync"]
+    Chat["ChatModule<br/>Channels, DMs, 100MB Uploads, Gateway"]
+    Freelance["FreelanceModule<br/>Gigs, Bids, Escrow Ledger"]
+    AI["AiModule<br/>Drawer Proxy & Multimodal OCR"]
+    Copilot["CopilotModule<br/>Intent Triage + 20/day Quota"]
+    Prisma["PrismaService<br/>Multi-Schema ORM Client"]
+  end
+
+  subgraph Infra["Databases & Cloud Providers"]
+    direction LR
+    PG[("PostgreSQL 16 (Neon)<br/>Schemas: iam, university, chat, freelance")]
+    Redis[("Upstash Redis<br/>OTP Cache + Dev Memory Fallback")]
+    Mail["Mail Providers<br/>Resend / Brevo / Gmail SMTP"]
+    LLM["AI Providers<br/>Gemini / Groq / OpenAI / Hugging Face"]
+    LiveKitCloud["LiveKit Cloud"]
+    Disk["Local Disk /uploads"]
+  end
+
+  Web --> NextProxy --> RestHTTP
+  Web --> SocketIO
+  Web --> WebRTC
+
+  Mobile --> RestHTTP
+  Mobile --> SocketIO
+  Mobile --> WebRTC
+
+  Desktop --> RestHTTP
+  Desktop --> SocketIO
+  Desktop --> WebRTC
+
+  RestHTTP --> AppMod
+  SocketIO --> Chat
+  WebRTC --> LiveKitCloud
+
+  AppMod --> IAM
+  AppMod --> Uni
+  AppMod --> Chat
+  AppMod --> Freelance
+  AppMod --> AI
+  AppMod --> Copilot
+
+  IAM --> Prisma
+  Uni --> Prisma
+  Chat --> Prisma
+  Freelance --> Prisma
+  Copilot --> Prisma
+
+  Prisma --> PG
+  IAM --> Redis
+  IAM --> Mail
+  Uni --> Mail
+  Chat --> Disk
+  Chat --> LiveKitCloud
+  AI --> LLM
+  Copilot --> LLM

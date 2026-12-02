@@ -1,0 +1,8 @@
+flowchart LR
+  Dev["Developer Push / PR to main"] --> APICI["campus-api CI<br/>Prisma Generate + oxlint + vitest + nest build"]
+  Dev --> WebCI["campus-web CI<br/>eslint + tsc + vitest + next build"]
+  Dev --> MobCI["campus_mobile CI<br/>dart format + flutter analyze + flutter test + web build"]
+
+  APICI -->|"Auto Deploy on main"| RenderDeploy["Render Web Service (:4000/api)"]
+  WebCI -->|"Auto Deploy on main"| VercelDeploy["Vercel Edge + Standalone App"]
+  MobCI -->|"Tag v* / Dispatch"| Release["GitHub Releases (.apk + Windows .zip)"]
