@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service.js';
 import { toJsonSafe } from '../../../common/utils/bigint-json.util.js';
@@ -7,6 +7,31 @@ import {
   UpsertClientProfileDto,
   UpsertFreelancerProfileDto,
 } from '../dto/profiles-organizations.dto.js';
+
+const PUBLIC_TALENT_PROFILE_SELECT = {
+  id: true,
+  userId: true,
+  headline: true,
+  bio: true,
+  hourlyRateMinor: true,
+  currency: true,
+  availability: true,
+  experienceLevel: true,
+  languages: true,
+  skills: true,
+  kycStatus: true,
+  completedJobs: true,
+  averageRating: true,
+} as const;
+
+const PUBLIC_TALENT_USER_SELECT = {
+  id: true,
+  fullName: true,
+  username: true,
+  avatarUrl: true,
+  universityId: true,
+  university: { select: { id: true, name: true, shortCode: true } },
+} as const;
 
 @Injectable()
 export class ProfilesService {
@@ -171,29 +196,8 @@ export class ProfilesService {
         take: limit,
         orderBy: [{ completedJobs: 'desc' }, { averageRating: 'desc' }, { updatedAt: 'desc' }],
         select: {
-          id: true,
-          userId: true,
-          headline: true,
-          bio: true,
-          hourlyRateMinor: true,
-          currency: true,
-          availability: true,
-          experienceLevel: true,
-          languages: true,
-          skills: true,
-          kycStatus: true,
-          completedJobs: true,
-          averageRating: true,
-          user: {
-            select: {
-              id: true,
-              fullName: true,
-              username: true,
-              avatarUrl: true,
-              universityId: true,
-              university: { select: { id: true, name: true, shortCode: true } },
-            },
-          },
+          ...PUBLIC_TALENT_PROFILE_SELECT,
+          user: { select: PUBLIC_TALENT_USER_SELECT },
         },
       }),
       this.prisma.freelancerProfile.count({ where }),
@@ -205,6 +209,256 @@ export class ProfilesService {
       page,
       limit,
     };
+  }
+
+  /**
+   * Bookmarks a verified freelancer profile to the client's Saved Talent shortlist.
+   */
+  async saveTalent(clientId: string, freelancerUserId: string, note?: string) {
+    if (clientId === freelancerUserId) {
+      throw new BadRequestException('You cannot save your own profile to Saved Talent.');
+    }
+
+    const profile = await this.prisma.freelancerProfile.findUnique({
+      where: { userId: freelancerUserId },
+      select: { id: true, userId: true },
+    });
+    if (!profile) {
+      throw new NotFoundException('Freelancer profile not found');
+    }
+
+    const trimmedNote = note?.trim() || null;
+    const saved = await this.prisma.savedTalent.upsert({
+      where: {
+        clientId_freelancerUserId: {
+          clientId,
+          freelancerUserId,
+        },
+      },
+      create: {
+        clientId,
+        freelancerUserId,
+        note: trimmedNote,
+      },
+      update: trimmedNote !== null ? { note: trimmedNote } : {},
+    });
+
+    return toJsonSafe(saved);
+  }
+
+  /**
+   * Removes a freelancer profile from the client's Saved Talent list.
+   */
+  async unsaveTalent(clientId: string, freelancerUserId: string) {
+    await this.prisma.savedTalent.deleteMany({
+      where: { clientId, freelancerUserId },
+    });
+    return { removed: true };
+  }
+
+  /**
+   * Returns saved specialist profiles with strictly scrubbed public fields (no email/phone/PII).
+   */
+  async listSavedTalent(clientId: string) {
+    const rows = await this.prisma.savedTalent.findMany({
+      where: { clientId },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        note: true,
+        createdAt: true,
+        freelancerUser: {
+          select: {
+            ...PUBLIC_TALENT_USER_SELECT,
+            freelancerProfile: { select: PUBLIC_TALENT_PROFILE_SELECT },
+          },
+        },
+      },
+    });
+
+    const mapped = rows
+      .filter((row) => row.freelancerUser?.freelancerProfile != null)
+      .map((row) => ({
+        savedId: row.id,
+        note: row.note,
+        savedAt: row.createdAt,
+        ...row.freelancerUser.freelancerProfile!,
+        user: {
+          id: row.freelancerUser.id,
+          fullName: row.freelancerUser.fullName,
+          username: row.freelancerUser.username,
+          avatarUrl: row.freelancerUser.avatarUrl,
+          universityId: row.freelancerUser.universityId,
+          university: row.freelancerUser.university,
+        },
+      }));
+
+    return toJsonSafe(mapped);
+  }
+
+  /**
+   * Computes live PostgreSQL-backed Hiring & Freelancing analytics for the authenticated account.
+   */
+  async getMyAnalytics(userId: string) {
+    const [
+      clientJobs,
+      clientProposals,
+      freelancerProposals,
+      clientContracts,
+      freelancerContracts,
+      loggedAggregate,
+      receivedReviews,
+      authoredReviews,
+    ] = await Promise.all([
+      this.prisma.job.findMany({
+        where: { clientId: userId },
+        select: { id: true, status: true, category: true, proposalCount: true, budgetMaxMinor: true },
+      }),
+      this.prisma.proposal.findMany({
+        where: { job: { clientId: userId } },
+        select: { id: true, status: true },
+      }),
+      this.prisma.proposal.findMany({
+        where: { freelancerId: userId },
+        select: { id: true, status: true },
+      }),
+      this.prisma.contract.findMany({
+        where: { clientId: userId },
+        select: {
+          id: true,
+          status: true,
+          agreedPriceMinor: true,
+          milestones: { select: { amountMinor: true, status: true } },
+        },
+      }),
+      this.prisma.contract.findMany({
+        where: { freelancerId: userId },
+        select: {
+          id: true,
+          status: true,
+          agreedPriceMinor: true,
+          milestones: { select: { amountMinor: true, status: true } },
+        },
+      }),
+      this.prisma.timeEntry.aggregate({
+        where: { userId },
+        _sum: { durationMinutes: true },
+      }),
+      this.prisma.review.findMany({
+        where: { targetUserId: userId, isModerated: false },
+        select: { rating: true },
+      }),
+      this.prisma.review.findMany({
+        where: { authorId: userId, isModerated: false },
+        select: { rating: true },
+      }),
+    ]);
+
+    const categoryCounts: Record<string, number> = {};
+    for (const j of clientJobs) {
+      categoryCounts[j.category] = (categoryCounts[j.category] ?? 0) + 1;
+    }
+
+    let totalSpentMinor = 0n;
+    let escrowHeldMinor = 0n;
+    for (const ctr of clientContracts) {
+      for (const ms of ctr.milestones) {
+        if (ms.status === 'SETTLED') totalSpentMinor += ms.amountMinor;
+        else if (['FUNDED', 'IN_PROGRESS', 'SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'DISPUTED'].includes(ms.status)) {
+          escrowHeldMinor += ms.amountMinor;
+        }
+      }
+    }
+
+    let totalEarnedMinor = 0n;
+    for (const ctr of freelancerContracts) {
+      for (const ms of ctr.milestones) {
+        if (ms.status === 'SETTLED') totalEarnedMinor += ms.amountMinor;
+      }
+    }
+
+    const avg = (list: Array<{ rating: number }>) =>
+      list.length === 0
+        ? 0
+        : Number((list.reduce((s, r) => s + r.rating, 0) / list.length).toFixed(2));
+
+    const hiredCount = clientContracts.length;
+    const acceptedFreeCount = freelancerProposals.filter((p) => p.status === 'ACCEPTED').length;
+
+    return toJsonSafe({
+      client: {
+        jobsPosted: clientJobs.length,
+        openJobs: clientJobs.filter((j) => j.status === 'OPEN').length,
+        proposalsReceived: clientProposals.length,
+        shortlistedApplicants: clientProposals.filter((p) => p.status === 'SHORTLISTED').length,
+        hiredContractsCount: hiredCount,
+        activeContracts: clientContracts.filter((c) => c.status === 'ACTIVE').length,
+        completedContracts: clientContracts.filter((c) => c.status === 'COMPLETED').length,
+        conversionRatePct:
+          clientJobs.length > 0 ? Math.min(100, Math.round((hiredCount / clientJobs.length) * 100)) : 0,
+        totalSpentMinor,
+        escrowHeldMinor,
+        categoryBreakdown: Object.entries(categoryCounts).map(([category, count]) => ({
+          category,
+          count,
+        })),
+      },
+      freelancer: {
+        proposalsSent: freelancerProposals.length,
+        shortlistedProposals: freelancerProposals.filter((p) => p.status === 'SHORTLISTED').length,
+        acceptedProposals: acceptedFreeCount,
+        winRatePct:
+          freelancerProposals.length > 0
+            ? Math.round((acceptedFreeCount / freelancerProposals.length) * 100)
+            : 0,
+        activeContracts: freelancerContracts.filter((c) => c.status === 'ACTIVE').length,
+        completedContracts: freelancerContracts.filter((c) => c.status === 'COMPLETED').length,
+        totalEarnedMinor,
+        loggedMinutes: loggedAggregate._sum.durationMinutes ?? 0,
+        averageRating: avg(receivedReviews),
+        totalReviewsReceived: receivedReviews.length,
+        totalReviewsGiven: authoredReviews.length,
+        averageRatingGiven: avg(authoredReviews),
+      },
+    });
+  }
+
+  /**
+   * Lists verified reviews authored and received by the signed-in account.
+   */
+  async getMyReviews(userId: string) {
+    const [authored, received] = await Promise.all([
+      this.prisma.review.findMany({
+        where: { authorId: userId, isModerated: false },
+        orderBy: { createdAt: 'desc' },
+        include: {
+          contract: { select: { id: true, title: true } },
+          author: { select: { id: true, fullName: true, avatarUrl: true } },
+          targetUser: { select: { id: true, fullName: true, avatarUrl: true } },
+        },
+      }),
+      this.prisma.review.findMany({
+        where: { targetUserId: userId, isModerated: false },
+        orderBy: { createdAt: 'desc' },
+        include: {
+          contract: { select: { id: true, title: true } },
+          author: { select: { id: true, fullName: true, avatarUrl: true } },
+          targetUser: { select: { id: true, fullName: true, avatarUrl: true } },
+        },
+      }),
+    ]);
+
+    const averageRating =
+      received.length === 0
+        ? 0
+        : Number((received.reduce((sum, r) => sum + r.rating, 0) / received.length).toFixed(2));
+
+    return toJsonSafe({
+      authored,
+      received,
+      averageRating,
+      totalReceived: received.length,
+    });
   }
 
   /**

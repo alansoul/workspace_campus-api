@@ -134,6 +134,8 @@ model User {
   organizationMembers OrganizationMember[]
   postedJobs          Job[]                @relation("ClientJobs")
   savedJobs           SavedJob[]
+  savedTalentEntries  SavedTalent[]        @relation("SavedTalentClient")
+  savedByClients      SavedTalent[]        @relation("SavedTalentFreelancer")
   clientContracts     Contract[]           @relation("ContractClient")
   freelancerContracts Contract[]           @relation("ContractFreelancer")
   submittedDeliverables Deliverable[]

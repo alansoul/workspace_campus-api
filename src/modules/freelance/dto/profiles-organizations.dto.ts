@@ -249,3 +249,10 @@ export class UpdateOrganizationMemberDto {
   @Max(10000)
   revenueShareBps?: number;
 }
+
+export class SaveTalentDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  note?: string;
+}

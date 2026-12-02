@@ -61,6 +61,8 @@ export class AdminFinanceService {
       pendingKycProfiles,
       pendingProviderAccounts,
       reconciliations,
+      recentJobs,
+      recentReviews,
     ] = await Promise.all([
       this.prisma.user.count(),
       this.prisma.job.count({ where: { status: 'OPEN', isModerated: false } }),
@@ -101,6 +103,33 @@ export class AdminFinanceService {
         orderBy: { createdAt: 'desc' },
         take: 15,
       }),
+      this.prisma.job.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 20,
+        select: {
+          id: true,
+          title: true,
+          category: true,
+          status: true,
+          isModerated: true,
+          proposalCount: true,
+          createdAt: true,
+          client: { select: { id: true, fullName: true } },
+        },
+      }),
+      this.prisma.review.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 20,
+        select: {
+          id: true,
+          rating: true,
+          comment: true,
+          isModerated: true,
+          createdAt: true,
+          author: { select: { id: true, fullName: true } },
+          targetUser: { select: { id: true, fullName: true } },
+        },
+      }),
     ]);
 
     return toJsonSafe({
@@ -117,6 +146,8 @@ export class AdminFinanceService {
       pendingProviderAccounts,
       recentPayouts,
       reconciliations,
+      recentJobs,
+      recentReviews,
     });
   }
 
