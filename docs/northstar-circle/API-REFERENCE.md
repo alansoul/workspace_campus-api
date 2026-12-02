@@ -36,3 +36,29 @@ All REST endpoints are prefixed with `/api` and require `JwtAuthGuard` (`Authori
 - `GET /api/chat/files/:filename` enforces channel membership / uploader ownership ACL (`ChatService.assertFileAccess`) in addition to path-traversal checks.
 - `ChatService.editMessage` strictly awaits DB-backed admin verification (`await this.isUserAdmin`).
 - `ChatGateway` tracks multi-socket sessions per user (`Set<string>`), persists `UserPresence.activeSocketCount`, marks `OFFLINE` only when the last device disconnects, honors `INVISIBLE`, and handles `@SubscribeMessage('circle:presence:update')`.
+
+## Rich Messaging, Bookmarks, Receipts & Drafts (Phase 2)
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `POST` | `/api/circle/conversations/:channelId/messages` | Idempotent REST send with `clientMessageId`, `replyToId`, and attachment metadata (`newMessage` emitted). |
+| `POST` | `/api/circle/messages/:messageId/reactions` | Toggles emoji reaction and broadcasts `circle:reaction:updated`. |
+| `GET` | `/api/circle/conversations/:channelId/pins` | Lists pinned non-deleted messages in a channel. |
+| `POST` / `DELETE` | `/api/circle/messages/:messageId/pin` | Pins/unpins message and broadcasts `circle:pin:updated`. |
+| `GET` | `/api/circle/saved` | Lists personal saved bookmarks across accessible channels. |
+| `POST` / `DELETE` | `/api/circle/messages/:messageId/save` | Adds/removes a personal bookmark. |
+| `POST` | `/api/circle/messages/:messageId/forward` | ACL-verified message forwarding to `targetChannelId` with `forwardedFromId`. |
+| `POST` | `/api/circle/conversations/:channelId/read` | Records read receipt when user's `readReceiptsEnabled` allows. |
+| `GET` / `PUT` | `/api/circle/conversations/:channelId/draft` | Cross-device conversation draft sync. |
+
+## Cross-Device, Parallel & Adaptive Video Calls (`/api/circle/calls`)
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/circle/calls/active` | Lists ongoing `RINGING` / `ACTIVE` call sessions accessible to the user across devices and rooms. |
+| `POST` | `/api/circle/calls/start` | Starts or joins a `CallSession` (`DIRECT_ONE_TO_ONE \| GROUP_CALL \| HUDDLE \| STAGE`) with `deviceKey`. |
+| `GET` | `/api/circle/calls/:channelId/token` | Issues device-scoped LiveKit JWT (`<userId>::<deviceKey>`) and returns `adaptivePresets` (`HIGH_HD`, `BALANCED`, `LOW_BANDWIDTH`, `AUDIO_ONLY`). |
+| `PATCH` | `/api/circle/calls/:sessionId/participant` | Updates mute, video, screen share, hold (`isOnHold`), or `networkProfile`. |
+| `POST` | `/api/circle/calls/:sessionId/transfer` | Hands off an active call cleanly between devices (`fromDeviceKey -> targetDeviceKey`). |
+| `POST` | `/api/circle/calls/:sessionId/leave` | Leaves from the current device; closes `CallSession` when last participant leaves or `endForAll: true`. |
+
