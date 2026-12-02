@@ -1,12 +1,18 @@
 model Channel {
-  id          String          @id @default(uuid())
-  name        String          @unique
-  description String?
-  isDirect    Boolean         @default(false)
-  createdById String          @default("system")
-  createdAt   DateTime        @default(now())
-  messages    ChatMessage[]
-  members     ChannelMember[]
+  id              String          @id @default(uuid())
+  name            String          @unique
+  description     String?
+  type            String          @default("TEXT") // TEXT | ANNOUNCEMENT | VOICE | STAGE | FORUM | MEDIA | EVENT | CONTRACT | DIRECT
+  topic           String?
+  isDirect        Boolean         @default(false)
+  isPrivate       Boolean         @default(false)
+  isArchived      Boolean         @default(false)
+  slowModeSeconds Int             @default(0)
+  createdById     String          @default("system")
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @default(now()) @updatedAt
+  messages        ChatMessage[]
+  members         ChannelMember[]
 
   @@schema("chat")
   @@map("channels")
@@ -26,19 +32,90 @@ model ChannelMember {
 }
 
 model ChatMessage {
-  id         String   @id @default(uuid())
+  id         String    @id @default(uuid())
   content    String
   channelId  String
-  channel    Channel  @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  channel    Channel   @relation(fields: [channelId], references: [id], onDelete: Cascade)
   senderId   String
   senderName String
   fileUrl    String?
-  fileType   String?  // 'IMAGE' | 'PDF' | 'DOCUMENT'
+  fileType   String?   // 'IMAGE' | 'PDF' | 'DOCUMENT' | 'AUDIO' | 'VIDEO'
   fileName   String?
   fileSize   Int?
-  createdAt  DateTime @default(now())
+  replyToId  String?
+  status     String    @default("SENT") // SENDING | SENT | DELIVERED | READ | FAILED | DELETED | EDITED | SCHEDULED
+  isEdited   Boolean   @default(false)
+  editedAt   DateTime?
+  isDeleted  Boolean   @default(false)
+  createdAt  DateTime  @default(now())
 
   @@index([channelId, createdAt])
+  @@index([senderId])
   @@schema("chat")
   @@map("chat_messages")
+}
+
+model UserPresence {
+  id                String   @id @default(uuid())
+  userId            String   @unique
+  status            String   @default("ONLINE") // ONLINE | IDLE | DND | INVISIBLE | OFFLINE | IN_CALL | IN_MEETING | FOCUS
+  customText        String?  @db.VarChar(120)
+  customEmoji       String?  @db.VarChar(16)
+  activeSocketCount Int      @default(0)
+  lastSeenAt        DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([status])
+  @@schema("chat")
+  @@map("user_presences")
+}
+
+model UserDevice {
+  id           String   @id @default(uuid())
+  userId       String
+  deviceKey    String
+  platform     String   @default("WEB") // WEB | ANDROID | IOS | WINDOWS | MACOS | LINUX
+  deviceName   String
+  pushToken    String?
+  appVersion   String?
+  isRevoked    Boolean  @default(false)
+  lastActiveAt DateTime @default(now())
+  createdAt    DateTime @default(now())
+
+  @@unique([userId, deviceKey])
+  @@index([userId, isRevoked])
+  @@schema("chat")
+  @@map("user_devices")
+}
+
+model CirclePreference {
+  id                         String   @id @default(uuid())
+  userId                     String   @unique
+  lastSeenVisibility         String   @default("EVERYONE") // EVERYONE | CONTACTS | NOBODY
+  onlineStatusVisibility     String   @default("EVERYONE") // EVERYONE | CONTACTS | NOBODY
+  readReceiptsEnabled        Boolean  @default(true)
+  typingIndicatorsEnabled    Boolean  @default(true)
+  allowDmFromNonCampus       Boolean  @default(true)
+  aiAssistEnabled            Boolean  @default(false)
+  voiceTranscriptionEnabled  Boolean  @default(false)
+  privateNotificationPreview Boolean  @default(false)
+  quietHoursStart            String?  @db.VarChar(10)
+  quietHoursEnd              String?  @db.VarChar(10)
+  updatedAt                  DateTime @updatedAt
+
+  @@schema("chat")
+  @@map("circle_preferences")
+}
+
+model BlockedUser {
+  id        String   @id @default(uuid())
+  blockerId String
+  blockedId String
+  reason    String?  @db.VarChar(250)
+  createdAt DateTime @default(now())
+
+  @@unique([blockerId, blockedId])
+  @@index([blockedId])
+  @@schema("chat")
+  @@map("blocked_users")
 }
