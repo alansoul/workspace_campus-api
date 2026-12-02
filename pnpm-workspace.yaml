@@ -9,3 +9,6 @@ allowBuilds:
   argon2: true
   esbuild: true
   prisma: true
+
+overrides:
+  'cross-spawn': '>=7.1.0'
