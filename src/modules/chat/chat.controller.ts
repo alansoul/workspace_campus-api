@@ -218,9 +218,16 @@ export class ChatController {
       },
     }),
   )
-  uploadFile(@UploadedFile() file: Express.Multer.File) {
+  uploadFile(
+    @UploadedFile() file: Express.Multer.File,
+    @CurrentUser() user?: AuthenticatedUser,
+  ) {
     if (!file) {
       throw new BadRequestException('No file uploaded or file exceeds the 100MB limit.');
+    }
+
+    if (user?.sub) {
+      this.chatService.registerPendingUpload?.(file.filename, user.sub);
     }
 
     let fileType = 'DOCUMENT';
@@ -251,10 +258,18 @@ export class ChatController {
    */
   @Get('files/:filename')
   @UseGuards(JwtAuthGuard)
-  getFile(@Param('filename') filename: string, @Res() res: Response) {
+  async getFile(
+    @Param('filename') filename: string,
+    @Res() res: Response,
+    @CurrentUser() user?: AuthenticatedUser,
+  ) {
     const safeName = basename(filename);
     if (!safeName || safeName !== filename || filename.includes('..')) {
       return res.status(400).send('Invalid file name');
+    }
+
+    if (user?.sub && typeof this.chatService.assertFileAccess === 'function') {
+      await this.chatService.assertFileAccess(safeName, user.sub);
     }
 
     const filePath = resolve(uploadDir, safeName);

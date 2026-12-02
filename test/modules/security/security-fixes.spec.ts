@@ -113,6 +113,70 @@ describe('Security Hardening Verification', () => {
     expect(statusMock).toHaveBeenCalledWith(400);
   });
 
+  it('ChatService.editMessage rejects non-owner even with client-forged ADMIN role', async () => {
+    const prismaMock = {
+      user: {
+        findUnique: vi.fn().mockResolvedValue({
+          role: 'STUDENT',
+          email: 'student@campus.edu',
+          status: 'ACTIVE',
+        }),
+      },
+      chatMessage: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'msg-edit-1',
+          channelId: 'chan-1',
+          senderId: 'author-1',
+          content: 'Original message',
+        }),
+        update: vi.fn(),
+      },
+    };
+    const service = new ChatService(prismaMock as any);
+
+    await expect(
+      service.editMessage('msg-edit-1', 'Tampered content', {
+        id: 'attacker-1',
+        sub: 'attacker-1',
+        role: 'ADMIN',
+      }),
+    ).rejects.toThrow(ForbiddenException);
+    expect(prismaMock.chatMessage.update).not.toHaveBeenCalled();
+  });
+
+  it('ChatController.getFile blocks non-member file download via ChatService ACL', async () => {
+    const prismaMock = {
+      chatMessage: {
+        findFirst: vi.fn().mockResolvedValue({
+          channelId: 'private-dm-1',
+          senderId: 'owner-1',
+        }),
+      },
+      channel: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'private-dm-1',
+          isDirect: true,
+          createdById: 'owner-1',
+          members: [],
+        }),
+      },
+    };
+    const service = new ChatService(prismaMock as any);
+    const controller = new ChatController(service);
+    const statusMock = vi.fn().mockReturnValue({ send: vi.fn() });
+    const res: any = { status: statusMock, setHeader: vi.fn(), sendFile: vi.fn() };
+
+    await expect(
+      controller.getFile('secret-brief.pdf', res, {
+        sub: 'intruder-1',
+        email: 'intruder@campus.edu',
+        role: 'STUDENT',
+        universityId: null,
+        fullName: 'Intruder',
+      }),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
   it('UniversityService enforces strict tenant isolation on timetable, exams, and practicals', async () => {
     const prismaMock = {
       timetable: { findFirst: vi.fn().mockResolvedValue(null) },

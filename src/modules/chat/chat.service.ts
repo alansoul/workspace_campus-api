@@ -7,8 +7,23 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service.js';
 
+export const CIRCLE_PRESENCE_STATUSES = [
+  'ONLINE',
+  'IDLE',
+  'DND',
+  'INVISIBLE',
+  'OFFLINE',
+  'IN_CALL',
+  'IN_MEETING',
+  'FOCUS',
+] as const;
+
+export type CirclePresenceStatus = (typeof CIRCLE_PRESENCE_STATUSES)[number];
+
 @Injectable()
 export class ChatService implements OnModuleInit {
+  private readonly pendingUploadOwners = new Map<string, string>();
+
   constructor(private readonly prisma: PrismaService) {}
 
   async onModuleInit() {
@@ -109,6 +124,10 @@ export class ChatService implements OnModuleInit {
       throw new BadRequestException('You cannot create a direct chat with yourself.');
     }
 
+    if (await this.isBlockedBetween(currentUserId, friend.id)) {
+      throw new ForbiddenException('Direct messaging is unavailable while a block is active.');
+    }
+
     const sortedIds = [currentUserId, friend.id].sort();
     const dmName = `dm:${sortedIds.join(':')}`;
 
@@ -201,11 +220,25 @@ export class ChatService implements OnModuleInit {
     senderId: string;
     senderName: string;
     content: string;
+    replyToId?: string;
     fileUrl?: string;
     fileType?: string;
     fileName?: string;
     fileSize?: number;
   }) {
+    if ((this.prisma as any).channel?.findUnique) {
+      const channel = await (this.prisma as any).channel.findUnique({
+        where: { id: data.channelId },
+        include: { members: true },
+      });
+      if (channel?.isDirect && Array.isArray(channel.members)) {
+        const peer = channel.members.find((m: { userId: string }) => m.userId !== data.senderId);
+        if (peer && (await this.isBlockedBetween(data.senderId, peer.userId))) {
+          throw new ForbiddenException('You cannot send messages while a block is active.');
+        }
+      }
+    }
+
     return (this.prisma as any).chatMessage.create({ data });
   }
 
@@ -265,17 +298,18 @@ export class ChatService implements OnModuleInit {
 
       let updated;
       try {
-        // Attempt update with isDeleted flag
+        // Attempt update with isDeleted + status flags
         updated = await (this.prisma as any).chatMessage.update({
           where: { id: messageId },
           data: {
             content: replacementText,
             isDeleted: true,
+            status: 'DELETED',
             fileUrl: null,
           },
         });
       } catch {
-        // Fallback update if isDeleted column does not exist in schema
+        // Fallback update if newer columns do not exist in a test mock
         updated = await (this.prisma as any).chatMessage.update({
           where: { id: messageId },
           data: {
@@ -309,21 +343,256 @@ export class ChatService implements OnModuleInit {
     }
 
     const currentUserId = currentUser.sub || currentUser.id;
-    const isOwner = message.senderId === currentUserId;
-    const isAdmin = this.isUserAdmin(currentUser);
-
-    if (!isOwner && !isAdmin) {
-      throw new BadRequestException('You can only edit your own messages.');
+    if (!currentUserId) {
+      throw new ForbiddenException('Authenticated user required.');
     }
 
-    const updated = await (this.prisma as any).chatMessage.update({
-      where: { id: messageId },
-      data: {
-        content: newContent.trim(),
-        isEdited: true,
+    const isOwner = message.senderId === currentUserId;
+    const isAdmin = await this.isUserAdmin(currentUser);
+
+    if (!isOwner && !isAdmin) {
+      throw new ForbiddenException('You can only edit your own messages.');
+    }
+
+    let updated;
+    try {
+      updated = await (this.prisma as any).chatMessage.update({
+        where: { id: messageId },
+        data: {
+          content: newContent.trim(),
+          isEdited: true,
+          editedAt: new Date(),
+          status: 'EDITED',
+        },
+      });
+    } catch {
+      updated = await (this.prisma as any).chatMessage.update({
+        where: { id: messageId },
+        data: {
+          content: newContent.trim(),
+          isEdited: true,
+        },
+      });
+    }
+
+    return { success: true, message: updated, channelId: message.channelId };
+  }
+
+  registerPendingUpload(safeName: string, userId: string): void {
+    if (!safeName || !userId) return;
+    if (this.pendingUploadOwners.size >= 5000) {
+      const oldestKey = this.pendingUploadOwners.keys().next().value;
+      if (oldestKey) {
+        this.pendingUploadOwners.delete(oldestKey);
+      }
+    }
+    this.pendingUploadOwners.set(safeName, userId);
+  }
+
+  async isBlockedBetween(userAId: string, userBId: string): Promise<boolean> {
+    if (!userAId || !userBId || userAId === userBId) return false;
+    const blockedRepo = (this.prisma as any).blockedUser;
+    if (!blockedRepo?.findFirst) return false;
+
+    const existing = await blockedRepo.findFirst({
+      where: {
+        OR: [
+          { blockerId: userAId, blockedId: userBId },
+          { blockerId: userBId, blockedId: userAId },
+        ],
+      },
+      select: { id: true },
+    });
+    return Boolean(existing);
+  }
+
+  async assertFileAccess(safeName: string, userId: string): Promise<void> {
+    if (!safeName || !userId) {
+      throw new ForbiddenException('File access denied.');
+    }
+
+    const pendingOwner = this.pendingUploadOwners.get(safeName);
+    const chatMessageRepo = (this.prisma as any).chatMessage;
+
+    if (chatMessageRepo?.findFirst) {
+      const linkedMessage = await chatMessageRepo.findFirst({
+        where: {
+          OR: [
+            { fileUrl: { endsWith: `/${safeName}` } },
+            { fileUrl: { endsWith: safeName } },
+          ],
+        },
+        orderBy: { createdAt: 'desc' },
+        select: { channelId: true, senderId: true },
+      });
+
+      if (linkedMessage) {
+        if (linkedMessage.senderId === userId) return;
+        await this.assertChannelAccess(linkedMessage.channelId, userId);
+        return;
+      }
+    }
+
+    if (pendingOwner && pendingOwner !== userId) {
+      throw new ForbiddenException('You do not have access to this file.');
+    }
+  }
+
+  normalizePresenceStatus(rawStatus?: string | null): CirclePresenceStatus {
+    const normalized = rawStatus?.trim().toUpperCase();
+    if (
+      normalized === 'ONLINE' ||
+      normalized === 'IDLE' ||
+      normalized === 'DND' ||
+      normalized === 'INVISIBLE' ||
+      normalized === 'OFFLINE' ||
+      normalized === 'IN_CALL' ||
+      normalized === 'IN_MEETING' ||
+      normalized === 'FOCUS'
+    ) {
+      return normalized;
+    }
+    return 'ONLINE';
+  }
+
+  async getPresence(userId: string): Promise<{
+    userId: string;
+    status: CirclePresenceStatus;
+    customText: string | null;
+    customEmoji: string | null;
+    customStatus: string | null;
+    activeSocketCount: number;
+    lastSeenAt: Date | null;
+  }> {
+    const repo = (this.prisma as any).userPresence;
+    if (!repo?.findUnique) {
+      return {
+        userId,
+        status: 'ONLINE',
+        customText: null,
+        customEmoji: null,
+        customStatus: null,
+        activeSocketCount: 0,
+        lastSeenAt: null,
+      };
+    }
+    const record = await repo.findUnique({ where: { userId } });
+    if (!record) {
+      return {
+        userId,
+        status: 'ONLINE',
+        customText: null,
+        customEmoji: null,
+        customStatus: null,
+        activeSocketCount: 0,
+        lastSeenAt: null,
+      };
+    }
+    const text = record.customText ?? null;
+    return {
+      userId,
+      status: this.normalizePresenceStatus(record.status),
+      customText: text,
+      customEmoji: record.customEmoji ?? null,
+      customStatus: text,
+      activeSocketCount: record.activeSocketCount ?? 0,
+      lastSeenAt: record.lastSeenAt ?? null,
+    };
+  }
+
+  async updatePresence(
+    userId: string,
+    status?: string,
+    customText?: string | null,
+    customEmoji?: string | null,
+    activeSocketCount?: number,
+  ): Promise<{
+    userId: string;
+    status: CirclePresenceStatus;
+    customText: string | null;
+    customEmoji: string | null;
+    customStatus: string | null;
+    activeSocketCount: number;
+    lastSeenAt: Date;
+  }> {
+    const normalizedStatus = status ? this.normalizePresenceStatus(status) : undefined;
+    const trimmedCustom =
+      customText === undefined
+        ? undefined
+        : customText === null || !customText.trim()
+          ? null
+          : customText.trim().slice(0, 120);
+    const trimmedEmoji =
+      customEmoji === undefined
+        ? undefined
+        : customEmoji === null || !customEmoji.trim()
+          ? null
+          : customEmoji.trim().slice(0, 16);
+
+    const repo = (this.prisma as any).userPresence;
+    const now = new Date();
+    if (!repo?.upsert) {
+      const text = trimmedCustom ?? null;
+      return {
+        userId,
+        status: normalizedStatus ?? 'ONLINE',
+        customText: text,
+        customEmoji: trimmedEmoji ?? null,
+        customStatus: text,
+        activeSocketCount: activeSocketCount ?? 0,
+        lastSeenAt: now,
+      };
+    }
+
+    const updated = await repo.upsert({
+      where: { userId },
+      create: {
+        userId,
+        status: normalizedStatus ?? 'ONLINE',
+        customText: trimmedCustom ?? null,
+        customEmoji: trimmedEmoji ?? null,
+        activeSocketCount: activeSocketCount ?? 0,
+        lastSeenAt: now,
+      },
+      update: {
+        ...(normalizedStatus ? { status: normalizedStatus } : {}),
+        ...(trimmedCustom !== undefined ? { customText: trimmedCustom } : {}),
+        ...(trimmedEmoji !== undefined ? { customEmoji: trimmedEmoji } : {}),
+        ...(activeSocketCount !== undefined ? { activeSocketCount } : {}),
+        lastSeenAt: now,
       },
     });
 
-    return { success: true, message: updated, channelId: message.channelId };
+    const text = updated.customText ?? null;
+    return {
+      userId,
+      status: this.normalizePresenceStatus(updated.status),
+      customText: text,
+      customEmoji: updated.customEmoji ?? null,
+      customStatus: text,
+      activeSocketCount: updated.activeSocketCount ?? 0,
+      lastSeenAt: updated.lastSeenAt ?? now,
+    };
+  }
+
+  async touchOfflinePresence(userId: string, preserveInvisible = false): Promise<void> {
+    const repo = (this.prisma as any).userPresence;
+    if (!repo?.upsert) return;
+    const now = new Date();
+    const targetStatus: CirclePresenceStatus = preserveInvisible ? 'INVISIBLE' : 'OFFLINE';
+    await repo.upsert({
+      where: { userId },
+      create: {
+        userId,
+        status: targetStatus,
+        activeSocketCount: 0,
+        lastSeenAt: now,
+      },
+      update: {
+        status: targetStatus,
+        activeSocketCount: 0,
+        lastSeenAt: now,
+      },
+    });
   }
 }

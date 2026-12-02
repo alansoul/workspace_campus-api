@@ -40,8 +40,17 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
   private readonly logger = new Logger(ChatGateway.name);
 
-  // Active online users registry: userId -> { socketId, user }
-  private onlineUsers = new Map<string, { socketId: string; user: AuthenticatedUser }>();
+  // Active online users registry: userId -> multi-socket presence state
+  private onlineUsers = new Map<
+    string,
+    {
+      socketIds: Set<string>;
+      user: AuthenticatedUser;
+      status: string;
+      customText: string | null;
+      customEmoji: string | null;
+    }
+  >();
 
   constructor(
     private readonly jwtService: JwtService,
@@ -81,39 +90,140 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         return;
       }
 
-      this.registerUser(client, userPayload);
+      await this.registerUser(client, userPayload);
     } catch (err) {
       this.logger.warn(`Handshake failed for socket ${client.id}: ${err}`);
       client.disconnect(true);
     }
   }
 
-  handleDisconnect(client: Socket) {
+  async handleDisconnect(client: Socket) {
     const user = client.data.user as AuthenticatedUser | undefined;
-    if (user?.sub) {
-      this.onlineUsers.delete(user.sub);
-      this.broadcastPresence();
+    if (!user?.sub) return;
+
+    const entry = this.onlineUsers.get(user.sub);
+    if (entry) {
+      entry.socketIds.delete(client.id);
+      if (entry.socketIds.size === 0) {
+        const preserveInvisible = entry.status === 'INVISIBLE';
+        this.onlineUsers.delete(user.sub);
+        await this.chatService.touchOfflinePresence?.(user.sub, preserveInvisible).catch(() => {});
+      }
     }
+    this.broadcastPresence();
   }
 
-  private registerUser(client: Socket, userObj: AuthenticatedUser) {
+  private async registerUser(client: Socket, userObj: AuthenticatedUser) {
     client.data.user = userObj;
-    this.onlineUsers.set(userObj.sub, { socketId: client.id, user: userObj });
+    let entry = this.onlineUsers.get(userObj.sub);
+    if (!entry) {
+      const persisted = await this.chatService.getPresence?.(userObj.sub).catch(() => null);
+      const restoredStatus =
+        persisted?.status && persisted.status !== 'OFFLINE' ? persisted.status : 'ONLINE';
+      entry = {
+        socketIds: new Set([client.id]),
+        user: userObj,
+        status: restoredStatus,
+        customText: persisted?.customText ?? null,
+        customEmoji: persisted?.customEmoji ?? null,
+      };
+      this.onlineUsers.set(userObj.sub, entry);
+      await this.chatService
+        .updatePresence?.(userObj.sub, restoredStatus, undefined, undefined, entry.socketIds.size)
+        .catch(() => {});
+    } else {
+      entry.socketIds.add(client.id);
+      entry.user = userObj;
+      await this.chatService
+        .updatePresence?.(userObj.sub, undefined, undefined, undefined, entry.socketIds.size)
+        .catch(() => {});
+    }
+
     client.join(`user:${userObj.sub}`);
     if (userObj.universityId) {
       client.join(`university:${userObj.universityId}`);
     }
-    this.logger.log(`Active user registered: ${userObj.fullName} (user:${userObj.sub}) on socket ${client.id}`);
+    this.logger.log(
+      `Active user registered: ${userObj.fullName} (user:${userObj.sub}) on socket ${client.id}`,
+    );
     this.broadcastPresence();
   }
 
   private broadcastPresence() {
-    const users = Array.from(this.onlineUsers.values()).map((entry) => ({
-      userId: entry.user.sub,
-      name: entry.user.fullName || entry.user.email.split('@')[0],
-      email: entry.user.email,
-    }));
+    const users = this.getOnlineUserSnapshot();
     this.server.emit('presence:sync', users);
+  }
+
+  getOnlineUserSnapshot() {
+    return Array.from(this.onlineUsers.values())
+      .filter((entry) => entry.status !== 'INVISIBLE')
+      .map((entry) => ({
+        userId: entry.user.sub,
+        name: entry.user.fullName || entry.user.email.split('@')[0],
+        email: entry.user.email,
+        status: entry.status,
+        customText: entry.customText,
+        customEmoji: entry.customEmoji,
+        customStatus: entry.customText,
+      }));
+  }
+
+  getLiveStatusForUser(userId: string): {
+    status: string;
+    customText: string | null;
+    customEmoji: string | null;
+    activeSocketCount: number;
+  } | null {
+    const entry = this.onlineUsers.get(userId);
+    if (!entry) return null;
+    return {
+      status: entry.status,
+      customText: entry.customText,
+      customEmoji: entry.customEmoji,
+      activeSocketCount: entry.socketIds.size,
+    };
+  }
+
+  async syncUserPresenceBroadcast(
+    userId: string,
+    status?: string,
+    customText?: string | null,
+    customEmoji?: string | null,
+  ): Promise<void> {
+    const entry = this.onlineUsers.get(userId);
+    if (entry) {
+      if (status) entry.status = status;
+      if (customText !== undefined) entry.customText = customText;
+      if (customEmoji !== undefined) entry.customEmoji = customEmoji;
+      this.broadcastPresence();
+    }
+  }
+
+  @SubscribeMessage('circle:presence:update')
+  async handleCirclePresenceUpdate(
+    @ConnectedSocket() client: Socket,
+    @MessageBody()
+    payload: { status?: string; customText?: string | null; customStatus?: string | null; customEmoji?: string | null },
+  ) {
+    const user = client.data.user as AuthenticatedUser | undefined;
+    if (!user?.sub) {
+      return { error: 'Unauthorized' };
+    }
+    const entry = this.onlineUsers.get(user.sub);
+    const updated = await this.chatService.updatePresence(
+      user.sub,
+      payload?.status,
+      payload?.customText !== undefined ? payload.customText : payload?.customStatus,
+      payload?.customEmoji,
+      entry?.socketIds.size,
+    );
+    if (entry) {
+      entry.status = updated.status;
+      entry.customText = updated.customText;
+      entry.customEmoji = updated.customEmoji;
+    }
+    this.broadcastPresence();
+    return { success: true, presence: updated };
   }
 
   // Confirms authenticated session only — never accepts spoofed userId payloads
@@ -160,6 +270,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     payload: {
       channelId: string;
       content: string;
+      replyToId?: string;
       fileUrl?: string;
       fileType?: string;
       fileName?: string;
@@ -174,30 +285,30 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
     if (!payload.channelId || (!payload.content?.trim() && !payload.fileUrl)) return;
 
+    const senderName = user.fullName || user.email?.split('@')[0] || 'Campus Peer';
+
     try {
       await this.chatService.assertChannelAccess(payload.channelId, user.sub);
+      const message = await this.chatService.createMessage({
+        channelId: payload.channelId,
+        senderId: user.sub,
+        senderName,
+        content: payload.content?.trim() || '',
+        replyToId: payload.replyToId,
+        fileUrl: payload.fileUrl,
+        fileType: payload.fileType,
+        fileName: payload.fileName,
+        fileSize: payload.fileSize,
+      });
+
+      this.server.to(payload.channelId).emit('newMessage', message);
+      return message;
     } catch (err: unknown) {
       client.emit('error', {
-        message: err instanceof Error ? err.message : 'Channel access denied.',
+        message: err instanceof Error ? err.message : 'Unable to send message.',
       });
       return;
     }
-
-    const senderName = user.fullName || user.email?.split('@')[0] || 'Campus Peer';
-
-    const message = await this.chatService.createMessage({
-      channelId: payload.channelId,
-      senderId: user.sub,
-      senderName,
-      content: payload.content?.trim() || '',
-      fileUrl: payload.fileUrl,
-      fileType: payload.fileType,
-      fileName: payload.fileName,
-      fileSize: payload.fileSize,
-    });
-
-    this.server.to(payload.channelId).emit('newMessage', message);
-    return message;
   }
 
   @SubscribeMessage('delete_message')
