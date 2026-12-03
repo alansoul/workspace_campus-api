@@ -412,6 +412,7 @@ export class CircleService {
         where: {
           isDirect: false,
           isArchived: false,
+          communityId: null,
           OR: [
             { createdById: 'system' },
             { createdById: userId },
@@ -497,7 +498,7 @@ export class CircleService {
     }
 
     const rows = await (this.prisma as any).chatMessage.findMany({
-      where: { channelId },
+      where: { channelId, threadId: null },
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: safeLimit + 1,

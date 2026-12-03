@@ -263,6 +263,49 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     return { status: 'left', channelId };
   }
 
+  @SubscribeMessage('joinThread')
+  async handleJoinThread(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() payload: { threadId: string; channelId?: string } | string,
+  ) {
+    const user = client.data.user as AuthenticatedUser | undefined;
+    const threadId = typeof payload === 'string' ? payload : payload?.threadId;
+    const channelId = typeof payload === 'string' ? undefined : payload?.channelId;
+    if (!user?.sub || !threadId) {
+      return { error: 'Unauthorized or invalid thread' };
+    }
+    try {
+      let targetChannelId = channelId;
+      if (!targetChannelId && (this.chatService as any).getThreadChannelId) {
+        targetChannelId = await (this.chatService as any).getThreadChannelId(threadId);
+      }
+      if (targetChannelId) {
+        await this.chatService.assertChannelAccess(targetChannelId, user.sub);
+      }
+      client.join(`thread:${threadId}`);
+      return { status: 'joined', threadId };
+    } catch (err: unknown) {
+      return { error: err instanceof Error ? err.message : 'Thread access denied' };
+    }
+  }
+
+  @SubscribeMessage('leaveThread')
+  handleLeaveThread(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() payload: { threadId?: string } | string,
+  ) {
+    const threadId = typeof payload === 'string' ? payload : payload?.threadId;
+    if (threadId) {
+      client.leave(`thread:${threadId}`);
+    }
+    return { status: 'left', threadId };
+  }
+
+  emitToThread(threadId: string, event: string, payload: unknown): void {
+    if (!this.server || !threadId) return;
+    this.server.to(`thread:${threadId}`).emit(event, payload);
+  }
+
   emitToChannel(channelId: string, event: string, payload: unknown): void {
     if (!this.server || !channelId) return;
     this.server.to(channelId).emit(event, payload);

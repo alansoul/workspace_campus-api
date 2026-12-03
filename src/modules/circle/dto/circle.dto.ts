@@ -1,5 +1,6 @@
 import { Type } from 'class-transformer';
 import {
+  IsArray,
   IsBoolean,
   IsIn,
   IsInt,
@@ -11,6 +12,10 @@ import {
   Min,
 } from 'class-validator';
 import { CIRCLE_PRESENCE_STATUSES } from '../../chat/chat.service.js';
+import {
+  CIRCLE_CHANNEL_TYPES,
+  COMMUNITY_VISIBILITIES,
+} from '../circle-permissions.js';
 
 export const VISIBILITY_OPTIONS = ['EVERYONE', 'CONTACTS', 'NOBODY'] as const;
 export const DEVICE_PLATFORMS = ['WEB', 'ANDROID', 'IOS', 'WINDOWS', 'MACOS', 'LINUX'] as const;
@@ -347,4 +352,273 @@ export class LeaveCallDto {
   @IsOptional()
   @IsBoolean()
   endForAll?: boolean;
+}
+
+// -----------------------------------------------------------------------------
+// Phase 3: Communities, Categories, 8 Channel Types, Roles, Overrides, Threads & Forums
+// -----------------------------------------------------------------------------
+
+export class CreateCommunityDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  name!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  description?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(COMMUNITY_VISIBILITIES)
+  visibility?: (typeof COMMUNITY_VISIBILITIES)[number];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  iconUrl?: string;
+}
+
+export class CreateCategoryDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(80)
+  name!: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  position?: number;
+}
+
+export class CreateCommunityChannelDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(80)
+  name!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  description?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(240)
+  topic?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(CIRCLE_CHANNEL_TYPES)
+  type?: (typeof CIRCLE_CHANNEL_TYPES)[number];
+
+  @IsOptional()
+  @IsString()
+  categoryId?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  isPrivate?: boolean;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(3600)
+  slowModeSeconds?: number;
+}
+
+export class UpdateChannelSettingsDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  name?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(240)
+  topic?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(CIRCLE_CHANNEL_TYPES)
+  type?: (typeof CIRCLE_CHANNEL_TYPES)[number];
+
+  @IsOptional()
+  @IsBoolean()
+  isPrivate?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isLocked?: boolean;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(3600)
+  slowModeSeconds?: number;
+}
+
+export class CreateCommunityRoleDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(60)
+  name!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(16)
+  color?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(500)
+  position?: number;
+
+  @IsArray()
+  @IsString({ each: true })
+  permissions!: string[];
+}
+
+export class UpdateCommunityRoleDto {
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(60)
+  name?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(16)
+  color?: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  permissions?: string[];
+}
+
+export class AssignMemberRolesDto {
+  @IsArray()
+  @IsString({ each: true })
+  roleIds!: string[];
+}
+
+export class UpsertChannelOverrideDto {
+  @IsArray()
+  @IsString({ each: true })
+  allow!: string[];
+
+  @IsArray()
+  @IsString({ each: true })
+  deny!: string[];
+}
+
+export class CreateCommunityInviteDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(720)
+  expiresInHours?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(500)
+  maxUses?: number;
+}
+
+export class ModerateCommunityMemberDto {
+  @IsString()
+  @IsNotEmpty()
+  targetUserId!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(250)
+  reason?: string;
+}
+
+export class MuteCommunityMemberDto {
+  @IsString()
+  @IsNotEmpty()
+  targetUserId!: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(43200)
+  durationMinutes!: number;
+}
+
+export class CreateThreadDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(160)
+  title!: string;
+
+  @IsOptional()
+  @IsString()
+  parentMessageId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(8000)
+  initialMessage?: string;
+}
+
+export class SendThreadMessageDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(8000)
+  content!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  clientMessageId?: string;
+}
+
+export class UpdateThreadDto {
+  @IsOptional()
+  @IsBoolean()
+  isLocked?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isArchived?: boolean;
+}
+
+export class CreateForumPostDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(180)
+  title!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(12000)
+  content!: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  tags?: string[];
+}
+
+export class UpdateForumPostDto {
+  @IsOptional()
+  @IsBoolean()
+  isPinned?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isLocked?: boolean;
 }
