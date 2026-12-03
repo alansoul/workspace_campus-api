@@ -375,6 +375,7 @@ export class AuthController {
   }
 
   @Get('me')
+  @Throttle({ default: { limit: 120, ttl: 60000 } })
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
   async getProfile(@CurrentUser() user: AuthenticatedUser) {
@@ -387,6 +388,7 @@ export class AuthController {
   }
 
   @Get('ws-token')
+  @Throttle({ default: { limit: 120, ttl: 60000 } })
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
   async getWebSocketToken(@CurrentUser() user: AuthenticatedUser) {

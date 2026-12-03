@@ -21,7 +21,7 @@ import { CopilotModule } from './modules/copilot/copilot.module.js';
     SentryModule.forRoot(),
     ThrottlerModule.forRoot([{
       ttl: 60000, // 1 minute window
-      limit: 50,  // max 50 requests per minute globally
+      limit: 180, // resilient global ceiling per IP across dashboard/chat/mobile bursts
     }]),
     IamModule,
     UniversityModule,
