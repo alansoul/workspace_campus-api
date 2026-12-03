@@ -29,8 +29,24 @@ const allowedOrigins = [
   ...(process.env.FRONTEND_URL ? [process.env.FRONTEND_URL] : []),
 ];
 
+export const isAllowedSocketOrigin = (
+  origin: string | undefined,
+  callback: (err: Error | null, allow?: boolean) => void,
+) => {
+  // Native mobile, desktop clients, and same-origin requests omit Origin
+  if (!origin) return callback(null, true);
+  if (
+    allowedOrigins.includes(origin) ||
+    /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin) ||
+    /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)
+  ) {
+    return callback(null, true);
+  }
+  return callback(new Error('Not allowed by WebSocket CORS'));
+};
+
 @WebSocketGateway({
-  cors: { origin: allowedOrigins, credentials: true },
+  cors: { origin: isAllowedSocketOrigin, credentials: true },
   pingTimeout: 60000,
   pingInterval: 25000,
 })

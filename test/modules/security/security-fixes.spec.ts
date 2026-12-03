@@ -1,7 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { ForbiddenException, NotFoundException, BadRequestException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { ChatGateway } from '../../../src/modules/chat/chat.gateway.js';
+import { ChatGateway, isAllowedSocketOrigin } from '../../../src/modules/chat/chat.gateway.js';
+import { AuthController } from '../../../src/modules/iam/controllers/auth.controller.js';
 import { ChatService } from '../../../src/modules/chat/chat.service.js';
 import { ChatController } from '../../../src/modules/chat/chat.controller.js';
 import { UniversityService } from '../../../src/modules/university/services/university.service.js';
@@ -219,6 +220,46 @@ describe('Security Hardening Verification', () => {
     expect(prismaMock.practical.updateMany).toHaveBeenCalledWith({
       where: { id: 'prac-99', universityId: 'uni-abc' },
       data: { completed: true },
+    });
+  });
+
+  it('isAllowedSocketOrigin allows native clients, localhost ports, and Vercel preview origins', () => {
+    const check = (origin: string | undefined) => {
+      let allowed = false;
+      isAllowedSocketOrigin(origin, (err, res) => {
+        allowed = !err && res === true;
+      });
+      return allowed;
+    };
+
+    expect(check(undefined)).toBe(true);
+    expect(check('http://localhost:3000')).toBe(true);
+    expect(check('http://127.0.0.1:4173')).toBe(true);
+    expect(check('https://workspace-campus-web.vercel.app')).toBe(true);
+    expect(check('https://workspace-campus-web-git-main.vercel.app')).toBe(true);
+    expect(check('https://evil.example.com')).toBe(false);
+  });
+
+  it('AuthController.getWebSocketToken mints a scoped Socket.IO JWT for cookie-authenticated sessions', async () => {
+    const jwtService = new JwtService({ secret: 'test-ws-secret' });
+    const controller = new AuthController({} as any, {} as any, jwtService);
+
+    const issued = await controller.getWebSocketToken({
+      sub: 'user-42',
+      email: 'alice@iiitnr.edu.in',
+      role: 'STUDENT',
+      universityId: 'uni-1',
+      fullName: 'Alice',
+      sid: 'sess-9',
+    });
+
+    expect(issued.expiresInSeconds).toBe(7200);
+    const decoded = await jwtService.verifyAsync(issued.token);
+    expect(decoded).toMatchObject({
+      sub: 'user-42',
+      email: 'alice@iiitnr.edu.in',
+      universityId: 'uni-1',
+      sid: 'sess-9',
     });
   });
 });
