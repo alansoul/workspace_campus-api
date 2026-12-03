@@ -1,19 +1,30 @@
 model Channel {
-  id              String          @id @default(uuid())
-  name            String          @unique
+  id              String                @id @default(uuid())
+  name            String
   description     String?
-  type            String          @default("TEXT") // TEXT | ANNOUNCEMENT | VOICE | STAGE | FORUM | MEDIA | EVENT | CONTRACT | DIRECT
+  type            String                @default("TEXT") // TEXT | ANNOUNCEMENT | VOICE | STAGE | FORUM | MEDIA | EVENT | RESOURCE | CONTRACT | DIRECT
   topic           String?
-  isDirect        Boolean         @default(false)
-  isPrivate       Boolean         @default(false)
-  isArchived      Boolean         @default(false)
-  slowModeSeconds Int             @default(0)
-  createdById     String          @default("system")
-  createdAt       DateTime        @default(now())
-  updatedAt       DateTime        @default(now()) @updatedAt
+  isDirect        Boolean               @default(false)
+  isPrivate       Boolean               @default(false)
+  isArchived      Boolean               @default(false)
+  isLocked        Boolean               @default(false)
+  slowModeSeconds Int                   @default(0)
+  position        Int                   @default(0)
+  communityId     String?
+  community       Community?            @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  categoryId      String?
+  category        CommunityCategory?    @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  createdById     String                @default("system")
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @default(now()) @updatedAt
   messages        ChatMessage[]
   members         ChannelMember[]
+  threads         ChatThread[]
+  forumPosts      ForumPost[]
+  roleOverrides   ChannelRoleOverride[]
 
+  @@index([communityId, categoryId, position])
+  @@index([communityId, name])
   @@schema("chat")
   @@map("channels")
 }
@@ -47,6 +58,8 @@ model ChatMessage {
   replyToId       String?
   replyTo         ChatMessage?         @relation("MessageReplies", fields: [replyToId], references: [id], onDelete: SetNull)
   replies         ChatMessage[]        @relation("MessageReplies")
+  threadId        String?
+  thread          ChatThread?          @relation("ThreadMessages", fields: [threadId], references: [id], onDelete: Cascade)
   status          String               @default("SENT") // SENDING | SENT | DELIVERED | READ | FAILED | DELETED | EDITED | SCHEDULED
   isEdited        Boolean              @default(false)
   editedAt        DateTime?
@@ -59,6 +72,7 @@ model ChatMessage {
 
   @@unique([senderId, clientMessageId])
   @@index([channelId, createdAt])
+  @@index([threadId, createdAt])
   @@index([senderId])
   @@schema("chat")
   @@map("chat_messages")
@@ -237,4 +251,189 @@ model CallParticipant {
   @@index([userId, leftAt])
   @@schema("chat")
   @@map("call_participants")
+}
+
+// -----------------------------------------------------------------------------
+// Northstar Circle Phase 3: Communities / Servers, Roles, Overrides, Threads & Forums
+// -----------------------------------------------------------------------------
+
+model Community {
+  id           String              @id @default(uuid())
+  name         String              @db.VarChar(120)
+  slug         String              @unique @db.VarChar(120)
+  description  String?             @db.VarChar(500)
+  iconUrl      String?
+  bannerUrl    String?
+  visibility   String              @default("CAMPUS_ONLY") // PUBLIC | CAMPUS_ONLY | PRIVATE
+  universityId String?
+  ownerId      String
+  isArchived   Boolean             @default(false)
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+  categories   CommunityCategory[]
+  channels     Channel[]
+  roles        CommunityRole[]
+  members      CommunityMember[]
+  invites      CommunityInvite[]
+  bans         CommunityBan[]
+
+  @@index([visibility, universityId])
+  @@index([ownerId])
+  @@schema("chat")
+  @@map("communities")
+}
+
+model CommunityCategory {
+  id          String    @id @default(uuid())
+  communityId String
+  community   Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  name        String    @db.VarChar(80)
+  position    Int       @default(0)
+  createdAt   DateTime  @default(now())
+  channels    Channel[]
+
+  @@unique([communityId, name])
+  @@index([communityId, position])
+  @@schema("chat")
+  @@map("community_categories")
+}
+
+model CommunityRole {
+  id               String                @id @default(uuid())
+  communityId      String
+  community        Community             @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  name             String                @db.VarChar(60)
+  color            String                @default("#4F46E5") @db.VarChar(16)
+  position         Int                   @default(0)
+  permissionsJson  String                @default("[]") @db.Text
+  isDefault        Boolean               @default(false)
+  createdAt        DateTime              @default(now())
+  updatedAt        DateTime              @updatedAt
+  memberRoles      CommunityMemberRole[]
+  channelOverrides ChannelRoleOverride[]
+
+  @@unique([communityId, name])
+  @@index([communityId, position])
+  @@schema("chat")
+  @@map("community_roles")
+}
+
+model CommunityMember {
+  id              String                @id @default(uuid())
+  communityId     String
+  community       Community             @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  userId          String
+  nickname        String?               @db.VarChar(80)
+  mutedUntil      DateTime?
+  joinedAt        DateTime              @default(now())
+  roleAssignments CommunityMemberRole[]
+
+  @@unique([communityId, userId])
+  @@index([userId])
+  @@schema("chat")
+  @@map("community_members")
+}
+
+model CommunityMemberRole {
+  id         String          @id @default(uuid())
+  memberId   String
+  member     CommunityMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  roleId     String
+  role       CommunityRole   @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  assignedAt DateTime        @default(now())
+
+  @@unique([memberId, roleId])
+  @@schema("chat")
+  @@map("community_member_roles")
+}
+
+model ChannelRoleOverride {
+  id        String        @id @default(uuid())
+  channelId String
+  channel   Channel       @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  roleId    String
+  role      CommunityRole @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  allowJson String        @default("[]") @db.Text
+  denyJson  String        @default("[]") @db.Text
+  updatedAt DateTime      @updatedAt
+
+  @@unique([channelId, roleId])
+  @@schema("chat")
+  @@map("channel_role_overrides")
+}
+
+model CommunityInvite {
+  id          String    @id @default(uuid())
+  communityId String
+  community   Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  code        String    @unique @db.VarChar(32)
+  createdById String
+  expiresAt   DateTime?
+  maxUses     Int?
+  useCount    Int       @default(0)
+  isRevoked   Boolean   @default(false)
+  createdAt   DateTime  @default(now())
+
+  @@index([communityId, isRevoked])
+  @@schema("chat")
+  @@map("community_invites")
+}
+
+model CommunityBan {
+  id          String    @id @default(uuid())
+  communityId String
+  community   Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  userId      String
+  bannedById  String
+  reason      String?   @db.VarChar(250)
+  expiresAt   DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@unique([communityId, userId])
+  @@index([userId])
+  @@schema("chat")
+  @@map("community_bans")
+}
+
+model ChatThread {
+  id              String        @id @default(uuid())
+  channelId       String
+  channel         Channel       @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  parentMessageId String?       @unique
+  title           String        @db.VarChar(160)
+  createdById     String
+  isLocked        Boolean       @default(false)
+  isArchived      Boolean       @default(false)
+  messageCount    Int           @default(0)
+  lastMessageAt   DateTime      @default(now())
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  messages        ChatMessage[] @relation("ThreadMessages")
+  forumPost       ForumPost?
+
+  @@index([channelId, lastMessageAt])
+  @@schema("chat")
+  @@map("chat_threads")
+}
+
+model ForumPost {
+  id         String      @id @default(uuid())
+  channelId  String
+  channel    Channel     @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  authorId   String
+  authorName String
+  title      String      @db.VarChar(180)
+  content    String      @db.Text
+  tagsJson   String      @default("[]") @db.Text
+  isPinned   Boolean     @default(false)
+  isLocked   Boolean     @default(false)
+  replyCount Int         @default(0)
+  threadId   String?     @unique
+  thread     ChatThread? @relation(fields: [threadId], references: [id], onDelete: SetNull)
+  createdAt  DateTime    @default(now())
+  updatedAt  DateTime    @updatedAt
+
+  @@index([channelId, isPinned, createdAt])
+  @@schema("chat")
+  @@map("forum_posts")
 }
