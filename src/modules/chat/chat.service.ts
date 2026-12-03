@@ -6,6 +6,10 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service.js';
+import {
+  type EffectivePermissionResolution,
+  resolveChannelPermissions,
+} from '../circle/circle-permissions.js';
 
 export const CIRCLE_PRESENCE_STATUSES = [
   'ONLINE',
@@ -45,11 +49,12 @@ export class ChatService implements OnModuleInit {
     }
   }
 
-  // 1. Get standard campus channels
+  // 1. Get standard standalone campus channels
   async getUserChannels(userId: string) {
     return (this.prisma as any).channel.findMany({
       where: {
         isDirect: false,
+        communityId: null,
         OR: [
           { createdById: 'system' },
           { createdById: userId },
@@ -180,6 +185,103 @@ export class ChatService implements OnModuleInit {
     });
   }
 
+  async getEffectiveChannelPermissions(
+    channelId: string,
+    userId: string,
+  ): Promise<EffectivePermissionResolution | null> {
+    if (!channelId || !userId || !(this.prisma as any).channel?.findUnique) {
+      return null;
+    }
+
+    const channel = await (this.prisma as any).channel.findUnique({
+      where: { id: channelId },
+      include: { members: { where: { userId } } },
+    });
+    if (!channel) {
+      throw new NotFoundException('Channel not found.');
+    }
+    if (!channel.communityId) {
+      return null;
+    }
+
+    const communityRepo = (this.prisma as any).community;
+    const memberRepo = (this.prisma as any).communityMember;
+    const roleRepo = (this.prisma as any).communityRole;
+    const overrideRepo = (this.prisma as any).channelRoleOverride;
+    const banRepo = (this.prisma as any).communityBan;
+
+    if (!communityRepo?.findUnique || !memberRepo?.findUnique) {
+      return null;
+    }
+
+    const [community, member, ban, allRoles, overrides] = await Promise.all([
+      communityRepo.findUnique({
+        where: { id: channel.communityId },
+        select: { id: true, ownerId: true, isArchived: true },
+      }),
+      memberRepo.findUnique({
+        where: {
+          communityId_userId: { communityId: channel.communityId, userId },
+        },
+        include: { roleAssignments: true },
+      }),
+      banRepo?.findUnique
+        ? banRepo.findUnique({
+            where: {
+              communityId_userId: { communityId: channel.communityId, userId },
+            },
+          })
+        : null,
+      roleRepo?.findMany
+        ? roleRepo.findMany({
+            where: { communityId: channel.communityId },
+            orderBy: { position: 'desc' },
+          })
+        : [],
+      overrideRepo?.findMany
+        ? overrideRepo.findMany({ where: { channelId } })
+        : [],
+    ]);
+
+    if (!community || community.isArchived) {
+      throw new NotFoundException('Community not found.');
+    }
+
+    const now = new Date();
+    const isBanned = Boolean(ban && (!ban.expiresAt || new Date(ban.expiresAt) > now));
+    const isOwner = community.ownerId === userId;
+
+    if (!member && !isOwner) {
+      return resolveChannelPermissions({
+        userId,
+        communityOwnerId: community.ownerId,
+        isBanned: true,
+        allRoles: [],
+        assignedRoleIds: [],
+        overrides: [],
+      });
+    }
+
+    const isMuted = Boolean(
+      member?.mutedUntil && new Date(member.mutedUntil) > now,
+    );
+    const assignedRoleIds = Array.isArray(member?.roleAssignments)
+      ? member.roleAssignments.map((r: { roleId: string }) => r.roleId)
+      : [];
+
+    return resolveChannelPermissions({
+      userId,
+      communityOwnerId: community.ownerId,
+      isBanned,
+      isMuted,
+      allRoles: Array.isArray(allRoles) ? allRoles : [],
+      assignedRoleIds,
+      overrides: Array.isArray(overrides) ? overrides : [],
+      channelType: channel.type,
+      isChannelLocked: Boolean(channel.isLocked),
+    });
+  }
+
   async assertChannelAccess(channelId: string, userId: string): Promise<void> {
     if (!channelId || !userId) {
       throw new ForbiddenException('Channel access denied.');
@@ -194,13 +296,97 @@ export class ChatService implements OnModuleInit {
       throw new NotFoundException('Channel not found.');
     }
 
+    if (channel.communityId) {
+      const resolved = await this.getEffectiveChannelPermissions(channelId, userId);
+      if (resolved) {
+        if (resolved.isBanned || !resolved.canView) {
+          throw new ForbiddenException(
+            resolved.isBanned
+              ? 'You are banned from this community.'
+              : 'You do not have permission to view this channel.',
+          );
+        }
+        return;
+      }
+    }
+
     const isDefaultPublic = !channel.isDirect && channel.createdById === 'system';
     const isCreator = channel.createdById === userId;
-    const isMember = Array.isArray(channel.members) && channel.members.length > 0;
+    const isMember =
+      Array.isArray(channel.members) &&
+      channel.members.some((m: { userId?: string }) => m.userId === userId);
 
     if (!isDefaultPublic && !isCreator && !isMember) {
       throw new ForbiddenException('You do not have access to this channel.');
     }
+  }
+
+  async assertCanSendToChannel(channelId: string, userId: string): Promise<void> {
+    await this.assertChannelAccess(channelId, userId);
+
+    const channel = await (this.prisma as any).channel.findUnique({
+      where: { id: channelId },
+      include: { members: true },
+    });
+    if (!channel) return;
+
+    if (channel.isDirect && Array.isArray(channel.members)) {
+      const peer = channel.members.find((m: { userId: string }) => m.userId !== userId);
+      if (peer && (await this.isBlockedBetween(userId, peer.userId))) {
+        throw new ForbiddenException('You cannot send messages while a block is active.');
+      }
+    }
+
+    let canBypassSlowMode = channel.createdById === userId;
+    if (channel.communityId) {
+      const resolved = await this.getEffectiveChannelPermissions(channelId, userId);
+      if (resolved) {
+        if (!resolved.canSend) {
+          throw new ForbiddenException(
+            channel.isLocked
+              ? 'This channel is currently locked.'
+              : channel.type === 'ANNOUNCEMENT'
+                ? 'Only moderators and admins can post in announcement channels.'
+                : 'You do not have permission to send messages in this channel.',
+          );
+        }
+        canBypassSlowMode = resolved.isOwner || resolved.isAdmin || resolved.canManageMessages;
+      }
+    } else if (channel.isLocked && !canBypassSlowMode) {
+      throw new ForbiddenException('This channel is currently locked.');
+    }
+
+    if (
+      typeof channel.slowModeSeconds === 'number' &&
+      channel.slowModeSeconds > 0 &&
+      !canBypassSlowMode &&
+      (this.prisma as any).chatMessage?.findFirst
+    ) {
+      const lastMsg = await (this.prisma as any).chatMessage.findFirst({
+        where: { channelId, senderId: userId, isDeleted: false },
+        orderBy: { createdAt: 'desc' },
+        select: { createdAt: true },
+      });
+      if (lastMsg?.createdAt) {
+        const elapsedSec = (Date.now() - new Date(lastMsg.createdAt).getTime()) / 1000;
+        if (elapsedSec < channel.slowModeSeconds) {
+          const remaining = Math.ceil(channel.slowModeSeconds - elapsedSec);
+          throw new BadRequestException(
+            `Slow mode is active. Please wait ${remaining}s before sending another message.`,
+          );
+        }
+      }
+    }
+  }
+
+  async getThreadChannelId(threadId: string): Promise<string | undefined> {
+    const repo = (this.prisma as any).chatThread;
+    if (!repo?.findUnique || !threadId) return undefined;
+    const row = await repo.findUnique({
+      where: { id: threadId },
+      select: { channelId: true },
+    });
+    return row?.channelId;
   }
 
   async getMessages(channelId: string, userId?: string, limit = 50) {
@@ -208,14 +394,14 @@ export class ChatService implements OnModuleInit {
       await this.assertChannelAccess(channelId, userId);
     }
     const rows = await (this.prisma as any).chatMessage.findMany({
-      where: { channelId },
+      where: { channelId, threadId: null },
       orderBy: { createdAt: 'asc' },
       take: limit,
     });
     return this.hydrateMessages(rows, userId);
   }
 
-  // Creates text, image, PDF, or document messages with idempotent clientMessageId support
+  // Creates text, image, PDF, or document messages with idempotent clientMessageId & slow-mode support
   async createMessage(data: {
     channelId: string;
     senderId: string;
@@ -224,22 +410,14 @@ export class ChatService implements OnModuleInit {
     clientMessageId?: string;
     forwardedFromId?: string;
     replyToId?: string;
+    threadId?: string;
     fileUrl?: string;
     fileType?: string;
     fileName?: string;
     fileSize?: number;
   }) {
-    if ((this.prisma as any).channel?.findUnique) {
-      const channel = await (this.prisma as any).channel.findUnique({
-        where: { id: data.channelId },
-        include: { members: true },
-      });
-      if (channel?.isDirect && Array.isArray(channel.members)) {
-        const peer = channel.members.find((m: { userId: string }) => m.userId !== data.senderId);
-        if (peer && (await this.isBlockedBetween(data.senderId, peer.userId))) {
-          throw new ForbiddenException('You cannot send messages while a block is active.');
-        }
-      }
+    if ((this.prisma as any).channel?.findUnique && !data.threadId) {
+      await this.assertCanSendToChannel(data.channelId, data.senderId);
     }
 
     const cleanClientId = data.clientMessageId?.trim() || undefined;
@@ -275,6 +453,7 @@ export class ChatService implements OnModuleInit {
         ...(cleanClientId ? { clientMessageId: cleanClientId } : {}),
         ...(data.forwardedFromId ? { forwardedFromId: data.forwardedFromId } : {}),
         ...(data.replyToId ? { replyToId: data.replyToId } : {}),
+        ...(data.threadId ? { threadId: data.threadId } : {}),
         ...(data.fileUrl !== undefined ? { fileUrl: data.fileUrl } : {}),
         ...(data.fileType !== undefined ? { fileType: data.fileType } : {}),
         ...(data.fileName !== undefined ? { fileName: data.fileName } : {}),

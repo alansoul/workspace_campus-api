@@ -1,0 +1,280 @@
+export const CIRCLE_CHANNEL_TYPES = [
+  'TEXT',
+  'ANNOUNCEMENT',
+  'FORUM',
+  'MEDIA',
+  'VOICE',
+  'STAGE',
+  'EVENT',
+  'RESOURCE',
+] as const;
+
+export type CircleChannelType = (typeof CIRCLE_CHANNEL_TYPES)[number];
+
+export const COMMUNITY_VISIBILITIES = [
+  'PUBLIC',
+  'CAMPUS_ONLY',
+  'PRIVATE',
+] as const;
+
+export type CommunityVisibility = (typeof COMMUNITY_VISIBILITIES)[number];
+
+export const CIRCLE_PERMISSIONS = [
+  'VIEW_CHANNEL',
+  'SEND_MESSAGES',
+  'CREATE_THREADS',
+  'SEND_IN_THREADS',
+  'MANAGE_MESSAGES',
+  'MANAGE_CHANNELS',
+  'MANAGE_ROLES',
+  'KICK_MEMBERS',
+  'BAN_MEMBERS',
+  'MUTE_MEMBERS',
+  'MANAGE_INVITES',
+  'MODERATE_THREADS',
+  'START_CALLS',
+  'SPEAK_IN_STAGE',
+  'ADMINISTRATOR',
+] as const;
+
+export type CirclePermission = (typeof CIRCLE_PERMISSIONS)[number];
+
+const PERMISSION_SET = new Set<string>(CIRCLE_PERMISSIONS);
+
+export const DEFAULT_EVERYONE_PERMISSIONS: CirclePermission[] = [
+  'VIEW_CHANNEL',
+  'SEND_MESSAGES',
+  'CREATE_THREADS',
+  'SEND_IN_THREADS',
+  'START_CALLS',
+];
+
+export const DEFAULT_MODERATOR_PERMISSIONS: CirclePermission[] = [
+  ...DEFAULT_EVERYONE_PERMISSIONS,
+  'MANAGE_MESSAGES',
+  'MUTE_MEMBERS',
+  'KICK_MEMBERS',
+  'MODERATE_THREADS',
+  'MANAGE_INVITES',
+  'SPEAK_IN_STAGE',
+];
+
+export const DEFAULT_ADMIN_PERMISSIONS: CirclePermission[] = [
+  ...CIRCLE_PERMISSIONS,
+];
+
+export function normalizePermissionList(input: unknown): CirclePermission[] {
+  if (!Array.isArray(input)) return [];
+  const unique = new Set<CirclePermission>();
+  for (const item of input) {
+    if (typeof item === 'string') {
+      const upper = item.trim().toUpperCase();
+      if (PERMISSION_SET.has(upper)) {
+        unique.add(upper as CirclePermission);
+      }
+    }
+  }
+  return Array.from(unique);
+}
+
+export function parsePermissionJson(raw?: string | null): CirclePermission[] {
+  if (!raw || !raw.trim()) return [];
+  try {
+    return normalizePermissionList(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+export interface RolePermissionInput {
+  id: string;
+  name: string;
+  isDefault?: boolean;
+  position?: number;
+  permissionsJson?: string | null;
+  permissions?: CirclePermission[];
+}
+
+export interface ChannelOverrideInput {
+  roleId: string;
+  allowJson?: string | null;
+  denyJson?: string | null;
+  allow?: CirclePermission[];
+  deny?: CirclePermission[];
+}
+
+export interface EffectivePermissionResolution {
+  isOwner: boolean;
+  isAdmin: boolean;
+  isBanned: boolean;
+  basePermissions: CirclePermission[];
+  permissions: CirclePermission[];
+  appliedOverrideRoleIds: string[];
+  canView: boolean;
+  canSend: boolean;
+  canCreateThread: boolean;
+  canSendInThread: boolean;
+  canManageMessages: boolean;
+  canManageChannels: boolean;
+  canManageRoles: boolean;
+  canModerateMembers: boolean;
+  canModerateThreads: boolean;
+}
+
+/**
+ * Deterministic Role Hierarchy & Channel Override Conflict Resolution Engine.
+ * Precedence:
+ * 1. Community ban -> zero permissions.
+ * 2. Community Owner or ADMINISTRATOR role -> full permissions (subject only to ban check).
+ * 3. Union `@everyone` default role + all assigned user roles = base permissions.
+ * 4. Apply `@everyone` channel override (deny first, then allow).
+ * 5. Apply union across assigned member roles' channel overrides (deny union first, then allow union so role-level allow resolves conflicts in favor of explicit grant).
+ * 6. Apply channel-level state rules (ANNOUNCEMENT / isLocked / muted).
+ */
+export function resolveChannelPermissions(params: {
+  userId: string;
+  communityOwnerId: string;
+  isBanned?: boolean;
+  isMuted?: boolean;
+  allRoles: RolePermissionInput[];
+  assignedRoleIds: string[];
+  overrides: ChannelOverrideInput[];
+  channelType?: string | null;
+  isChannelLocked?: boolean;
+}): EffectivePermissionResolution {
+  if (params.isBanned) {
+    return {
+      isOwner: false,
+      isAdmin: false,
+      isBanned: true,
+      basePermissions: [],
+      permissions: [],
+      appliedOverrideRoleIds: [],
+      canView: false,
+      canSend: false,
+      canCreateThread: false,
+      canSendInThread: false,
+      canManageMessages: false,
+      canManageChannels: false,
+      canManageRoles: false,
+      canModerateMembers: false,
+      canModerateThreads: false,
+    };
+  }
+
+  const assignedSet = new Set(params.assignedRoleIds);
+  const defaultRoleIds = new Set(
+    params.allRoles.filter((r) => r.isDefault).map((r) => r.id),
+  );
+
+  const memberRoles = params.allRoles.filter(
+    (r) => r.isDefault || assignedSet.has(r.id),
+  );
+
+  const baseSet = new Set<CirclePermission>();
+  for (const role of memberRoles) {
+    const perms = role.permissions ?? parsePermissionJson(role.permissionsJson);
+    for (const p of perms) baseSet.add(p);
+  }
+
+  const isOwner = params.userId === params.communityOwnerId;
+  const isAdmin = isOwner || baseSet.has('ADMINISTRATOR');
+
+  if (isAdmin) {
+    return {
+      isOwner,
+      isAdmin: true,
+      isBanned: false,
+      basePermissions: Array.from(baseSet),
+      permissions: [...CIRCLE_PERMISSIONS],
+      appliedOverrideRoleIds: [],
+      canView: true,
+      canSend: !params.isMuted,
+      canCreateThread: !params.isMuted,
+      canSendInThread: !params.isMuted,
+      canManageMessages: true,
+      canManageChannels: true,
+      canManageRoles: true,
+      canModerateMembers: true,
+      canModerateThreads: true,
+    };
+  }
+
+  const resolved = new Set<CirclePermission>(baseSet);
+  const appliedOverrideRoleIds: string[] = [];
+
+  // Step 4: @everyone channel override
+  for (const ov of params.overrides) {
+    if (!defaultRoleIds.has(ov.roleId)) continue;
+    appliedOverrideRoleIds.push(ov.roleId);
+    const deny = ov.deny ?? parsePermissionJson(ov.denyJson);
+    const allow = ov.allow ?? parsePermissionJson(ov.allowJson);
+    for (const p of deny) resolved.delete(p);
+    for (const p of allow) resolved.add(p);
+  }
+
+  // Step 5: Aggregate assigned member roles' channel overrides (allow resolves deny conflicts)
+  const roleDeny = new Set<CirclePermission>();
+  const roleAllow = new Set<CirclePermission>();
+  for (const ov of params.overrides) {
+    if (!assignedSet.has(ov.roleId) || defaultRoleIds.has(ov.roleId)) continue;
+    appliedOverrideRoleIds.push(ov.roleId);
+    const deny = ov.deny ?? parsePermissionJson(ov.denyJson);
+    const allow = ov.allow ?? parsePermissionJson(ov.allowJson);
+    for (const p of deny) roleDeny.add(p);
+    for (const p of allow) roleAllow.add(p);
+  }
+  for (const p of roleDeny) resolved.delete(p);
+  for (const p of roleAllow) resolved.add(p);
+
+  // Step 6: Channel type / lock / mute enforcement
+  if (!resolved.has('VIEW_CHANNEL')) {
+    resolved.clear();
+  }
+
+  if (
+    params.channelType?.toUpperCase() === 'ANNOUNCEMENT' &&
+    !resolved.has('MANAGE_MESSAGES') &&
+    !resolved.has('MANAGE_CHANNELS')
+  ) {
+    resolved.delete('SEND_MESSAGES');
+  }
+
+  if (
+    params.isChannelLocked &&
+    !resolved.has('MANAGE_MESSAGES') &&
+    !resolved.has('MODERATE_THREADS')
+  ) {
+    resolved.delete('SEND_MESSAGES');
+    resolved.delete('CREATE_THREADS');
+    resolved.delete('SEND_IN_THREADS');
+  }
+
+  if (params.isMuted) {
+    resolved.delete('SEND_MESSAGES');
+    resolved.delete('CREATE_THREADS');
+    resolved.delete('SEND_IN_THREADS');
+    resolved.delete('SPEAK_IN_STAGE');
+  }
+
+  return {
+    isOwner: false,
+    isAdmin: false,
+    isBanned: false,
+    basePermissions: Array.from(baseSet),
+    permissions: Array.from(resolved),
+    appliedOverrideRoleIds,
+    canView: resolved.has('VIEW_CHANNEL'),
+    canSend: resolved.has('SEND_MESSAGES'),
+    canCreateThread: resolved.has('CREATE_THREADS'),
+    canSendInThread: resolved.has('SEND_IN_THREADS'),
+    canManageMessages: resolved.has('MANAGE_MESSAGES'),
+    canManageChannels: resolved.has('MANAGE_CHANNELS'),
+    canManageRoles: resolved.has('MANAGE_ROLES'),
+    canModerateMembers:
+      resolved.has('KICK_MEMBERS') ||
+      resolved.has('BAN_MEMBERS') ||
+      resolved.has('MUTE_MEMBERS'),
+    canModerateThreads: resolved.has('MODERATE_THREADS'),
+  };
+}
