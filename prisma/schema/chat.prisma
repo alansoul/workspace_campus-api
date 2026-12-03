@@ -56,8 +56,6 @@ model ChatMessage {
   fileName        String?
   fileSize        Int?
   replyToId       String?
-  replyTo         ChatMessage?         @relation("MessageReplies", fields: [replyToId], references: [id], onDelete: SetNull)
-  replies         ChatMessage[]        @relation("MessageReplies")
   threadId        String?
   thread          ChatThread?          @relation("ThreadMessages", fields: [threadId], references: [id], onDelete: Cascade)
   status          String               @default("SENT") // SENDING | SENT | DELIVERED | READ | FAILED | DELETED | EDITED | SCHEDULED
@@ -70,7 +68,7 @@ model ChatMessage {
   savedBy         SavedMessage[]
   readReceipts    MessageReadReceipt[]
 
-  @@unique([senderId, clientMessageId])
+  @@index([senderId, clientMessageId])
   @@index([channelId, createdAt])
   @@index([threadId, createdAt])
   @@index([senderId])

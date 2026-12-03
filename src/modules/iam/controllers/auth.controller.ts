@@ -374,7 +374,7 @@ export class AuthController {
     return safeData;
   }
 
-     @Get('me')
+  @Get('me')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
   async getProfile(@CurrentUser() user: AuthenticatedUser) {
@@ -384,6 +384,28 @@ export class AuthController {
     );
 
     return { user: profile };
+  }
+
+  @Get('ws-token')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async getWebSocketToken(@CurrentUser() user: AuthenticatedUser) {
+    const token = await this.jwtService.signAsync(
+      {
+        sub: user.sub,
+        email: user.email,
+        role: user.role,
+        universityId: user.universityId || null,
+        fullName: user.fullName,
+        ...(user.sid ? { sid: user.sid } : {}),
+      },
+      { expiresIn: '2h' },
+    );
+
+    return {
+      token,
+      expiresInSeconds: 7200,
+    };
   }
 
   @Patch('me')
