@@ -196,8 +196,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       .filter((entry) => entry.status !== 'INVISIBLE')
       .map((entry) => ({
         userId: entry.user.sub,
-        name: entry.user.fullName || entry.user.email.split('@')[0],
-        email: entry.user.email,
+        name: entry.user.fullName || 'Campus Peer',
         status: entry.status,
         customText: entry.customText,
         customEmoji: entry.customEmoji,

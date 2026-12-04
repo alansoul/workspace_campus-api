@@ -83,21 +83,54 @@ export class ChatService implements OnModuleInit {
       orderBy: { createdAt: 'desc' },
     });
 
+    const peerIds = Array.from(
+      new Set(
+        dmChannels
+          .map((ch: any) => ch.members.find((m: any) => m.userId !== userId)?.userId)
+          .filter((id: unknown): id is string => typeof id === 'string' && id.length > 0),
+      ),
+    );
+    const userRepo = (this.prisma as any).user;
+    const usersById = new Map<
+      string,
+      { id: string; fullName?: string | null; username?: string | null; avatarUrl?: string | null }
+    >();
+    if (peerIds.length > 0 && userRepo?.findMany) {
+      const users = await userRepo.findMany({
+        where: { id: { in: peerIds } },
+        select: { id: true, fullName: true, username: true, avatarUrl: true },
+      });
+      for (const u of users || []) {
+        usersById.set(u.id, u);
+      }
+    }
+
     return Promise.all(
       dmChannels.map(async (channel: any) => {
         const otherMember = channel.members.find((m: any) => m.userId !== userId);
-        let friend = { id: otherMember?.userId || 'unknown', name: 'Campus Peer', email: '' };
+        let friend: {
+          id: string;
+          name: string;
+          username?: string | null;
+          avatarUrl?: string | null;
+        } = { id: otherMember?.userId || 'unknown', name: 'Campus Peer' };
 
-        if (otherMember?.userId && (this.prisma as any).user) {
-          const userRec = await (this.prisma as any).user.findUnique({
-            where: { id: otherMember.userId },
-            select: { id: true, fullName: true, email: true },
-          });
+        if (otherMember?.userId && userRepo) {
+          let userRec = usersById.get(otherMember.userId);
+          if (!userRec && !userRepo.findMany && userRepo.findUnique) {
+            userRec = await userRepo.findUnique({
+              where: { id: otherMember.userId },
+              select: { id: true, fullName: true, username: true, avatarUrl: true },
+            });
+          }
           if (userRec) {
             friend = {
               id: userRec.id,
-              name: userRec.fullName || userRec.email.split('@')[0],
-              email: userRec.email,
+              name:
+                userRec.fullName ||
+                (userRec.username ? `@${userRec.username}` : 'Campus Peer'),
+              username: userRec.username ?? null,
+              avatarUrl: userRec.avatarUrl ?? null,
             };
           }
         }
@@ -110,19 +143,37 @@ export class ChatService implements OnModuleInit {
     );
   }
 
-  // 3. Start or return an existing 1-on-1 direct conversation with a friend by email
-  async startDirectChat(currentUserId: string, friendEmail: string) {
-    const normalizedEmail = friendEmail.trim().toLowerCase();
+  // 3. Start or return an existing 1-on-1 direct conversation by userId, @username, or optional email
+  async startDirectChat(
+    currentUserId: string,
+    target:
+      | string
+      | { targetUserId?: string; username?: string; friendEmail?: string },
+  ) {
+    const targetObj = typeof target === 'string' ? { friendEmail: target } : target || {};
+    const targetUserId = targetObj.targetUserId?.trim();
+    const rawUsername = targetObj.username?.trim().replace(/^@+/, '');
+    const normalizedEmail = targetObj.friendEmail?.trim().toLowerCase();
+
+    if (!targetUserId && !rawUsername && !normalizedEmail) {
+      throw new BadRequestException(
+        'Provide targetUserId, username, or friendEmail to start a direct chat.',
+      );
+    }
+
+    const whereClause = targetUserId
+      ? { id: targetUserId }
+      : rawUsername
+        ? { username: { equals: rawUsername, mode: 'insensitive' } }
+        : { email: { equals: normalizedEmail, mode: 'insensitive' } };
 
     const friend = await (this.prisma as any).user.findFirst({
-      where: {
-        email: { equals: normalizedEmail, mode: 'insensitive' },
-      },
-      select: { id: true, fullName: true, email: true },
+      where: whereClause,
+      select: { id: true, fullName: true, username: true, avatarUrl: true },
     });
 
     if (!friend) {
-      throw new NotFoundException(`No registered campus user found with email: ${friendEmail}`);
+      throw new NotFoundException('No registered campus user found for direct chat.');
     }
 
     if (friend.id === currentUserId) {
@@ -141,11 +192,14 @@ export class ChatService implements OnModuleInit {
       include: { members: true },
     });
 
+    const displayName =
+      friend.fullName || (friend.username ? `@${friend.username}` : 'Campus Peer');
+
     if (!channel) {
       channel = await (this.prisma as any).channel.create({
         data: {
           name: dmName,
-          description: `Direct message with ${friend.fullName || friend.email}`,
+          description: `Direct message with ${displayName}`,
           isDirect: true,
           createdById: currentUserId,
           members: {
@@ -163,8 +217,9 @@ export class ChatService implements OnModuleInit {
       ...channel,
       friend: {
         id: friend.id,
-        name: friend.fullName || friend.email.split('@')[0],
-        email: friend.email,
+        name: displayName,
+        username: friend.username ?? null,
+        avatarUrl: friend.avatarUrl ?? null,
       },
     };
   }

@@ -175,7 +175,7 @@ export class ChatController {
     if (!user?.sub) {
       throw new UnauthorizedException('Sender identity could not be verified.');
     }
-    return this.chatService.startDirectChat(user.sub, dto.friendEmail);
+    return this.chatService.startDirectChat(user.sub, dto);
   }
 
   @Post('channels')

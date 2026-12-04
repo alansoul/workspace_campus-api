@@ -10,10 +10,20 @@ import {
 } from 'class-validator';
 
 export class StartDirectChatDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  targetUserId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  username?: string;
+
+  @IsOptional()
   @IsEmail({}, { message: 'Must be a valid email address.' })
-  @IsNotEmpty()
   @MaxLength(255)
-  friendEmail!: string;
+  friendEmail?: string;
 
   @IsString()
   @IsOptional()

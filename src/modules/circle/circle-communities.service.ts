@@ -423,7 +423,7 @@ export class CircleCommunitiesService {
       memberIds.length > 0 && (this.prisma as any).user?.findMany
         ? await (this.prisma as any).user.findMany({
             where: { id: { in: memberIds } },
-            select: { id: true, fullName: true, email: true, username: true },
+            select: { id: true, fullName: true, username: true, avatarUrl: true },
           })
         : [];
     const userById = new Map<string, any>(users.map((u: any) => [u.id, u]));
@@ -436,9 +436,10 @@ export class CircleCommunitiesService {
         nickname: m.nickname,
         mutedUntil: m.mutedUntil,
         joinedAt: m.joinedAt,
-        fullName: u?.fullName || u?.email?.split('@')[0] || 'Member',
-        email: u?.email || '',
+        fullName: u?.fullName || (u?.username ? `@${u.username}` : 'Member'),
+        displayName: m.nickname || u?.fullName || (u?.username ? `@${u.username}` : 'Member'),
         username: u?.username || '',
+        avatarUrl: u?.avatarUrl || null,
         roleIds: Array.isArray(m.roleAssignments)
           ? m.roleAssignments.map((r: { roleId: string }) => r.roleId)
           : [],

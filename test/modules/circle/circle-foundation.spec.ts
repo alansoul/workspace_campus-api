@@ -3,6 +3,7 @@ import { ForbiddenException, BadRequestException } from '@nestjs/common';
 import { ChatService } from '../../../src/modules/chat/chat.service.js';
 import { ChatGateway } from '../../../src/modules/chat/chat.gateway.js';
 import { CircleService } from '../../../src/modules/circle/circle.service.js';
+import { CircleCommunitiesService } from '../../../src/modules/circle/circle-communities.service.js';
 
 describe('Northstar Circle Phase 1 — Foundation', () => {
   beforeEach(() => {
@@ -469,6 +470,169 @@ describe('Northstar Circle Phase 1 — Foundation', () => {
       expect(directory[0].customText).toBe('Deep Work');
       expect(directory[1].presenceStatus).toBe('OFFLINE');
       expect(directory[1].customText).toBeNull();
+      expect((directory[0] as any).email).toBeUndefined();
+      expect((directory[1] as any).email).toBeUndefined();
+    });
+  });
+
+  describe('Phase 1 Privacy — Peer Email Stripping & Safe DM Initiation', () => {
+    it('omits email from ChatGateway online snapshot, DMs, searchUsers, blockedUsers, and community members while keeping owner getMe email', async () => {
+      const chatServiceMock = {
+        getPresence: vi.fn().mockResolvedValue({
+          userId: 'user-1',
+          status: 'ONLINE',
+          customText: null,
+          customEmoji: null,
+          activeSocketCount: 0,
+        }),
+        updatePresence: vi.fn().mockResolvedValue({
+          userId: 'user-1',
+          status: 'ONLINE',
+          customText: null,
+          customEmoji: null,
+          activeSocketCount: 1,
+        }),
+      };
+      const jwtMock = {
+        verifyAsync: vi.fn().mockResolvedValue({
+          sub: 'user-1',
+          email: 'alice@iiitnr.edu.in',
+          role: 'STUDENT',
+          universityId: 'uni-1',
+          fullName: 'Alice Sharma',
+        }),
+      };
+      const gateway = new ChatGateway(jwtMock as any, chatServiceMock as any);
+      gateway.server = { emit: vi.fn(), to: vi.fn() } as any;
+      await gateway.handleConnection({
+        id: 'sock-priv',
+        handshake: { headers: {}, auth: { token: 'valid' } },
+        data: {},
+        join: vi.fn(),
+        emit: vi.fn(),
+        disconnect: vi.fn(),
+      } as any);
+      const snapshot = gateway.getOnlineUserSnapshot();
+      expect(snapshot).toHaveLength(1);
+      expect((snapshot[0] as any).email).toBeUndefined();
+
+      const dmChannel = {
+        id: 'dm-1',
+        name: 'dm:user-1:user-2',
+        description: 'Direct message with Bob Verma',
+        isDirect: true,
+        members: [{ userId: 'user-1' }, { userId: 'user-2' }],
+        messages: [],
+      };
+      const prismaMock: any = {
+        channel: {
+          findMany: vi.fn().mockResolvedValue([dmChannel]),
+          findFirst: vi.fn().mockResolvedValue(null),
+          create: vi.fn().mockImplementation(async (args: any) => ({
+            id: 'dm-1',
+            ...args.data,
+            members: [{ userId: 'user-1' }, { userId: 'user-2' }],
+          })),
+        },
+        blockedUser: {
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([
+            { id: 'blk-1', blockerId: 'user-1', blockedId: 'user-2', reason: 'Spam' },
+          ]),
+        },
+        userPresence: {
+          findMany: vi.fn().mockResolvedValue([]),
+        },
+        user: {
+          findMany: vi.fn().mockResolvedValue([
+            {
+              id: 'user-2',
+              fullName: 'Bob Verma',
+              username: 'bobv',
+              email: 'bob@iiitnr.edu.in',
+              avatarUrl: null,
+            },
+          ]),
+          findFirst: vi.fn().mockResolvedValue({
+            id: 'user-2',
+            fullName: 'Bob Verma',
+            username: 'bobv',
+            email: 'bob@iiitnr.edu.in',
+            avatarUrl: null,
+          }),
+          findUnique: vi.fn().mockResolvedValue({
+            id: 'user-1',
+            fullName: 'Alice Sharma',
+            username: 'alice',
+            email: 'alice@iiitnr.edu.in',
+            institutionalEmail: 'alice@iiitnr.edu.in',
+            role: 'STUDENT',
+          }),
+        },
+        community: {
+          findUnique: vi.fn().mockResolvedValue({
+            id: 'comm-1',
+            name: 'Robotics Club',
+            slug: 'robotics-club',
+            visibility: 'CAMPUS_ONLY',
+            universityId: 'uni-1',
+            ownerId: 'user-1',
+            isArchived: false,
+            categories: [],
+            roles: [],
+            channels: [],
+            members: [
+              { id: 'cm-1', userId: 'user-2', nickname: null, roleAssignments: [] },
+            ],
+            bans: [],
+          }),
+        },
+      };
+
+      const chatService = new ChatService(prismaMock);
+      const conversations = await chatService.getDirectConversations('user-1');
+      expect(conversations[0].friend.id).toBe('user-2');
+      expect(conversations[0].friend.username).toBe('bobv');
+      expect((conversations[0].friend as any).email).toBeUndefined();
+
+      const started = await chatService.startDirectChat('user-1', { targetUserId: 'user-2' });
+      expect(started.friend.username).toBe('bobv');
+      expect((started.friend as any).email).toBeUndefined();
+      expect(started.description).not.toContain('@iiitnr.edu.in');
+
+      const circleService = new CircleService(prismaMock, chatService, gateway);
+      const blocked = await circleService.listBlockedUsers('user-1');
+      expect((blocked[0].blockedUser as any).email).toBeUndefined();
+
+      const searchHits = await circleService.searchUsers('user-1', 'bob');
+      expect(prismaMock.user.findMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            OR: [
+              { fullName: { contains: 'bob', mode: 'insensitive' } },
+              { username: { contains: 'bob', mode: 'insensitive' } },
+            ],
+          }),
+        }),
+      );
+      expect((searchHits[0] as any).email).toBeUndefined();
+
+      const me = await circleService.getMe('user-1');
+      expect(me.user.email).toBe('alice@iiitnr.edu.in');
+
+      const commService = new CircleCommunitiesService(prismaMock, chatService, gateway);
+      const comm = await commService.getCommunityDetail(
+        {
+          sub: 'user-1',
+          email: 'alice@iiitnr.edu.in',
+          role: 'STUDENT',
+          universityId: 'uni-1',
+          fullName: 'Alice Sharma',
+        },
+        'comm-1',
+      );
+      expect(comm.members).toHaveLength(1);
+      expect((comm.members[0] as any).email).toBeUndefined();
     });
   });
 });
