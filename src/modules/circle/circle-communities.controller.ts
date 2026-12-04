@@ -82,6 +82,14 @@ export class CircleCommunitiesController {
     return this.communities.leaveCommunity(user.sub, communityId);
   }
 
+  @Post('communities/:communityId/read')
+  markCommunityRead(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('communityId') communityId: string,
+  ) {
+    return this.communities.markCommunityRead(user.sub, communityId);
+  }
+
   @Post('communities/:communityId/categories')
   createCategory(
     @CurrentUser() user: AuthenticatedUser,
