@@ -358,14 +358,24 @@ export class CircleService {
     const targetIds = blocks.map((b: { blockedId: string }) => b.blockedId);
     const users = await (this.prisma as any).user.findMany({
       where: { id: { in: targetIds } },
-      select: { id: true, fullName: true, username: true, email: true, avatarUrl: true },
+      select: { id: true, fullName: true, username: true, avatarUrl: true },
     });
     const byId = new Map<string, any>(users.map((u: any) => [u.id, u]));
 
-    return blocks.map((block: any) => ({
-      ...block,
-      blockedUser: byId.get(block.blockedId) ?? null,
-    }));
+    return blocks.map((block: any) => {
+      const raw = byId.get(block.blockedId);
+      return {
+        ...block,
+        blockedUser: raw
+          ? {
+              id: raw.id,
+              fullName: raw.fullName,
+              username: raw.username ?? null,
+              avatarUrl: raw.avatarUrl ?? null,
+            }
+          : null,
+      };
+    });
   }
 
   async blockUser(userId: string, targetUserId: string, reason?: string) {
@@ -886,7 +896,6 @@ export class CircleService {
               OR: [
                 { fullName: { contains: q, mode: 'insensitive' } },
                 { username: { contains: q, mode: 'insensitive' } },
-                { email: { contains: q, mode: 'insensitive' } },
               ],
             }
           : {}),
@@ -895,7 +904,6 @@ export class CircleService {
         id: true,
         fullName: true,
         username: true,
-        email: true,
         avatarUrl: true,
         bio: true,
         branch: true,
@@ -921,7 +929,13 @@ export class CircleService {
       const rawStatus = live?.status ?? p?.status ?? 'OFFLINE';
       const customText = live ? live.customText : (p?.customText ?? null);
       return {
-        ...u,
+        id: u.id,
+        fullName: u.fullName,
+        username: u.username ?? null,
+        avatarUrl: u.avatarUrl ?? null,
+        bio: u.bio ?? null,
+        branch: u.branch ?? null,
+        university: u.university ?? null,
         presenceStatus: rawStatus === 'INVISIBLE' ? 'OFFLINE' : rawStatus,
         customText: rawStatus === 'INVISIBLE' ? null : customText,
       };
