@@ -162,7 +162,28 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     this.logger.log(
       `Active user registered: ${userObj.fullName} (user:${userObj.sub}) on socket ${client.id}`,
     );
+    const selfPresence = this.buildSelfPresencePayload(entry);
+    client.emit?.('circle:presence:self', selfPresence);
+    client.emit?.('presence:sync', this.getOnlineUserSnapshot());
+    this.emitToUser(userObj.sub, 'circle:presence:self', selfPresence);
     this.broadcastPresence();
+  }
+
+  private buildSelfPresencePayload(entry: {
+    socketIds: Set<string>;
+    user: AuthenticatedUser;
+    status: string;
+    customText: string | null;
+    customEmoji: string | null;
+  }) {
+    return {
+      userId: entry.user.sub,
+      status: entry.status,
+      customText: entry.customText,
+      customEmoji: entry.customEmoji,
+      customStatus: entry.customText,
+      activeSocketCount: entry.socketIds.size,
+    };
   }
 
   private broadcastPresence() {
@@ -211,6 +232,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       if (status) entry.status = status;
       if (customText !== undefined) entry.customText = customText;
       if (customEmoji !== undefined) entry.customEmoji = customEmoji;
+      this.emitToUser(userId, 'circle:presence:self', this.buildSelfPresencePayload(entry));
       this.broadcastPresence();
     }
   }
@@ -237,6 +259,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       entry.status = updated.status;
       entry.customText = updated.customText;
       entry.customEmoji = updated.customEmoji;
+      this.emitToUser(user.sub, 'circle:presence:self', this.buildSelfPresencePayload(entry));
     }
     this.broadcastPresence();
     return { success: true, presence: updated };
@@ -250,7 +273,25 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       client.disconnect(true);
       return { error: 'Unauthorized' };
     }
-    return { status: 'registered', userId: user.sub };
+    const existing = this.onlineUsers.get(user.sub);
+    if (!existing || !existing.socketIds.has(client.id)) {
+      return this.registerUser(client, user).then(() => {
+        const entry = this.onlineUsers.get(user.sub);
+        return {
+          status: 'registered',
+          userId: user.sub,
+          presence: entry ? this.buildSelfPresencePayload(entry) : null,
+        };
+      });
+    }
+    const selfPresence = this.buildSelfPresencePayload(existing);
+    client.emit?.('circle:presence:self', selfPresence);
+    client.emit?.('presence:sync', this.getOnlineUserSnapshot());
+    return {
+      status: 'registered',
+      userId: user.sub,
+      presence: selfPresence,
+    };
   }
 
   @SubscribeMessage('joinChannel')
@@ -328,8 +369,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   }
 
   emitToUser(userId: string, event: string, payload: unknown): void {
-    if (!this.server || !userId) return;
-    this.server.to(`user:${userId}`).emit(event, payload);
+    if (!this.server?.to || !userId) return;
+    this.server.to(`user:${userId}`)?.emit?.(event, payload);
   }
 
   @SubscribeMessage('sendMessage')

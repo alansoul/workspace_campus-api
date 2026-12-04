@@ -378,4 +378,97 @@ describe('Northstar Circle Phase 1 — Foundation', () => {
       );
     });
   });
+
+  describe('Live Presence Self Sync & Directory Overlay', () => {
+    it('emits circle:presence:self on connect and returns live presence on user:register even when DB was OFFLINE', async () => {
+      const chatServiceMock = {
+        getPresence: vi.fn().mockResolvedValue({
+          userId: 'user-99',
+          status: 'OFFLINE',
+          customText: null,
+          customEmoji: null,
+          activeSocketCount: 0,
+        }),
+        updatePresence: vi.fn().mockImplementation(async (_uid, status, _ct, _ce, count) => ({
+          userId: 'user-99',
+          status: status || 'ONLINE',
+          customText: null,
+          customEmoji: null,
+          activeSocketCount: count ?? 1,
+          lastSeenAt: new Date(),
+        })),
+        touchOfflinePresence: vi.fn().mockResolvedValue(undefined),
+      };
+      const jwtMock = {
+        verifyAsync: vi.fn().mockResolvedValue({
+          sub: 'user-99',
+          email: 'rohan@iiitnr.edu.in',
+          role: 'STUDENT',
+          universityId: 'uni-1',
+          fullName: 'Rohan Singh',
+        }),
+      };
+
+      const gateway = new ChatGateway(jwtMock as any, chatServiceMock as any);
+      gateway.server = {
+        emit: vi.fn(),
+        to: vi.fn().mockReturnValue({ emit: vi.fn() }),
+      } as any;
+
+      const sock = {
+        id: 'win-sock-1',
+        handshake: { headers: {}, auth: { token: 'valid-jwt' } },
+        data: {},
+        join: vi.fn(),
+        emit: vi.fn(),
+        disconnect: vi.fn(),
+      } as any;
+
+      await gateway.handleConnection(sock);
+      expect(sock.emit).toHaveBeenCalledWith(
+        'circle:presence:self',
+        expect.objectContaining({ userId: 'user-99', status: 'ONLINE', activeSocketCount: 1 }),
+      );
+
+      const ack = await gateway.handleExplicitRegister(sock);
+      expect(ack).toEqual(
+        expect.objectContaining({
+          status: 'registered',
+          userId: 'user-99',
+          presence: expect.objectContaining({ status: 'ONLINE' }),
+        }),
+      );
+    });
+
+    it('overlays live ChatGateway status over stale DB OFFLINE in getDirectory', async () => {
+      const prismaMock = {
+        user: {
+          findMany: vi.fn().mockResolvedValue([
+            { id: 'peer-1', fullName: 'Active Peer', username: 'active', email: 'a@iiitnr.edu.in' },
+            { id: 'peer-2', fullName: 'Hidden Peer', username: 'hidden', email: 'h@iiitnr.edu.in' },
+          ]),
+        },
+        userPresence: {
+          findMany: vi.fn().mockResolvedValue([
+            { userId: 'peer-1', status: 'OFFLINE', customText: null, customEmoji: null },
+            { userId: 'peer-2', status: 'ONLINE', customText: 'Secret', customEmoji: null },
+          ]),
+        },
+      };
+      const gatewayMock = {
+        getLiveStatusForUser: vi.fn((uid: string) => {
+          if (uid === 'peer-1') return { status: 'FOCUS', customText: 'Deep Work', customEmoji: null, activeSocketCount: 1 };
+          if (uid === 'peer-2') return { status: 'INVISIBLE', customText: 'Hidden', customEmoji: null, activeSocketCount: 1 };
+          return null;
+        }),
+      };
+
+      const circleService = new CircleService(prismaMock as any, {} as any, gatewayMock as any);
+      const directory = await circleService.searchUsers('viewer-1');
+      expect(directory[0].presenceStatus).toBe('FOCUS');
+      expect(directory[0].customText).toBe('Deep Work');
+      expect(directory[1].presenceStatus).toBe('OFFLINE');
+      expect(directory[1].customText).toBeNull();
+    });
+  });
 });

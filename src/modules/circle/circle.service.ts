@@ -917,11 +917,13 @@ export class CircleService {
 
     return users.map((u: any) => {
       const p = presenceByUser.get(u.id);
-      const rawStatus = p?.status ?? 'OFFLINE';
+      const live = this.chatGateway.getLiveStatusForUser?.(u.id);
+      const rawStatus = live?.status ?? p?.status ?? 'OFFLINE';
+      const customText = live ? live.customText : (p?.customText ?? null);
       return {
         ...u,
         presenceStatus: rawStatus === 'INVISIBLE' ? 'OFFLINE' : rawStatus,
-        customText: rawStatus === 'INVISIBLE' ? null : (p?.customText ?? null),
+        customText: rawStatus === 'INVISIBLE' ? null : customText,
       };
     });
   }
