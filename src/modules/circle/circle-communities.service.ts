@@ -139,6 +139,88 @@ export class CircleCommunitiesService {
     return { community, member, allRoles, resolution };
   }
 
+  private async computeChannelUnreadCounts(
+    userId: string,
+    channelIds: string[],
+  ): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    if (!channelIds.length) return counts;
+
+    const receiptRepo = (this.prisma as any).messageReadReceipt;
+    const msgRepo = (this.prisma as any).chatMessage;
+    if (!msgRepo?.findMany) return counts;
+
+    const latestReadByChannel = new Map<string, number>();
+    if (receiptRepo?.findMany) {
+      const receipts = await receiptRepo.findMany({
+        where: { userId, channelId: { in: channelIds } },
+        orderBy: { readAt: 'desc' },
+        select: { channelId: true, readAt: true },
+      });
+      for (const r of receipts || []) {
+        if (!latestReadByChannel.has(r.channelId) && r.readAt) {
+          latestReadByChannel.set(r.channelId, new Date(r.readAt).getTime());
+        }
+      }
+    }
+
+    const recentMessages = await msgRepo.findMany({
+      where: {
+        channelId: { in: channelIds },
+        threadId: null,
+        isDeleted: false,
+        senderId: { not: userId },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 500,
+      select: { channelId: true, createdAt: true },
+    });
+
+    for (const msg of recentMessages || []) {
+      const readMs = latestReadByChannel.get(msg.channelId) ?? 0;
+      const createdMs = msg.createdAt ? new Date(msg.createdAt).getTime() : 0;
+      if (createdMs > readMs) {
+        const next = (counts.get(msg.channelId) ?? 0) + 1;
+        counts.set(msg.channelId, Math.min(next, 99));
+      }
+    }
+    return counts;
+  }
+
+  private async computeActiveVoiceParticipants(
+    channelIds: string[],
+  ): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    const sessionRepo = (this.prisma as any).callSession;
+    if (!channelIds.length || !sessionRepo?.findMany) return counts;
+
+    const activeSessions = await sessionRepo.findMany({
+      where: {
+        channelId: { in: channelIds },
+        status: 'ACTIVE',
+      },
+      include: {
+        participants: {
+          where: { leftAt: null },
+          select: { userId: true },
+        },
+      },
+    });
+
+    for (const session of activeSessions || []) {
+      const activeCount = Array.isArray(session.participants)
+        ? session.participants.length
+        : 0;
+      if (activeCount > 0) {
+        counts.set(
+          session.channelId,
+          (counts.get(session.channelId) ?? 0) + activeCount,
+        );
+      }
+    }
+    return counts;
+  }
+
   async listCommunities(user: AuthenticatedUser) {
     const communityRepo = (this.prisma as any).community;
     if (!communityRepo?.findMany) return [];
@@ -157,27 +239,59 @@ export class CircleCommunitiesService {
       },
       include: {
         members: { where: { userId: user.sub } },
+        channels: {
+          where: { isArchived: false },
+          select: { id: true },
+        },
         _count: { select: { members: true, channels: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
 
-    return rows.map((c: any) => ({
-      id: c.id,
-      name: c.name,
-      slug: c.slug,
-      description: c.description,
-      iconUrl: c.iconUrl ?? null,
-      visibility: c.visibility,
-      universityId: c.universityId ?? null,
-      ownerId: c.ownerId,
-      isMember:
+    const memberChannelIds = rows
+      .filter(
+        (c: any) =>
+          c.ownerId === user.sub ||
+          (Array.isArray(c.members) && c.members.length > 0),
+      )
+      .flatMap((c: any) =>
+        Array.isArray(c.channels) ? c.channels.map((ch: { id: string }) => ch.id) : [],
+      );
+
+    const unreadByChannel = await this.computeChannelUnreadCounts(
+      user.sub,
+      memberChannelIds,
+    );
+
+    return rows.map((c: any) => {
+      const isMember =
         c.ownerId === user.sub ||
-        (Array.isArray(c.members) && c.members.length > 0),
-      memberCount: c._count?.members ?? 0,
-      channelCount: c._count?.channels ?? 0,
-      createdAt: c.createdAt,
-    }));
+        (Array.isArray(c.members) && c.members.length > 0);
+      const unreadCount =
+        isMember && Array.isArray(c.channels)
+          ? c.channels.reduce(
+              (sum: number, ch: { id: string }) =>
+                sum + (unreadByChannel.get(ch.id) ?? 0),
+              0,
+            )
+          : 0;
+
+      return {
+        id: c.id,
+        name: c.name,
+        slug: c.slug,
+        description: c.description,
+        iconUrl: c.iconUrl ?? null,
+        visibility: c.visibility,
+        universityId: c.universityId ?? null,
+        ownerId: c.ownerId,
+        isMember,
+        memberCount: c._count?.members ?? 0,
+        channelCount: c._count?.channels ?? 0,
+        unreadCount: Math.min(unreadCount, 99),
+        createdAt: c.createdAt,
+      };
+    });
   }
 
   async createCommunity(user: AuthenticatedUser, dto: CreateCommunityDto) {
@@ -417,6 +531,20 @@ export class CircleCommunitiesService {
       })
       .filter(Boolean);
 
+    const visibleChannelIds = visibleChannels.map((ch: any) => ch.id);
+    const [unreadByChannel, voiceCountByChannel] = await Promise.all([
+      isMember
+        ? this.computeChannelUnreadCounts(user.sub, visibleChannelIds)
+        : Promise.resolve(new Map<string, number>()),
+      this.computeActiveVoiceParticipants(visibleChannelIds),
+    ]);
+
+    const enrichedChannels = visibleChannels.map((ch: any) => ({
+      ...ch,
+      unreadCount: unreadByChannel.get(ch.id) ?? 0,
+      activeVoiceCount: voiceCountByChannel.get(ch.id) ?? 0,
+    }));
+
     // Hydrate member user names cleanly
     const memberIds = (community.members || []).map((m: any) => m.userId);
     const users =
@@ -427,9 +555,34 @@ export class CircleCommunitiesService {
           })
         : [];
     const userById = new Map<string, any>(users.map((u: any) => [u.id, u]));
+    const roleById = new Map<string, any>(allRoles.map((r: any) => [r.id, r]));
 
     const members = (community.members || []).map((m: any) => {
       const u = userById.get(m.userId);
+      const memberRoleIds: string[] = Array.isArray(m.roleAssignments)
+        ? m.roleAssignments.map((r: { roleId: string }) => r.roleId)
+        : [];
+      const assignedBadges = memberRoleIds
+        .map((rid) => roleById.get(rid))
+        .filter((r) => r && !r.isDefault)
+        .sort((a, b) => (b.position ?? 0) - (a.position ?? 0))
+        .map((r) => ({
+          id: r.id,
+          name: r.name,
+          color: r.color || '#64748B',
+          position: r.position ?? 0,
+        }));
+
+      const primaryRole =
+        m.userId === community.ownerId
+          ? {
+              id: 'owner',
+              name: 'Owner',
+              color: '#D97706',
+              position: 999,
+            }
+          : assignedBadges[0] || null;
+
       return {
         id: m.id,
         userId: m.userId,
@@ -440,11 +593,19 @@ export class CircleCommunitiesService {
         displayName: m.nickname || u?.fullName || (u?.username ? `@${u.username}` : 'Member'),
         username: u?.username || '',
         avatarUrl: u?.avatarUrl || null,
-        roleIds: Array.isArray(m.roleAssignments)
-          ? m.roleAssignments.map((r: { roleId: string }) => r.roleId)
-          : [],
+        roleIds: memberRoleIds,
+        primaryRole,
+        roleBadges: assignedBadges,
       };
     });
+
+    const totalUnreadCount = Math.min(
+      enrichedChannels.reduce(
+        (sum: number, ch: { unreadCount?: number }) => sum + (ch.unreadCount ?? 0),
+        0,
+      ),
+      99,
+    );
 
     return {
       id: community.id,
@@ -456,12 +617,48 @@ export class CircleCommunitiesService {
       universityId: community.universityId,
       ownerId: community.ownerId,
       isMember,
+      memberCount: members.length,
+      channelCount: enrichedChannels.length,
+      unreadCount: totalUnreadCount,
       myPermissions: communityResolution,
       categories: community.categories || [],
       roles: allRoles,
-      channels: visibleChannels,
+      channels: enrichedChannels,
       members,
     };
+  }
+
+  async markCommunityRead(userId: string, communityId: string) {
+    const channelRepo = (this.prisma as any).channel;
+    const msgRepo = (this.prisma as any).chatMessage;
+    const receiptRepo = (this.prisma as any).messageReadReceipt;
+    if (!channelRepo?.findMany || !msgRepo?.findFirst || !receiptRepo?.upsert) {
+      return { markedChannels: 0 };
+    }
+
+    const channels = await channelRepo.findMany({
+      where: { communityId, isArchived: false },
+      select: { id: true },
+    });
+    const now = new Date();
+    let markedChannels = 0;
+
+    for (const ch of channels || []) {
+      const latest = await msgRepo.findFirst({
+        where: { channelId: ch.id, threadId: null, isDeleted: false },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true },
+      });
+      if (!latest?.id) continue;
+      await receiptRepo.upsert({
+        where: { messageId_userId: { messageId: latest.id, userId } },
+        create: { channelId: ch.id, messageId: latest.id, userId, readAt: now },
+        update: { readAt: now },
+      });
+      markedChannels += 1;
+    }
+
+    return { markedChannels, readAt: now };
   }
 
   async joinCommunity(user: AuthenticatedUser, communityId: string) {
