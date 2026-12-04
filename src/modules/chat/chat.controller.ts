@@ -19,6 +19,7 @@ import multer from 'multer';
 import { basename, extname, resolve, sep } from 'path';
 import { existsSync, mkdirSync } from 'fs';
 import type { Response } from 'express';
+import { Throttle } from '@nestjs/throttler';
 import { AccessToken } from 'livekit-server-sdk';
 import { ChatService } from './chat.service.js';
 import { JwtAuthGuard } from '../iam/guards/jwt-auth.guard.js';
@@ -38,9 +39,15 @@ const ALLOWED_EXTENSIONS = new Set([
   '.png',
   '.webp',
   '.gif',
+  '.heic',
+  '.heif',
   '.pdf',
   '.mp4',
   '.webm',
+  '.m4a',
+  '.mp3',
+  '.wav',
+  '.ogg',
   '.txt',
   '.doc',
   '.docx',
@@ -52,12 +59,21 @@ const ALLOWED_EXTENSIONS = new Set([
 
 const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
+  'image/jpg',
   'image/png',
   'image/webp',
   'image/gif',
+  'image/heic',
+  'image/heif',
   'application/pdf',
   'video/mp4',
   'video/webm',
+  'audio/webm',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/wav',
+  'audio/aac',
   'text/plain',
   'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -263,6 +279,7 @@ export class ChatController {
    * 📥 SERVE UPLOADED MEDIA FILES (Authenticated + Path Traversal Protected)
    */
   @Get('files/:filename')
+  @Throttle({ default: { limit: 120, ttl: 60000 } })
   @UseGuards(JwtAuthGuard)
   async getFile(
     @Param('filename') filename: string,
@@ -284,11 +301,12 @@ export class ChatController {
     }
 
     const ext = extname(safeName).toLowerCase();
-    const isSafeInline = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.pdf', '.mp4', '.webm'].includes(ext);
+    const isSafeInline = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic', '.heif', '.pdf', '.mp4', '.webm', '.m4a', '.mp3', '.wav', '.ogg'].includes(ext);
 
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Security-Policy', 'sandbox');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
     if (!isSafeInline) {
       res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
     }
