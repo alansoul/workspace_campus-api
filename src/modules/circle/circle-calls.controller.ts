@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   Patch,
@@ -13,7 +14,9 @@ import type { AuthenticatedUser } from '../iam/guards/jwt-auth.guard.js';
 import { JwtAuthGuard } from '../iam/guards/jwt-auth.guard.js';
 import { CircleCallsService } from './circle-calls.service.js';
 import {
+  CallHistoryQueryDto,
   CallTokenQueryDto,
+  CreateCallLinkDto,
   LeaveCallDto,
   StartCallDto,
   TransferCallDto,
@@ -28,6 +31,40 @@ export class CircleCallsController {
   @Get('active')
   listActiveCalls(@CurrentUser() user: AuthenticatedUser) {
     return this.callsService.listActiveCalls(user.sub);
+  }
+
+  @Get('history')
+  listCallHistory(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query() query: CallHistoryQueryDto,
+  ) {
+    return this.callsService.listCallHistory(user.sub, query.filter ?? 'all');
+  }
+
+  @Get('links')
+  listCallLinks(@CurrentUser() user: AuthenticatedUser) {
+    return this.callsService.listCallLinks(user.sub);
+  }
+
+  @Post('links')
+  createCallLink(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: CreateCallLinkDto,
+  ) {
+    return this.callsService.createCallLink(user, body);
+  }
+
+  @Get('links/:code')
+  resolveCallLink(@Param('code') code: string) {
+    return this.callsService.resolveCallLink(code);
+  }
+
+  @Delete('links/:id')
+  revokeCallLink(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') linkId: string,
+  ) {
+    return this.callsService.revokeCallLink(user.sub, linkId);
   }
 
   @Post('start')
