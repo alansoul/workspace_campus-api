@@ -193,12 +193,19 @@ export class CircleService {
       targetPreferences.lastSeenVisibility === 'EVERYONE' ||
       (targetPreferences.lastSeenVisibility === 'CONTACTS' && sharedContact);
 
+    const canSeeProfilePhoto =
+      isSelf ||
+      (targetPreferences.profilePhotoVisibility ?? 'EVERYONE') === 'EVERYONE' ||
+      ((targetPreferences.profilePhotoVisibility ?? 'EVERYONE') === 'CONTACTS' &&
+        sharedContact);
+
     const livePresence = this.chatGateway.getLiveStatusForUser?.(targetUserId);
     const rawStatus = livePresence?.status ?? targetPresence.status;
     const maskedStatus = rawStatus === 'INVISIBLE' && !isSelf ? 'OFFLINE' : rawStatus;
 
     return {
       ...user,
+      avatarUrl: canSeeProfilePhoto ? user.avatarUrl : null,
       isBlocked: false,
       blockedByMe: false,
       canDirectMessage: true,
@@ -212,10 +219,28 @@ export class CircleService {
   }
 
   async updateProfile(userId: string, dto: UpdateCircleProfileDto) {
-    const userUpdates: Record<string, string> = {};
+    const userUpdates: Record<string, string | null> = {};
     if (dto.fullName !== undefined) userUpdates.fullName = dto.fullName.trim();
     if (dto.bio !== undefined) userUpdates.bio = dto.bio.trim();
-    if (dto.avatarUrl !== undefined) userUpdates.avatarUrl = dto.avatarUrl.trim();
+    if (dto.avatarUrl !== undefined) {
+      const cleaned = dto.avatarUrl.trim();
+      if (!cleaned) {
+        userUpdates.avatarUrl = null;
+      } else {
+        const isSafeUrl =
+          cleaned.startsWith('https://') ||
+          cleaned.startsWith('http://') ||
+          cleaned.startsWith('/chat/files/') ||
+          cleaned.startsWith('/api/chat/files/') ||
+          cleaned.startsWith('data:image/png;base64,') ||
+          cleaned.startsWith('data:image/jpeg;base64,') ||
+          cleaned.startsWith('data:image/webp;base64,');
+        if (!isSafeUrl) {
+          throw new BadRequestException('Invalid profile photo URL.');
+        }
+        userUpdates.avatarUrl = cleaned;
+      }
+    }
 
     if (Object.keys(userUpdates).length > 0) {
       await (this.prisma as any).user.update({
@@ -253,6 +278,12 @@ export class CircleService {
     }
     if (dto.onlineStatusVisibility !== undefined) {
       updatePayload.onlineStatusVisibility = dto.onlineStatusVisibility;
+    }
+    if (dto.profilePhotoVisibility !== undefined) {
+      updatePayload.profilePhotoVisibility = dto.profilePhotoVisibility;
+    }
+    if (dto.statusVisibility !== undefined) {
+      updatePayload.statusVisibility = dto.statusVisibility;
     }
     if (dto.readReceiptsEnabled !== undefined) {
       updatePayload.readReceiptsEnabled = dto.readReceiptsEnabled;

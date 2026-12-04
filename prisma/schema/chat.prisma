@@ -117,6 +117,8 @@ model CirclePreference {
   userId                     String   @unique
   lastSeenVisibility         String   @default("EVERYONE") // EVERYONE | CONTACTS | NOBODY
   onlineStatusVisibility     String   @default("EVERYONE") // EVERYONE | CONTACTS | NOBODY
+  profilePhotoVisibility     String   @default("EVERYONE") // EVERYONE | CONTACTS | NOBODY
+  statusVisibility           String   @default("EVERYONE") // EVERYONE | CONTACTS | NOBODY
   readReceiptsEnabled        Boolean  @default(true)
   typingIndicatorsEnabled    Boolean  @default(true)
   allowDmFromNonCampus       Boolean  @default(true)
@@ -499,4 +501,65 @@ model CircleSticker {
   @@index([ownerId, createdAt])
   @@schema("chat")
   @@map("circle_stickers")
+}
+
+model CallLink {
+  id           String    @id @default(uuid())
+  code         String    @unique @db.VarChar(32)
+  channelId    String?
+  createdById  String
+  title        String    @db.VarChar(140)
+  isVideo      Boolean   @default(true)
+  scheduledFor DateTime?
+  expiresAt    DateTime?
+  isRevoked    Boolean   @default(false)
+  createdAt    DateTime  @default(now())
+
+  @@index([createdById, createdAt])
+  @@index([channelId, scheduledFor])
+  @@schema("chat")
+  @@map("call_links")
+}
+
+model CircleStatusUpdate {
+  id          String             @id @default(uuid())
+  userId      String
+  mediaType   String             @default("TEXT") // TEXT | IMAGE | VIDEO
+  textContent String?            @db.VarChar(500)
+  mediaUrl    String?            @db.Text
+  bgColor     String             @default("#008069") @db.VarChar(24)
+  privacy     String             @default("EVERYONE") // EVERYONE | CONTACTS | ONLY_ME
+  expiresAt   DateTime
+  createdAt   DateTime           @default(now())
+  views       CircleStatusView[]
+
+  @@index([userId, expiresAt])
+  @@index([expiresAt, createdAt])
+  @@schema("chat")
+  @@map("circle_status_updates")
+}
+
+model CircleStatusView {
+  id       String             @id @default(uuid())
+  statusId String
+  status   CircleStatusUpdate @relation(fields: [statusId], references: [id], onDelete: Cascade)
+  viewerId String
+  viewedAt DateTime           @default(now())
+
+  @@unique([statusId, viewerId])
+  @@index([viewerId, viewedAt])
+  @@schema("chat")
+  @@map("circle_status_views")
+}
+
+model CircleStatusMute {
+  id          String   @id @default(uuid())
+  userId      String
+  mutedUserId String
+  createdAt   DateTime @default(now())
+
+  @@unique([userId, mutedUserId])
+  @@index([userId])
+  @@schema("chat")
+  @@map("circle_status_mutes")
 }

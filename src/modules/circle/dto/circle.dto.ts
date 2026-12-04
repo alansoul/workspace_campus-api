@@ -47,7 +47,7 @@ export class UpdateCircleProfileDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(500)
+  @MaxLength(2000)
   avatarUrl?: string;
 
   @IsOptional()
@@ -76,6 +76,16 @@ export class UpdateCirclePreferencesDto {
   @IsString()
   @IsIn(VISIBILITY_OPTIONS)
   onlineStatusVisibility?: (typeof VISIBILITY_OPTIONS)[number];
+
+  @IsOptional()
+  @IsString()
+  @IsIn(VISIBILITY_OPTIONS)
+  profilePhotoVisibility?: (typeof VISIBILITY_OPTIONS)[number];
+
+  @IsOptional()
+  @IsString()
+  @IsIn(VISIBILITY_OPTIONS)
+  statusVisibility?: (typeof VISIBILITY_OPTIONS)[number];
 
   @IsOptional()
   @IsBoolean()
@@ -707,4 +717,63 @@ export class UpdateForumPostDto {
   @IsOptional()
   @IsBoolean()
   isLocked?: boolean;
+}
+
+export const CALL_HISTORY_FILTERS = ['all', 'missed', 'incoming', 'outgoing'] as const;
+export const STATUS_MEDIA_TYPES = ['TEXT', 'IMAGE', 'VIDEO'] as const;
+export const STATUS_PRIVACY_OPTIONS = ['EVERYONE', 'CONTACTS', 'ONLY_ME'] as const;
+
+export class CallHistoryQueryDto {
+  @IsOptional()
+  @IsString()
+  @IsIn(CALL_HISTORY_FILTERS)
+  filter?: (typeof CALL_HISTORY_FILTERS)[number];
+}
+
+export class CreateCallLinkDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(140)
+  title!: string;
+
+  @IsOptional()
+  @IsBoolean()
+  isVideo?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  channelId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  scheduledFor?: string;
+}
+
+export class CreateCircleStatusDto {
+  @IsOptional()
+  @IsString()
+  @IsIn(STATUS_MEDIA_TYPES)
+  mediaType?: (typeof STATUS_MEDIA_TYPES)[number];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  textContent?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  mediaUrl?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(24)
+  bgColor?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(STATUS_PRIVACY_OPTIONS)
+  privacy?: (typeof STATUS_PRIVACY_OPTIONS)[number];
 }

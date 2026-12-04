@@ -12,6 +12,7 @@ import { ChatService } from '../chat/chat.service.js';
 import {
   CallNetworkProfile,
   CallTokenQueryDto,
+  CreateCallLinkDto,
   LeaveCallDto,
   StartCallDto,
   TransferCallDto,
@@ -537,5 +538,243 @@ export class CircleCallsService {
       endedSession,
       remainingParticipants: remainingCount,
     };
+  }
+
+  async listCallHistory(
+    userId: string,
+    filter: 'all' | 'missed' | 'incoming' | 'outgoing' = 'all',
+  ) {
+    const sessionRepo = (this.prisma as any).callSession;
+    const channelRepo = (this.prisma as any).channel;
+    const userRepo = (this.prisma as any).user;
+    if (!sessionRepo?.findMany) return [];
+
+    // Find channels this user belongs to so we can also detect missed incoming calls
+    const memberChannels = channelRepo?.findMany
+      ? await channelRepo.findMany({
+          where: {
+            OR: [
+              { createdById: userId },
+              { members: { some: { userId } } },
+            ],
+          },
+          select: {
+            id: true,
+            name: true,
+            isDirect: true,
+            members: { select: { userId: true } },
+          },
+        })
+      : [];
+    const channelIds = memberChannels.map((c: any) => c.id);
+    const channelById = new Map<string, any>(
+      memberChannels.map((c: any) => [c.id, c]),
+    );
+
+    const sessions = await sessionRepo.findMany({
+      where: {
+        OR: [
+          { initiatedById: userId },
+          { participants: { some: { userId } } },
+          ...(channelIds.length > 0 ? [{ channelId: { in: channelIds } }] : []),
+        ],
+      },
+      include: { participants: true },
+      orderBy: { startedAt: 'desc' },
+      take: 60,
+    });
+
+    const userIdsToResolve = new Set<string>();
+    for (const s of sessions || []) {
+      if (s.initiatedById) userIdsToResolve.add(s.initiatedById);
+      const ch = channelById.get(s.channelId);
+      if (ch?.isDirect && Array.isArray(ch.members)) {
+        for (const m of ch.members) {
+          if (m.userId !== userId) userIdsToResolve.add(m.userId);
+        }
+      }
+    }
+
+    const users =
+      userIdsToResolve.size > 0 && userRepo?.findMany
+        ? await userRepo.findMany({
+            where: { id: { in: Array.from(userIdsToResolve) } },
+            select: { id: true, fullName: true, username: true, avatarUrl: true },
+          })
+        : [];
+    const userById = new Map<string, any>(users.map((u: any) => [u.id, u]));
+
+    const items = (sessions || []).map((s: any) => {
+      const ch = channelById.get(s.channelId);
+      const isDirect = Boolean(ch?.isDirect || s.mode === 'DIRECT_ONE_TO_ONE');
+      const participants: any[] = Array.isArray(s.participants) ? s.participants : [];
+      const userJoined = participants.some((p) => p.userId === userId);
+      const direction: 'OUTGOING' | 'INCOMING' =
+        s.initiatedById === userId ? 'OUTGOING' : 'INCOMING';
+      const missed = direction === 'INCOMING' && !userJoined && s.status !== 'ACTIVE';
+
+      let title = ch?.name ? `#${ch.name}` : 'Circle Call';
+      let peerAvatarUrl: string | null = null;
+      let peerUsername: string | null = null;
+      let peerUserId: string | null = null;
+
+      if (isDirect) {
+        const peerId =
+          direction === 'INCOMING'
+            ? s.initiatedById
+            : (ch?.members || []).find((m: any) => m.userId !== userId)?.userId ||
+              participants.find((p) => p.userId !== userId)?.userId;
+        const peer = peerId ? userById.get(peerId) : null;
+        if (peer) {
+          title = peer.fullName || (peer.username ? `@${peer.username}` : 'Campus Peer');
+          peerAvatarUrl = peer.avatarUrl || null;
+          peerUsername = peer.username || null;
+          peerUserId = peer.id;
+        }
+      }
+
+      const startMs = s.startedAt ? new Date(s.startedAt).getTime() : 0;
+      const endMs = s.endedAt ? new Date(s.endedAt).getTime() : 0;
+      const durationSec =
+        startMs && endMs && endMs > startMs ? Math.round((endMs - startMs) / 1000) : 0;
+
+      return {
+        id: s.id,
+        channelId: s.channelId,
+        roomName: s.roomName,
+        title,
+        isDirect,
+        isVideo: Boolean(s.isVideo),
+        mode: s.mode,
+        status: s.status,
+        direction,
+        missed,
+        durationSec,
+        participantCount: new Set(participants.map((p) => p.userId)).size,
+        peerUserId,
+        peerUsername,
+        peerAvatarUrl,
+        startedAt: s.startedAt,
+        endedAt: s.endedAt ?? null,
+      };
+    });
+
+    if (filter === 'missed') return items.filter((i: any) => i.missed);
+    if (filter === 'incoming') return items.filter((i: any) => i.direction === 'INCOMING');
+    if (filter === 'outgoing') return items.filter((i: any) => i.direction === 'OUTGOING');
+    return items;
+  }
+
+  private generateCallCode(): string {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let suffix = '';
+    for (let i = 0; i < 6; i++) {
+      suffix += alphabet[Math.floor(Math.random() * alphabet.length)];
+    }
+    return `NS-${suffix}`;
+  }
+
+  async listCallLinks(userId: string) {
+    const repo = (this.prisma as any).callLink;
+    if (!repo?.findMany) return [];
+    const rows = await repo.findMany({
+      where: {
+        createdById: userId,
+        isRevoked: false,
+      },
+      orderBy: [{ scheduledFor: 'asc' }, { createdAt: 'desc' }],
+      take: 30,
+    });
+    return (rows || []).map((row: any) => ({
+      ...row,
+      joinPath: `/chat?callCode=${encodeURIComponent(row.code)}`,
+    }));
+  }
+
+  async createCallLink(user: AuthenticatedUser, dto: CreateCallLinkDto) {
+    const repo = (this.prisma as any).callLink;
+    if (!repo?.create) {
+      throw new BadRequestException('Call links storage is unavailable.');
+    }
+
+    if (dto.channelId) {
+      await this.chatService.assertChannelAccess(dto.channelId, user.sub);
+    }
+
+    let scheduledDate: Date | null = null;
+    if (dto.scheduledFor?.trim()) {
+      const parsed = new Date(dto.scheduledFor.trim());
+      if (Number.isNaN(parsed.getTime())) {
+        throw new BadRequestException('Invalid scheduledFor timestamp.');
+      }
+      scheduledDate = parsed;
+    }
+
+    const code = this.generateCallCode();
+    const created = await repo.create({
+      data: {
+        code,
+        channelId: dto.channelId?.trim() || null,
+        createdById: user.sub,
+        title: dto.title.trim(),
+        isVideo: dto.isVideo ?? true,
+        scheduledFor: scheduledDate,
+        expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
+      },
+    });
+
+    return {
+      ...created,
+      joinPath: `/chat?callCode=${encodeURIComponent(created.code)}`,
+    };
+  }
+
+  async resolveCallLink(code: string) {
+    const repo = (this.prisma as any).callLink;
+    const userRepo = (this.prisma as any).user;
+    if (!repo?.findUnique) {
+      throw new NotFoundException('Call link not found.');
+    }
+    const clean = code.trim().toUpperCase();
+    const link = await repo.findUnique({ where: { code: clean } });
+    if (!link || link.isRevoked) {
+      throw new NotFoundException('Call link is invalid or has been revoked.');
+    }
+    if (link.expiresAt && new Date(link.expiresAt).getTime() < Date.now()) {
+      throw new NotFoundException('Call link has expired.');
+    }
+
+    const creator =
+      link.createdById && userRepo?.findUnique
+        ? await userRepo.findUnique({
+            where: { id: link.createdById },
+            select: { id: true, fullName: true, username: true },
+          })
+        : null;
+
+    return {
+      ...link,
+      creatorName: creator?.fullName || (creator?.username ? `@${creator.username}` : 'Campus Peer'),
+      joinPath: `/chat?callCode=${encodeURIComponent(link.code)}`,
+    };
+  }
+
+  async revokeCallLink(userId: string, linkId: string) {
+    const repo = (this.prisma as any).callLink;
+    if (!repo?.findUnique) {
+      throw new NotFoundException('Call link not found.');
+    }
+    const existing = await repo.findUnique({ where: { id: linkId } });
+    if (!existing) {
+      throw new NotFoundException('Call link not found.');
+    }
+    if (existing.createdById !== userId) {
+      throw new ForbiddenException('You can only revoke your own call links.');
+    }
+    await repo.update({
+      where: { id: linkId },
+      data: { isRevoked: true },
+    });
+    return { revoked: true, id: linkId };
   }
 }
