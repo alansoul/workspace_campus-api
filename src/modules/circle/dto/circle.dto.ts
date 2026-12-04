@@ -1,10 +1,13 @@
 import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
   IsArray,
   IsBoolean,
   IsIn,
   IsInt,
   IsNotEmpty,
+  IsObject,
   IsOptional,
   IsString,
   Max,
@@ -174,11 +177,35 @@ export class SearchCircleQueryDto {
   limit?: number;
 }
 
+export const CIRCLE_MESSAGE_TYPES = [
+  'TEXT',
+  'IMAGE',
+  'VIDEO',
+  'AUDIO',
+  'FILE',
+  'STICKER',
+  'GIF',
+  'LOCATION',
+  'CONTACT',
+  'POLL',
+] as const;
+
+export type CircleMessageType = (typeof CIRCLE_MESSAGE_TYPES)[number];
+
 export class SendCircleMessageDto {
   @IsOptional()
   @IsString()
   @MaxLength(8000)
   content?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(CIRCLE_MESSAGE_TYPES)
+  messageType?: CircleMessageType;
+
+  @IsOptional()
+  @IsObject()
+  metadata?: Record<string, unknown>;
 
   @IsOptional()
   @IsString()
@@ -209,6 +236,65 @@ export class SendCircleMessageDto {
   @IsInt()
   @Min(0)
   fileSize?: number;
+}
+
+export class CreateStickerDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(80)
+  label!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  packName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(16)
+  emoji?: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(350000)
+  imageUrl!: string;
+}
+
+export class CreatePollDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(280)
+  question!: string;
+
+  @IsArray()
+  @ArrayMinSize(2)
+  @ArrayMaxSize(8)
+  @IsString({ each: true })
+  options!: string[];
+
+  @IsOptional()
+  @IsBoolean()
+  allowMultiple?: boolean;
+}
+
+export class VotePollDto {
+  @IsString()
+  @IsNotEmpty()
+  optionId!: string;
+}
+
+export class GifSearchQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  q?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(36)
+  limit?: number;
 }
 
 export class ToggleReactionDto {

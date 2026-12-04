@@ -41,9 +41,10 @@ const ALLOWED_EXTENSIONS = new Set([
   '.gif',
   '.heic',
   '.heif',
-  '.pdf',
-  '.mp4',
-  '.webm',
+    '.pdf',
+    '.mp4',
+    '.mov',
+    '.webm',
   '.m4a',
   '.mp3',
   '.wav',
@@ -67,6 +68,7 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/heif',
   'application/pdf',
   'video/mp4',
+  'video/quicktime',
   'video/webm',
   'audio/webm',
   'audio/ogg',
@@ -257,6 +259,8 @@ export class ChatController {
       fileType = 'IMAGE';
     } else if (file.mimetype.startsWith('video/')) {
       fileType = 'VIDEO';
+    } else if (file.mimetype.startsWith('audio/')) {
+      fileType = 'AUDIO';
     } else if (file.mimetype === 'application/pdf') {
       fileType = 'PDF';
     }
