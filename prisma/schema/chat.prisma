@@ -51,7 +51,7 @@ model ChatMessage {
   senderName      String
   clientMessageId String?
   forwardedFromId String?
-  messageType     String               @default("TEXT") // TEXT | IMAGE | VIDEO | AUDIO | FILE | STICKER | GIF | LOCATION | CONTACT | POLL
+  messageType     String               @default("TEXT") // TEXT | IMAGE | VIDEO | AUDIO | FILE | STICKER | GIF | LOCATION | CONTACT | POLL | PAYMENT_REQUEST | EVENT
   metadataJson    String?              @db.Text
   fileUrl         String?
   fileType        String?              // 'IMAGE' | 'PDF' | 'DOCUMENT' | 'AUDIO' | 'VIDEO'
@@ -70,6 +70,8 @@ model ChatMessage {
   savedBy         SavedMessage[]
   readReceipts    MessageReadReceipt[]
   poll            ChatPoll?
+  paymentRequest  ChatPaymentRequest?
+  eventCard       ChatEventCard?
 
   @@index([senderId, clientMessageId])
   @@index([channelId, createdAt])
@@ -562,4 +564,80 @@ model CircleStatusMute {
   @@index([userId])
   @@schema("chat")
   @@map("circle_status_mutes")
+}
+
+// -----------------------------------------------------------------------------
+// Northstar Circle Phases 6 & 7: In-Chat UPI Payments, Events & Conversation Org
+// -----------------------------------------------------------------------------
+
+model ConversationUserState {
+  id         String   @id @default(uuid())
+  userId     String
+  channelId  String
+  isPinned   Boolean  @default(false)
+  isFavorite Boolean  @default(false)
+  isArchived Boolean  @default(false)
+  isMuted    Boolean  @default(false)
+  chatTheme  String   @default("default") @db.VarChar(32)
+  updatedAt  DateTime @updatedAt
+
+  @@unique([userId, channelId])
+  @@index([userId, isArchived])
+  @@schema("chat")
+  @@map("conversation_user_states")
+}
+
+model ChatPaymentRequest {
+  id               String      @id @default(uuid())
+  channelId        String
+  messageId        String      @unique
+  message          ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  requesterId      String
+  upiId            String      @db.VarChar(120)
+  payeeName        String      @db.VarChar(120)
+  amountPaise      Int
+  currency         String      @default("INR") @db.VarChar(8)
+  note             String?     @db.VarChar(200)
+  escrowContractId String?     @db.VarChar(120)
+  status           String      @default("PENDING") @db.VarChar(24) // PENDING | PAID | CANCELLED
+  paidById         String?
+  paidAt           DateTime?
+  createdAt        DateTime    @default(now())
+
+  @@index([channelId, createdAt])
+  @@schema("chat")
+  @@map("chat_payment_requests")
+}
+
+model ChatEventCard {
+  id          String          @id @default(uuid())
+  channelId   String
+  messageId   String          @unique
+  message     ChatMessage     @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  creatorId   String
+  title       String          @db.VarChar(160)
+  description String?         @db.VarChar(500)
+  location    String?         @db.VarChar(200)
+  startsAt    DateTime
+  endsAt      DateTime?
+  createdAt   DateTime        @default(now())
+  rsvps       ChatEventRsvp[]
+
+  @@index([channelId, startsAt])
+  @@schema("chat")
+  @@map("chat_event_cards")
+}
+
+model ChatEventRsvp {
+  id        String        @id @default(uuid())
+  eventId   String
+  event     ChatEventCard @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  userId    String
+  response  String        @default("GOING") @db.VarChar(16) // GOING | MAYBE | DECLINED
+  updatedAt DateTime      @updatedAt
+
+  @@unique([eventId, userId])
+  @@index([eventId, response])
+  @@schema("chat")
+  @@map("chat_event_rsvps")
 }
