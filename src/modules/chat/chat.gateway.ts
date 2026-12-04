@@ -62,6 +62,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     {
       socketIds: Set<string>;
       user: AuthenticatedUser;
+      avatarUrl: string | null;
       status: string;
       customText: string | null;
       customEmoji: string | null;
@@ -133,12 +134,16 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     client.data.user = userObj;
     let entry = this.onlineUsers.get(userObj.sub);
     if (!entry) {
-      const persisted = await this.chatService.getPresence?.(userObj.sub).catch(() => null);
+      const [persisted, avatarUrl] = await Promise.all([
+        this.chatService.getPresence?.(userObj.sub).catch(() => null),
+        this.chatService.getUserAvatarUrl?.(userObj.sub).catch(() => null),
+      ]);
       const restoredStatus =
         persisted?.status && persisted.status !== 'OFFLINE' ? persisted.status : 'ONLINE';
       entry = {
         socketIds: new Set([client.id]),
         user: userObj,
+        avatarUrl: avatarUrl ?? null,
         status: restoredStatus,
         customText: persisted?.customText ?? null,
         customEmoji: persisted?.customEmoji ?? null,
@@ -197,11 +202,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       .map((entry) => ({
         userId: entry.user.sub,
         name: entry.user.fullName || 'Campus Peer',
+        avatarUrl: entry.avatarUrl ?? null,
         status: entry.status,
         customText: entry.customText,
         customEmoji: entry.customEmoji,
         customStatus: entry.customText,
       }));
+  }
+
+  syncUserAvatarBroadcast(userId: string, avatarUrl: string | null): void {
+    const entry = this.onlineUsers.get(userId);
+    if (entry) {
+      entry.avatarUrl = avatarUrl;
+      this.broadcastPresence();
+    }
   }
 
   getLiveStatusForUser(userId: string): {

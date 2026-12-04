@@ -516,6 +516,75 @@ export class ChatService implements OnModuleInit {
     };
   }
 
+  formatPaymentRequestSummary(row: any) {
+    if (!row) return null;
+    const amountPaise = Number(row.amountPaise || 0);
+    const amountRupees = (amountPaise / 100).toFixed(2);
+    const params = new URLSearchParams({
+      pa: String(row.upiId || ''),
+      pn: String(row.payeeName || 'Northstar Peer'),
+      am: amountRupees,
+      cu: String(row.currency || 'INR'),
+    });
+    if (row.note) {
+      params.set('tn', String(row.note));
+    }
+    return {
+      id: row.id,
+      channelId: row.channelId,
+      messageId: row.messageId,
+      requesterId: row.requesterId,
+      upiId: row.upiId,
+      payeeName: row.payeeName,
+      amountPaise,
+      amountRupees,
+      currency: row.currency || 'INR',
+      note: row.note ?? null,
+      escrowContractId: row.escrowContractId ?? null,
+      status: row.status || 'PENDING',
+      paidById: row.paidById ?? null,
+      paidAt: row.paidAt ?? null,
+      upiUri: `upi://pay?${params.toString()}`,
+      createdAt: row.createdAt,
+    };
+  }
+
+  formatEventCardSummary(row: any, viewerId?: string) {
+    if (!row) return null;
+    const rsvps: Array<{ userId: string; response: string }> = Array.isArray(row.rsvps)
+      ? row.rsvps
+      : [];
+    let goingCount = 0;
+    let maybeCount = 0;
+    let declinedCount = 0;
+    let myResponse: 'GOING' | 'MAYBE' | 'DECLINED' | null = null;
+    for (const r of rsvps) {
+      if (r.response === 'GOING') goingCount += 1;
+      else if (r.response === 'MAYBE') maybeCount += 1;
+      else if (r.response === 'DECLINED') declinedCount += 1;
+      if (viewerId && r.userId === viewerId) {
+        myResponse = r.response as 'GOING' | 'MAYBE' | 'DECLINED';
+      }
+    }
+    return {
+      id: row.id,
+      channelId: row.channelId,
+      messageId: row.messageId,
+      creatorId: row.creatorId,
+      title: row.title,
+      description: row.description ?? null,
+      location: row.location ?? null,
+      startsAt: row.startsAt,
+      endsAt: row.endsAt ?? null,
+      goingCount,
+      maybeCount,
+      declinedCount,
+      totalRsvps: rsvps.length,
+      myResponse,
+      createdAt: row.createdAt,
+    };
+  }
+
   // Creates text, image, PDF, audio, video, sticker, GIF, location, contact, or poll messages
   async createMessage(data: {
     channelId: string;
@@ -600,12 +669,36 @@ export class ChatService implements OnModuleInit {
     const savedRepo = (this.prisma as any).savedMessage;
     const receiptRepo = (this.prisma as any).messageReadReceipt;
     const pollRepo = (this.prisma as any).chatPoll;
+    const paymentRepo = (this.prisma as any).chatPaymentRequest;
+    const eventRepo = (this.prisma as any).chatEventCard;
+    const userRepo = (this.prisma as any).user;
+    const prefRepo = (this.prisma as any).circlePreference;
     const msgRepo = (this.prisma as any).chatMessage;
+    const senderIds = Array.from(
+      new Set(messages.map((m) => m.senderId).filter((id): id is string => Boolean(id))),
+    );
     const pollMessageIds = messages
       .filter((m) => m.messageType === 'POLL' && m.id)
       .map((m) => m.id);
+    const paymentMessageIds = messages
+      .filter((m) => m.messageType === 'PAYMENT_REQUEST' && m.id)
+      .map((m) => m.id);
+    const eventMessageIds = messages
+      .filter((m) => m.messageType === 'EVENT' && m.id)
+      .map((m) => m.id);
 
-    const [reactions, pins, savedRows, receiptRows, parentRows, pollRows] = await Promise.all([
+    const [
+      reactions,
+      pins,
+      savedRows,
+      receiptRows,
+      parentRows,
+      pollRows,
+      paymentRows,
+      eventRows,
+      senderUsers,
+      senderPrefs,
+    ] = await Promise.all([
       reactionRepo?.findMany && messageIds.length > 0
         ? reactionRepo.findMany({ where: { messageId: { in: messageIds } } })
         : [],
@@ -646,6 +739,29 @@ export class ChatService implements OnModuleInit {
               options: { orderBy: { position: 'asc' } },
               votes: true,
             },
+          })
+        : [],
+      paymentRepo?.findMany && paymentMessageIds.length > 0
+        ? paymentRepo.findMany({
+            where: { messageId: { in: paymentMessageIds } },
+          })
+        : [],
+      eventRepo?.findMany && eventMessageIds.length > 0
+        ? eventRepo.findMany({
+            where: { messageId: { in: eventMessageIds } },
+            include: { rsvps: true },
+          })
+        : [],
+      userRepo?.findMany && senderIds.length > 0
+        ? userRepo.findMany({
+            where: { id: { in: senderIds } },
+            select: { id: true, avatarUrl: true },
+          })
+        : [],
+      prefRepo?.findMany && senderIds.length > 0
+        ? prefRepo.findMany({
+            where: { userId: { in: senderIds } },
+            select: { userId: true, profilePhotoVisibility: true },
           })
         : [],
     ]);
@@ -693,21 +809,52 @@ export class ChatService implements OnModuleInit {
     const pollByMessageId = new Map<string, any>(
       (pollRows || []).map((p: any) => [p.messageId, p]),
     );
+    const paymentByMessageId = new Map<string, any>(
+      (paymentRows || []).map((p: any) => [p.messageId, p]),
+    );
+    const eventByMessageId = new Map<string, any>(
+      (eventRows || []).map((e: any) => [e.messageId, e]),
+    );
+    const senderAvatarById = new Map<string, string | null>(
+      (senderUsers || []).map((u: any) => [u.id, u.avatarUrl ?? null]),
+    );
+    const photoVisibilityById = new Map<string, string>(
+      (senderPrefs || []).map((p: any) => [p.userId, p.profilePhotoVisibility ?? 'EVERYONE']),
+    );
 
     return messages.map((msg) => {
       const emojiMap = reactionsMap.get(msg.id);
       const readers = readsMap.get(msg.id);
       const pinnedById = pinByMessageId.get(msg.id) ?? null;
       const pollRow = pollByMessageId.get(msg.id);
+      const paymentRow = paymentByMessageId.get(msg.id);
+      const eventRow = eventByMessageId.get(msg.id);
+      const rawSenderAvatar = msg.senderAvatarUrl ?? senderAvatarById.get(msg.senderId) ?? null;
+      const photoVis = photoVisibilityById.get(msg.senderId) ?? 'EVERYONE';
+      const senderAvatarUrl =
+        !rawSenderAvatar
+          ? null
+          : viewerId && msg.senderId === viewerId
+            ? rawSenderAvatar
+            : photoVis === 'NOBODY'
+              ? null
+              : rawSenderAvatar;
       const metadata =
         msg.metadata && typeof msg.metadata === 'object'
           ? msg.metadata
           : this.parseMessageMetadata(msg.metadataJson);
       return {
         ...msg,
+        senderAvatarUrl,
         messageType: msg.messageType || (msg.fileType ? msg.fileType : 'TEXT'),
         metadata,
         poll: pollRow ? this.formatPollSummary(pollRow, viewerId) : null,
+        paymentRequest: paymentRow
+          ? this.formatPaymentRequestSummary(paymentRow)
+          : null,
+        eventCard: eventRow
+          ? this.formatEventCardSummary(eventRow, viewerId)
+          : null,
         replyTo: msg.replyToId ? (parentMap.get(msg.replyToId) ?? null) : null,
         reactionsSummary: emojiMap ? Array.from(emojiMap.values()) : [],
         isPinned: pinnedById !== null,
@@ -930,6 +1077,51 @@ export class ChatService implements OnModuleInit {
 
     const pendingOwner = this.pendingUploadOwners.get(safeName);
     const chatMessageRepo = (this.prisma as any).chatMessage;
+    const userRepo = (this.prisma as any).user;
+    const statusRepo = (this.prisma as any).circleStatusUpdate;
+
+    // Allow authenticated campus users to view profile photos (DP) and active status media
+    if (userRepo?.findFirst) {
+      const dpOwner = await userRepo.findFirst({
+        where: {
+          OR: [
+            { avatarUrl: { endsWith: `/${safeName}` } },
+            { avatarUrl: { endsWith: safeName } },
+          ],
+        },
+        select: { id: true },
+      });
+      if (dpOwner) {
+        if (dpOwner.id === userId) return;
+        if (!(await this.isBlockedBetween(userId, dpOwner.id))) {
+          return;
+        }
+        throw new ForbiddenException('You do not have access to this profile photo.');
+      }
+    }
+
+    if (statusRepo?.findFirst) {
+      const statusOwner = await statusRepo.findFirst({
+        where: {
+          expiresAt: { gt: new Date() },
+          OR: [
+            { mediaUrl: { endsWith: `/${safeName}` } },
+            { mediaUrl: { endsWith: safeName } },
+          ],
+        },
+        select: { userId: true, privacy: true },
+      });
+      if (statusOwner) {
+        if (statusOwner.userId === userId) return;
+        if (
+          statusOwner.privacy !== 'ONLY_ME' &&
+          !(await this.isBlockedBetween(userId, statusOwner.userId))
+        ) {
+          return;
+        }
+        throw new ForbiddenException('You do not have access to this status media.');
+      }
+    }
 
     if (chatMessageRepo?.findFirst) {
       const linkedMessage = await chatMessageRepo.findFirst({
@@ -953,6 +1145,16 @@ export class ChatService implements OnModuleInit {
     if (pendingOwner && pendingOwner !== userId) {
       throw new ForbiddenException('You do not have access to this file.');
     }
+  }
+
+  async getUserAvatarUrl(userId: string): Promise<string | null> {
+    const userRepo = (this.prisma as any).user;
+    if (!userRepo?.findUnique || !userId) return null;
+    const u = await userRepo.findUnique({
+      where: { id: userId },
+      select: { avatarUrl: true },
+    });
+    return u?.avatarUrl ?? null;
   }
 
   normalizePresenceStatus(rawStatus?: string | null): CirclePresenceStatus {

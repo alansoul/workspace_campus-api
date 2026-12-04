@@ -198,6 +198,8 @@ export const CIRCLE_MESSAGE_TYPES = [
   'LOCATION',
   'CONTACT',
   'POLL',
+  'PAYMENT_REQUEST',
+  'EVENT',
 ] as const;
 
 export type CircleMessageType = (typeof CIRCLE_MESSAGE_TYPES)[number];
@@ -776,4 +778,91 @@ export class CreateCircleStatusDto {
   @IsString()
   @IsIn(STATUS_PRIVACY_OPTIONS)
   privacy?: (typeof STATUS_PRIVACY_OPTIONS)[number];
+}
+
+export const CHAT_THEME_IDS = ['default', 'midnight', 'emerald', 'indigo', 'sunset'] as const;
+export const EVENT_RSVP_RESPONSES = ['GOING', 'MAYBE', 'DECLINED'] as const;
+
+export class CreatePaymentRequestDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  upiId!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  payeeName!: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(100)
+  @Max(50000000)
+  amountPaise!: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  note?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  escrowContractId?: string;
+}
+
+export class CreateChatEventDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(160)
+  title!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  description?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  location?: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(64)
+  startsAt!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  endsAt?: string;
+}
+
+export class RsvpChatEventDto {
+  @IsString()
+  @IsIn(EVENT_RSVP_RESPONSES)
+  response!: (typeof EVENT_RSVP_RESPONSES)[number];
+}
+
+export class UpdateConversationStateDto {
+  @IsOptional()
+  @IsBoolean()
+  isPinned?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isFavorite?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isArchived?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isMuted?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(CHAT_THEME_IDS)
+  chatTheme?: (typeof CHAT_THEME_IDS)[number];
 }

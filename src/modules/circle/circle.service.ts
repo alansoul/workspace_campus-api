@@ -12,6 +12,7 @@ import {
   SendCircleMessageDto,
   UpdateCirclePreferencesDto,
   UpdateCircleProfileDto,
+  UpdateConversationStateDto,
 } from './dto/circle.dto.js';
 
 @Injectable()
@@ -247,6 +248,12 @@ export class CircleService {
         where: { id: userId },
         data: userUpdates,
       });
+      if ('avatarUrl' in userUpdates) {
+        this.chatGateway.syncUserAvatarBroadcast?.(
+          userId,
+          (userUpdates.avatarUrl as string | null) ?? null,
+        );
+      }
     }
 
     if (
@@ -447,8 +454,22 @@ export class CircleService {
     return { unblocked: true, blockedId: targetUserId };
   }
 
+  private defaultConversationState() {
+    return {
+      isPinned: false,
+      isFavorite: false,
+      isArchived: false,
+      isMuted: false,
+      chatTheme: 'default',
+    };
+  }
+
   async listConversations(userId: string) {
-    const [channels, directConversations, blockedRows] = await Promise.all([
+    const stateRepo = (this.prisma as any).conversationUserState;
+    const receiptRepo = (this.prisma as any).messageReadReceipt;
+    const msgRepo = (this.prisma as any).chatMessage;
+
+    const [channels, directConversations, blockedRows, stateRows] = await Promise.all([
       (this.prisma as any).channel.findMany({
         where: {
           isDirect: false,
@@ -476,6 +497,11 @@ export class CircleService {
             select: { blockerId: true, blockedId: true },
           })
         : [],
+      stateRepo?.findMany
+        ? stateRepo.findMany({
+            where: { userId },
+          })
+        : [],
     ]);
 
     const blockedSet = new Set<string>(
@@ -484,38 +510,149 @@ export class CircleService {
       ),
     );
 
-    const formattedChannels = channels.map((ch: any) => ({
-      id: ch.id,
-      name: ch.name,
-      description: ch.description,
-      topic: ch.topic ?? null,
-      type: ch.type ?? 'TEXT',
-      isDirect: false,
-      isPrivate: Boolean(ch.isPrivate),
-      slowModeSeconds: ch.slowModeSeconds ?? 0,
-      memberCount: Array.isArray(ch.members) ? ch.members.length : 0,
-      lastMessage: ch.messages?.[0] ?? null,
-      updatedAt: ch.updatedAt ?? ch.createdAt,
-    }));
+    const stateByChannelId = new Map<string, any>(
+      (stateRows || []).map((s: any) => [s.channelId, s]),
+    );
 
-    const formattedDirects = (directConversations as any[]).map((dm: any) => ({
-      id: dm.id,
-      name: dm.name,
-      description: dm.description,
-      topic: dm.topic ?? null,
-      type: 'DIRECT',
-      isDirect: true,
-      isPrivate: true,
-      slowModeSeconds: dm.slowModeSeconds ?? 0,
-      friend: dm.friend,
-      isBlocked: dm.friend?.id ? blockedSet.has(dm.friend.id) : false,
-      lastMessage: dm.messages?.[0] ?? null,
-      updatedAt: dm.updatedAt ?? dm.createdAt,
-    }));
+    const allChannelIds = [
+      ...channels.map((c: any) => c.id),
+      ...(directConversations as any[]).map((d: any) => d.id),
+    ];
+
+    const unreadByChannel = new Map<string, number>();
+    if (allChannelIds.length > 0 && receiptRepo?.findMany && msgRepo?.findMany) {
+      const [receipts, recentMessages] = await Promise.all([
+        receiptRepo.findMany({
+          where: { userId, channelId: { in: allChannelIds } },
+          select: { channelId: true, readAt: true },
+        }),
+        msgRepo.findMany({
+          where: {
+            channelId: { in: allChannelIds },
+            senderId: { not: userId },
+            isDeleted: false,
+            threadId: null,
+          },
+          select: { channelId: true, createdAt: true },
+          orderBy: { createdAt: 'desc' },
+          take: 400,
+        }),
+      ]);
+
+      const lastReadAtByChannel = new Map<string, number>();
+      for (const rec of receipts || []) {
+        const ts = new Date(rec.readAt).getTime();
+        const prev = lastReadAtByChannel.get(rec.channelId) ?? 0;
+        if (ts > prev) lastReadAtByChannel.set(rec.channelId, ts);
+      }
+
+      for (const m of recentMessages || []) {
+        const lastRead = lastReadAtByChannel.get(m.channelId) ?? 0;
+        if (new Date(m.createdAt).getTime() > lastRead) {
+          unreadByChannel.set(m.channelId, (unreadByChannel.get(m.channelId) ?? 0) + 1);
+        }
+      }
+    }
+
+    const resolveState = (channelId: string) => {
+      const s = stateByChannelId.get(channelId);
+      if (!s) return this.defaultConversationState();
+      return {
+        isPinned: Boolean(s.isPinned),
+        isFavorite: Boolean(s.isFavorite),
+        isArchived: Boolean(s.isArchived),
+        isMuted: Boolean(s.isMuted),
+        chatTheme: s.chatTheme || 'default',
+      };
+    };
+
+    const formattedChannels = channels
+      .map((ch: any) => ({
+        id: ch.id,
+        name: ch.name,
+        description: ch.description,
+        topic: ch.topic ?? null,
+        type: ch.type ?? 'TEXT',
+        isDirect: false,
+        isPrivate: Boolean(ch.isPrivate),
+        slowModeSeconds: ch.slowModeSeconds ?? 0,
+        memberCount: Array.isArray(ch.members) ? ch.members.length : 0,
+        lastMessage: ch.messages?.[0] ?? null,
+        unreadCount: unreadByChannel.get(ch.id) ?? 0,
+        userState: resolveState(ch.id),
+        updatedAt: ch.updatedAt ?? ch.createdAt,
+      }))
+      .sort((a: any, b: any) => Number(b.userState.isPinned) - Number(a.userState.isPinned));
+
+    const formattedDirects = (directConversations as any[])
+      .map((dm: any) => ({
+        id: dm.id,
+        name: dm.name,
+        description: dm.description,
+        topic: dm.topic ?? null,
+        type: 'DIRECT',
+        isDirect: true,
+        isPrivate: true,
+        slowModeSeconds: dm.slowModeSeconds ?? 0,
+        friend: dm.friend,
+        isBlocked: dm.friend?.id ? blockedSet.has(dm.friend.id) : false,
+        lastMessage: dm.messages?.[0] ?? null,
+        unreadCount: unreadByChannel.get(dm.id) ?? 0,
+        userState: resolveState(dm.id),
+        updatedAt: dm.updatedAt ?? dm.createdAt,
+      }))
+      .sort((a: any, b: any) => Number(b.userState.isPinned) - Number(a.userState.isPinned));
 
     return {
       channels: formattedChannels,
       directs: formattedDirects,
+    };
+  }
+
+  async updateConversationState(
+    userId: string,
+    channelId: string,
+    dto: UpdateConversationStateDto,
+  ) {
+    await this.chatService.assertChannelAccess(channelId, userId);
+
+    const repo = (this.prisma as any).conversationUserState;
+    if (!repo?.upsert) {
+      return {
+        channelId,
+        ...this.defaultConversationState(),
+        ...dto,
+      };
+    }
+
+    const updateData: Record<string, unknown> = {};
+    if (dto.isPinned !== undefined) updateData.isPinned = dto.isPinned;
+    if (dto.isFavorite !== undefined) updateData.isFavorite = dto.isFavorite;
+    if (dto.isArchived !== undefined) updateData.isArchived = dto.isArchived;
+    if (dto.isMuted !== undefined) updateData.isMuted = dto.isMuted;
+    if (dto.chatTheme !== undefined) updateData.chatTheme = dto.chatTheme;
+
+    const saved = await repo.upsert({
+      where: { userId_channelId: { userId, channelId } },
+      create: {
+        userId,
+        channelId,
+        isPinned: dto.isPinned ?? false,
+        isFavorite: dto.isFavorite ?? false,
+        isArchived: dto.isArchived ?? false,
+        isMuted: dto.isMuted ?? false,
+        chatTheme: dto.chatTheme ?? 'default',
+      },
+      update: updateData,
+    });
+
+    return {
+      channelId,
+      isPinned: Boolean(saved.isPinned),
+      isFavorite: Boolean(saved.isFavorite),
+      isArchived: Boolean(saved.isArchived),
+      isMuted: Boolean(saved.isMuted),
+      chatTheme: saved.chatTheme || 'default',
     };
   }
 

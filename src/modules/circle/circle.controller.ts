@@ -26,6 +26,7 @@ import {
   ToggleReactionDto,
   UpdateCirclePreferencesDto,
   UpdateCircleProfileDto,
+  UpdateConversationStateDto,
   UpsertDraftDto,
 } from './dto/circle.dto.js';
 
@@ -109,6 +110,15 @@ export class CircleController {
   @Get('conversations')
   listConversations(@CurrentUser() user: AuthenticatedUser) {
     return this.circleService.listConversations(user.sub);
+  }
+
+  @Patch('conversations/:channelId/state')
+  updateConversationState(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId') channelId: string,
+    @Body() body: UpdateConversationStateDto,
+  ) {
+    return this.circleService.updateConversationState(user.sub, channelId, body);
   }
 
   @Get('conversations/:channelId/messages')
