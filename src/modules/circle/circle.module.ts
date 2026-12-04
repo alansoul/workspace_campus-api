@@ -7,6 +7,8 @@ import { CircleCallsService } from './circle-calls.service.js';
 import { CircleCommunitiesController } from './circle-communities.controller.js';
 import { CircleCommunitiesService } from './circle-communities.service.js';
 import { CircleController } from './circle.controller.js';
+import { CircleMediaController } from './circle-media.controller.js';
+import { CircleMediaService } from './circle-media.service.js';
 import { CircleService } from './circle.service.js';
 
 @Module({
@@ -15,13 +17,20 @@ import { CircleService } from './circle.service.js';
     CircleController,
     CircleCallsController,
     CircleCommunitiesController,
+    CircleMediaController,
   ],
   providers: [
     CircleService,
     CircleCallsService,
     CircleCommunitiesService,
+    CircleMediaService,
     PrismaService,
   ],
-  exports: [CircleService, CircleCallsService, CircleCommunitiesService],
+  exports: [
+    CircleService,
+    CircleCallsService,
+    CircleCommunitiesService,
+    CircleMediaService,
+  ],
 })
 export class CircleModule {}

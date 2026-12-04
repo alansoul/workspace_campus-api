@@ -456,12 +456,74 @@ export class ChatService implements OnModuleInit {
     return this.hydrateMessages(rows, userId);
   }
 
-  // Creates text, image, PDF, or document messages with idempotent clientMessageId & slow-mode support
+  private serializeMessageMetadata(metadata?: Record<string, unknown> | null): string | null {
+    if (!metadata || typeof metadata !== 'object') return null;
+    try {
+      const encoded = JSON.stringify(metadata);
+      if (encoded.length > 16384) {
+        throw new BadRequestException('Message metadata exceeds maximum allowed size.');
+      }
+      return encoded;
+    } catch (err) {
+      if (err instanceof BadRequestException) throw err;
+      return null;
+    }
+  }
+
+  private parseMessageMetadata(raw?: string | null): Record<string, unknown> | null {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  formatPollSummary(poll: any, viewerId?: string) {
+    if (!poll) return null;
+    const votes: Array<{ optionId: string; userId: string }> = Array.isArray(poll.votes)
+      ? poll.votes
+      : [];
+    const countByOption = new Map<string, number>();
+    const myVotes = new Set<string>();
+    for (const v of votes) {
+      countByOption.set(v.optionId, (countByOption.get(v.optionId) ?? 0) + 1);
+      if (viewerId && v.userId === viewerId) {
+        myVotes.add(v.optionId);
+      }
+    }
+    const options = [...(poll.options || [])]
+      .sort((a: any, b: any) => (a.position ?? 0) - (b.position ?? 0))
+      .map((opt: any) => ({
+        id: opt.id,
+        text: opt.text,
+        position: opt.position ?? 0,
+        voteCount: countByOption.get(opt.id) ?? 0,
+        votedByMe: myVotes.has(opt.id),
+      }));
+
+    return {
+      id: poll.id,
+      channelId: poll.channelId,
+      messageId: poll.messageId,
+      createdById: poll.createdById,
+      question: poll.question,
+      allowMultiple: Boolean(poll.allowMultiple),
+      isClosed: Boolean(poll.isClosed),
+      totalVotes: votes.length,
+      options,
+    };
+  }
+
+  // Creates text, image, PDF, audio, video, sticker, GIF, location, contact, or poll messages
   async createMessage(data: {
     channelId: string;
     senderId: string;
     senderName: string;
     content: string;
+    messageType?: string;
+    metadata?: Record<string, unknown> | null;
     clientMessageId?: string;
     forwardedFromId?: string;
     replyToId?: string;
@@ -499,12 +561,16 @@ export class ChatService implements OnModuleInit {
       }
     }
 
+    const metadataJson = this.serializeMessageMetadata(data.metadata);
+
     const created = await (this.prisma as any).chatMessage.create({
       data: {
         channelId: data.channelId,
         senderId: data.senderId,
         senderName: data.senderName,
         content: data.content,
+        ...(data.messageType ? { messageType: data.messageType } : {}),
+        ...(metadataJson !== null ? { metadataJson } : {}),
         ...(cleanClientId ? { clientMessageId: cleanClientId } : {}),
         ...(data.forwardedFromId ? { forwardedFromId: data.forwardedFromId } : {}),
         ...(data.replyToId ? { replyToId: data.replyToId } : {}),
@@ -533,9 +599,13 @@ export class ChatService implements OnModuleInit {
     const pinRepo = (this.prisma as any).pinnedMessage;
     const savedRepo = (this.prisma as any).savedMessage;
     const receiptRepo = (this.prisma as any).messageReadReceipt;
+    const pollRepo = (this.prisma as any).chatPoll;
     const msgRepo = (this.prisma as any).chatMessage;
+    const pollMessageIds = messages
+      .filter((m) => m.messageType === 'POLL' && m.id)
+      .map((m) => m.id);
 
-    const [reactions, pins, savedRows, receiptRows, parentRows] = await Promise.all([
+    const [reactions, pins, savedRows, receiptRows, parentRows, pollRows] = await Promise.all([
       reactionRepo?.findMany && messageIds.length > 0
         ? reactionRepo.findMany({ where: { messageId: { in: messageIds } } })
         : [],
@@ -566,6 +636,15 @@ export class ChatService implements OnModuleInit {
               fileType: true,
               fileName: true,
               isDeleted: true,
+            },
+          })
+        : [],
+      pollRepo?.findMany && pollMessageIds.length > 0
+        ? pollRepo.findMany({
+            where: { messageId: { in: pollMessageIds } },
+            include: {
+              options: { orderBy: { position: 'asc' } },
+              votes: true,
             },
           })
         : [],
@@ -611,13 +690,24 @@ export class ChatService implements OnModuleInit {
     }
 
     const parentMap = new Map<string, any>(parentRows.map((p: any) => [p.id, p]));
+    const pollByMessageId = new Map<string, any>(
+      (pollRows || []).map((p: any) => [p.messageId, p]),
+    );
 
     return messages.map((msg) => {
       const emojiMap = reactionsMap.get(msg.id);
       const readers = readsMap.get(msg.id);
       const pinnedById = pinByMessageId.get(msg.id) ?? null;
+      const pollRow = pollByMessageId.get(msg.id);
+      const metadata =
+        msg.metadata && typeof msg.metadata === 'object'
+          ? msg.metadata
+          : this.parseMessageMetadata(msg.metadataJson);
       return {
         ...msg,
+        messageType: msg.messageType || (msg.fileType ? msg.fileType : 'TEXT'),
+        metadata,
+        poll: pollRow ? this.formatPollSummary(pollRow, viewerId) : null,
         replyTo: msg.replyToId ? (parentMap.get(msg.replyToId) ?? null) : null,
         reactionsSummary: emojiMap ? Array.from(emojiMap.values()) : [],
         isPinned: pinnedById !== null,

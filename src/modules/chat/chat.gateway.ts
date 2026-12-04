@@ -398,6 +398,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     payload: {
       channelId: string;
       content: string;
+      messageType?: string;
+      metadata?: Record<string, unknown>;
       clientMessageId?: string;
       forwardedFromId?: string;
       replyToId?: string;
@@ -415,6 +417,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     payload: {
       channelId: string;
       content: string;
+      messageType?: string;
+      metadata?: Record<string, unknown>;
       clientMessageId?: string;
       forwardedFromId?: string;
       replyToId?: string;
@@ -430,7 +434,12 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       return { error: 'Unauthorized' };
     }
 
-    if (!payload.channelId || (!payload.content?.trim() && !payload.fileUrl)) return;
+    if (
+      !payload.channelId ||
+      (!payload.content?.trim() && !payload.fileUrl && !payload.metadata)
+    ) {
+      return;
+    }
 
     const senderName = user.fullName || user.email?.split('@')[0] || 'Campus Peer';
 
@@ -441,6 +450,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         senderId: user.sub,
         senderName,
         content: payload.content?.trim() || '',
+        messageType: payload.messageType,
+        metadata: payload.metadata,
         clientMessageId: payload.clientMessageId,
         forwardedFromId: payload.forwardedFromId,
         replyToId: payload.replyToId,

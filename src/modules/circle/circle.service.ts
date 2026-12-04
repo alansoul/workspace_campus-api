@@ -529,7 +529,7 @@ export class CircleService {
 
   async sendMessage(userId: string, channelId: string, dto: SendCircleMessageDto) {
     const trimmed = dto.content?.trim() || '';
-    if (!trimmed && !dto.fileUrl) {
+    if (!trimmed && !dto.fileUrl && !dto.metadata) {
       throw new BadRequestException('Message content or attachment is required.');
     }
 
@@ -550,6 +550,8 @@ export class CircleService {
       senderId: userId,
       senderName,
       content: trimmed,
+      messageType: dto.messageType,
+      metadata: dto.metadata,
       clientMessageId: dto.clientMessageId,
       replyToId: dto.replyToId,
       fileUrl: dto.fileUrl,

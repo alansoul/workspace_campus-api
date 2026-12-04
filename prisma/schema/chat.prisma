@@ -51,6 +51,8 @@ model ChatMessage {
   senderName      String
   clientMessageId String?
   forwardedFromId String?
+  messageType     String               @default("TEXT") // TEXT | IMAGE | VIDEO | AUDIO | FILE | STICKER | GIF | LOCATION | CONTACT | POLL
+  metadataJson    String?              @db.Text
   fileUrl         String?
   fileType        String?              // 'IMAGE' | 'PDF' | 'DOCUMENT' | 'AUDIO' | 'VIDEO'
   fileName        String?
@@ -67,6 +69,7 @@ model ChatMessage {
   pins            PinnedMessage[]
   savedBy         SavedMessage[]
   readReceipts    MessageReadReceipt[]
+  poll            ChatPoll?
 
   @@index([senderId, clientMessageId])
   @@index([channelId, createdAt])
@@ -434,4 +437,66 @@ model ForumPost {
   @@index([channelId, isPinned, createdAt])
   @@schema("chat")
   @@map("forum_posts")
+}
+
+model ChatPoll {
+  id            String           @id @default(uuid())
+  channelId     String
+  messageId     String           @unique
+  message       ChatMessage      @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  createdById   String
+  question      String           @db.VarChar(280)
+  allowMultiple Boolean          @default(false)
+  isClosed      Boolean          @default(false)
+  expiresAt     DateTime?
+  createdAt     DateTime         @default(now())
+  options       ChatPollOption[]
+  votes         ChatPollVote[]
+
+  @@index([channelId, createdAt])
+  @@schema("chat")
+  @@map("chat_polls")
+}
+
+model ChatPollOption {
+  id       String         @id @default(uuid())
+  pollId   String
+  poll     ChatPoll       @relation(fields: [pollId], references: [id], onDelete: Cascade)
+  text     String         @db.VarChar(120)
+  position Int            @default(0)
+  votes    ChatPollVote[]
+
+  @@index([pollId, position])
+  @@schema("chat")
+  @@map("chat_poll_options")
+}
+
+model ChatPollVote {
+  id        String         @id @default(uuid())
+  pollId    String
+  poll      ChatPoll       @relation(fields: [pollId], references: [id], onDelete: Cascade)
+  optionId  String
+  option    ChatPollOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  userId    String
+  createdAt DateTime       @default(now())
+
+  @@unique([pollId, optionId, userId])
+  @@index([pollId, userId])
+  @@schema("chat")
+  @@map("chat_poll_votes")
+}
+
+model CircleSticker {
+  id        String   @id @default(uuid())
+  ownerId   String
+  packName  String   @default("My Stickers") @db.VarChar(60)
+  label     String   @db.VarChar(80)
+  emoji     String?  @db.VarChar(16)
+  imageUrl  String   @db.Text
+  isPublic  Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([ownerId, createdAt])
+  @@schema("chat")
+  @@map("circle_stickers")
 }
