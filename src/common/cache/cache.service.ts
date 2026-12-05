@@ -1,5 +1,6 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
-import { Redis } from '@upstash/redis';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Redis as UpstashRedis } from '@upstash/redis';
+import { Redis as IoRedis } from 'ioredis';
 
 interface L1Entry<T = unknown> {
   value: T;
@@ -9,6 +10,7 @@ interface L1Entry<T = unknown> {
 const MAX_L1_ENTRIES = 2000;
 
 export interface CacheStats {
+  backend: 'ioredis' | 'upstash' | 'memory';
   redisConfigured: boolean;
   l1Entries: number;
   l1Hits: number;
@@ -18,18 +20,22 @@ export interface CacheStats {
 }
 
 /**
- * Two-tier Cache-Aside service (L1 bounded in-memory LRU + L2 Upstash Redis)
+ * Two-tier Cache-Aside service (L1 bounded in-memory LRU + L2 Redis)
  * with single-flight stampede coalescing.
  *
- * - L1 serves sub-millisecond reads within the current Node process.
- * - L2 (Upstash Redis) shares cached state across horizontal API instances
- *   whenever UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN are configured.
- * - Every Redis error fails open (returns null) so cache issues never break requests.
+ * 12-Factor Zero-Code-Change Transport Selection:
+ *  1. REDIS_URL (self-hosted TCP Redis 7 on University Linux / Docker)
+ *  2. UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN (Upstash Cloud on Render)
+ *  3. L1 in-memory LRU only (local development)
+ *
+ * Every Redis error fails open so cache issues never break requests.
  */
 @Injectable()
-export class CacheService implements OnModuleInit {
+export class CacheService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(CacheService.name);
-  private redis: Redis | null = null;
+  private tcpRedis: IoRedis | null = null;
+  private upstashRedis: UpstashRedis | null = null;
+  private backend: 'ioredis' | 'upstash' | 'memory' = 'memory';
   private readonly l1 = new Map<string, L1Entry>();
   private readonly inflight = new Map<string, Promise<unknown>>();
   private l1Hits = 0;
@@ -37,14 +43,42 @@ export class CacheService implements OnModuleInit {
   private misses = 0;
 
   onModuleInit() {
-    const url = process.env.UPSTASH_REDIS_REST_URL?.trim();
-    const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
-    if (url && token) {
-      this.redis = new Redis({ url, token });
+    const redisUrl = process.env.REDIS_URL?.trim();
+    const upstashUrl = process.env.UPSTASH_REDIS_REST_URL?.trim();
+    const upstashToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+
+    if (redisUrl) {
+      this.tcpRedis = new IoRedis(redisUrl, {
+        maxRetriesPerRequest: 1,
+        enableOfflineQueue: false,
+        connectTimeout: 2500,
+        lazyConnect: true,
+      });
+      this.tcpRedis.on('error', () => {
+        /* fail open; logged on initial connect attempt if needed */
+      });
+      void this.tcpRedis.connect().catch((err: Error) => {
+        this.logger.warn(`TCP Redis initial connect deferred: ${err.message}`);
+      });
+      this.backend = 'ioredis';
+      this.logger.log('Two-tier cache active (L1 LRU + L2 Self-Hosted TCP Redis).');
+    } else if (upstashUrl && upstashToken) {
+      this.upstashRedis = new UpstashRedis({ url: upstashUrl, token: upstashToken });
+      this.backend = 'upstash';
       this.logger.log('Two-tier cache active (L1 LRU + L2 Upstash Redis).');
     } else {
-      this.logger.log('Cache running in L1 in-memory mode (Upstash Redis env not set).');
+      this.backend = 'memory';
+      this.logger.log('Cache running in L1 in-memory mode (no Redis env configured).');
     }
+  }
+
+  async onModuleDestroy() {
+    try {
+      await this.tcpRedis?.quit();
+    } catch {
+      this.tcpRedis?.disconnect();
+    }
+    this.tcpRedis = null;
   }
 
   private setL1<T>(key: string, value: T, ttlSeconds: number): void {
@@ -63,7 +97,6 @@ export class CacheService implements OnModuleInit {
     const local = this.l1.get(key);
     if (local) {
       if (local.expiresAt > now) {
-        // Refresh LRU recency
         this.l1.delete(key);
         this.l1.set(key, local);
         this.l1Hits += 1;
@@ -72,9 +105,21 @@ export class CacheService implements OnModuleInit {
       this.l1.delete(key);
     }
 
-    if (this.redis) {
+    if (this.tcpRedis) {
       try {
-        const remote = await this.redis.get<T>(key);
+        const raw = await this.tcpRedis.get(key);
+        if (raw !== null) {
+          const parsed = JSON.parse(raw) as T;
+          this.l2Hits += 1;
+          this.setL1(key, parsed, 10);
+          return parsed;
+        }
+      } catch {
+        /* fail open */
+      }
+    } else if (this.upstashRedis) {
+      try {
+        const remote = await this.upstashRedis.get<T>(key);
         if (remote !== null && remote !== undefined) {
           this.l2Hits += 1;
           this.setL1(key, remote, 10);
@@ -91,9 +136,17 @@ export class CacheService implements OnModuleInit {
 
   async set<T>(key: string, value: T, ttlSeconds: number): Promise<void> {
     this.setL1(key, value, ttlSeconds);
-    if (this.redis && ttlSeconds > 0) {
+    if (ttlSeconds <= 0) return;
+    const ttl = Math.max(1, Math.round(ttlSeconds));
+    if (this.tcpRedis) {
       try {
-        await this.redis.set(key, value, { ex: Math.max(1, Math.round(ttlSeconds)) });
+        await this.tcpRedis.set(key, JSON.stringify(value), 'EX', ttl);
+      } catch {
+        /* fail open */
+      }
+    } else if (this.upstashRedis) {
+      try {
+        await this.upstashRedis.set(key, value, { ex: ttl });
       } catch {
         /* fail open */
       }
@@ -128,9 +181,15 @@ export class CacheService implements OnModuleInit {
 
   async del(key: string): Promise<void> {
     this.l1.delete(key);
-    if (this.redis) {
+    if (this.tcpRedis) {
       try {
-        await this.redis.del(key);
+        await this.tcpRedis.del(key);
+      } catch {
+        /* fail open */
+      }
+    } else if (this.upstashRedis) {
+      try {
+        await this.upstashRedis.del(key);
       } catch {
         /* fail open */
       }
@@ -150,7 +209,8 @@ export class CacheService implements OnModuleInit {
     const total = this.l1Hits + this.l2Hits + this.misses;
     const hitRatePct = total > 0 ? Math.round(((this.l1Hits + this.l2Hits) / total) * 1000) / 10 : 0;
     return {
-      redisConfigured: this.redis !== null,
+      backend: this.backend,
+      redisConfigured: this.backend !== 'memory',
       l1Entries: this.l1.size,
       l1Hits: this.l1Hits,
       l2Hits: this.l2Hits,

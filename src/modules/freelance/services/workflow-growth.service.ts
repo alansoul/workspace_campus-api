@@ -646,8 +646,31 @@ export class WorkflowGrowthService {
     }
     const skills = (body.skills || []).filter(Boolean);
     const budget = Math.max(500, Number(body.budgetRupees) || 5000);
+    const systemPrompt = `You are Northstar Workflow AI. Mode: ${body.mode}. Budget: INR ${budget}. Skills: ${skills.join(', ') || 'General'}. Request: ${prompt}. Return a crisp, structured, practical result in plain text (max 220 words).`;
 
-    // Optional live Gemini enhancement when GEMINI_API_KEY is configured
+    // 1. Optional Self-Hosted Local Ollama AI (zero third-party cost on university GPU server)
+    const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim().replace(/\/+$/, '');
+    if (ollamaUrl) {
+      try {
+        const model = process.env.OLLAMA_MODEL?.trim() || 'llama3.1:8b';
+        const res = await fetch(`${ollamaUrl}/api/generate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model, prompt: systemPrompt, stream: false }),
+          signal: AbortSignal.timeout(15000),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { response?: string };
+          if (data?.response?.trim()) {
+            return { provider: 'ollama', mode: body.mode, output: data.response.trim() };
+          }
+        }
+      } catch {
+        // Fall through cleanly to Gemini or deterministic structured template
+      }
+    }
+
+    // 2. Optional live Gemini enhancement when GEMINI_API_KEY is configured
     const geminiKey = process.env.GEMINI_API_KEY?.trim();
     if (geminiKey) {
       try {
@@ -661,7 +684,7 @@ export class WorkflowGrowthService {
                 {
                   parts: [
                     {
-                      text: `You are Northstar Workflow AI. Mode: ${body.mode}. Budget: INR ${budget}. Skills: ${skills.join(', ') || 'General'}. Request: ${prompt}. Return a crisp, structured, practical result in plain text (max 220 words).`,
+                      text: systemPrompt,
                     },
                   ],
                 },
