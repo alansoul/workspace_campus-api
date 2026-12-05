@@ -1,14 +1,16 @@
-import { Controller, Get, HttpStatus, Res } from '@nestjs/common';
+import { Controller, Get, HttpStatus, Optional, Res } from '@nestjs/common';
 import { SkipThrottle } from '@nestjs/throttler';
 import type { Response } from 'express';
 import { PrismaService } from '../../prisma.service.js';
 import { MailService } from '../iam/services/mail.service.js';
+import { CloudStorageService } from '../../common/storage/cloud-storage.service.js';
 
 @Controller('health')
 export class HealthController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly mailService: MailService,
+    @Optional() private readonly cloudStorage?: CloudStorageService,
   ) {}
 
   @Get()
@@ -45,6 +47,12 @@ export class HealthController {
         ),
         sentryConfigured: Boolean(process.env.SENTRY_DSN),
         mail,
+        storage: this.cloudStorage?.getStatus() ?? {
+          activeProvider: 'local',
+          persistent: false,
+          r2Configured: false,
+          cloudinaryConfigured: false,
+        },
       },
       memoryMb: {
         rss: Math.round(mem.rss / 1024 / 1024),

@@ -316,8 +316,8 @@ export class FinanceService {
 
         if (!payment) {
           const chatPayRepo = (tx as any).chatPaymentRequest;
-          const chatPayment = chatPayRepo?.findUnique
-            ? await chatPayRepo.findUnique({
+          const chatPayment = chatPayRepo?.findFirst
+            ? await chatPayRepo.findFirst({
                 where: { gatewayOrderId: parsed.providerOrderId },
               })
             : null;

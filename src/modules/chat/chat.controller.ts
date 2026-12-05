@@ -13,6 +13,7 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  Optional,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import multer from 'multer';
@@ -27,6 +28,7 @@ import { CurrentUser } from '../iam/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../iam/guards/jwt-auth.guard.js';
 import { CreateChannelDto, StartDirectChatDto } from './dto/chat.dto.js';
 import { SecurityAuditService } from '../../common/security/security-audit.service.js';
+import { CloudStorageService } from '../../common/storage/cloud-storage.service.js';
 
 const uploadDir = resolve(process.cwd(), 'uploads');
 if (!existsSync(uploadDir)) {
@@ -87,7 +89,10 @@ const ALLOWED_MIME_TYPES = new Set([
 
 @Controller('chat')
 export class ChatController {
-  constructor(private readonly chatService: ChatService) {}
+  constructor(
+    private readonly chatService: ChatService,
+    @Optional() private readonly cloudStorage?: CloudStorageService,
+  ) {}
 
   /**
    * 🎟️ LIVEKIT SFU TOKEN GENERATION
@@ -243,7 +248,7 @@ export class ChatController {
       },
     }),
   )
-  uploadFile(
+  async uploadFile(
     @UploadedFile() file: Express.Multer.File,
     @CurrentUser() user?: AuthenticatedUser,
   ) {
@@ -266,6 +271,25 @@ export class ChatController {
       fileType = 'PDF';
     }
 
+    const cloudResult = this.cloudStorage
+      ? await this.cloudStorage.uploadFile({
+          localPath: file.path,
+          fileName: file.filename,
+          mimeType: file.mimetype,
+          folder: `northstar/chat/${fileType.toLowerCase()}`,
+        })
+      : null;
+
+    if (cloudResult) {
+      return {
+        fileUrl: cloudResult.url,
+        fileName: file.originalname,
+        fileType,
+        fileSize: file.size,
+        storageProvider: cloudResult.provider,
+      };
+    }
+
     const backendUrl =
       process.env.BACKEND_URL ||
       (process.env.NODE_ENV === 'production'
@@ -277,6 +301,7 @@ export class ChatController {
       fileName: file.originalname,
       fileType,
       fileSize: file.size,
+      storageProvider: 'local',
     };
   }
 
