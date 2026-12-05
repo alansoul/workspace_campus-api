@@ -148,18 +148,25 @@ export class AuthController {
     );
 
     try {
-      const { accessToken, refreshToken, user } = await this.authService.handleGoogleOAuthLogin(req.user);
+      const { accessToken, refreshToken, bridgeCode, user } =
+        await this.authService.handleGoogleOAuthLogin(req.user);
 
       this.applySessionCookies(res, accessToken, refreshToken);
 
       if (nativeRedirect) {
         const nativeUrl = new URL(nativeRedirect);
         nativeUrl.searchParams.set('token', accessToken);
+        if (refreshToken) {
+          nativeUrl.searchParams.set('refreshToken', refreshToken);
+        }
         return res.redirect(nativeUrl.toString());
       }
 
-      // Route through the frontend Next.js cookie bridge to set the cookie on vercel.app
+      // Route through the frontend Next.js cookie bridge to set both cookies on vercel.app
       const targetUrl = new URL('/api/auth/callback', frontendUrl);
+      if (bridgeCode) {
+        targetUrl.searchParams.set('code', bridgeCode);
+      }
       targetUrl.searchParams.set('token', accessToken);
       if (user?.role) {
         targetUrl.searchParams.set('role', user.role);
@@ -223,7 +230,7 @@ export class AuthController {
       res.cookie('refresh_token', refreshToken, {
         ...COOKIE_OPTIONS,
         maxAge: 7 * 24 * 60 * 60 * 1000,
-        path: '/api/auth/refresh',
+        path: '/',
       });
     }
   }
@@ -431,6 +438,24 @@ export class AuthController {
 
   
 
+  @Post('oauth/bridge')
+  @HttpCode(HttpStatus.OK)
+  async bridgeOAuthSession(
+    @Body('code') code: string,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const { accessToken, refreshToken } =
+      await this.authService.exchangeGoogleBridgeCode(
+        code,
+        req.headers['user-agent'],
+        this.extractClientIp(req),
+      );
+
+    this.applySessionCookies(res, accessToken, refreshToken);
+    return { accessToken, refreshToken };
+  }
+
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   async refreshSession(
@@ -442,7 +467,7 @@ export class AuthController {
       (req.headers['x-refresh-token'] as string);
 
     const userAgent = req.headers['user-agent'];
-    const ip = req.ip;
+    const ip = this.extractClientIp(req);
 
     const { accessToken, refreshToken } =
       await this.authService.rotateRefreshToken(
@@ -451,14 +476,20 @@ export class AuthController {
         ip,
       );
 
-    res.cookie('token', accessToken, COOKIE_OPTIONS);
-    res.cookie('refresh_token', refreshToken, {
-      ...COOKIE_OPTIONS,
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-      path: '/api/auth/refresh',
-    });
+    this.applySessionCookies(res, accessToken, refreshToken);
 
-    return { success: true, message: 'Session refreshed successfully' };
+    const isTokenClient = Boolean(
+      req.headers['x-refresh-token'] ||
+        req.headers.authorization?.startsWith('Bearer '),
+    );
+
+    return {
+      success: true,
+      message: 'Session refreshed successfully',
+      ...(isTokenClient
+        ? { accessToken, token: accessToken, refreshToken }
+        : {}),
+    };
   }
 
   @Post('logout-all')
@@ -471,6 +502,7 @@ export class AuthController {
     await this.authService.revokeAllUserSessions(user.sub);
 
     res.clearCookie('token', { path: '/' });
+    res.clearCookie('refresh_token', { path: '/' });
     res.clearCookie('refresh_token', { path: '/api/auth/refresh' });
     res.clearCookie('user_role', { path: '/' });
     res.clearCookie('account_type', { path: '/' });
@@ -507,6 +539,7 @@ export class AuthController {
     }
 
     res.clearCookie('token', { path: '/' });
+    res.clearCookie('refresh_token', { path: '/' });
     res.clearCookie('refresh_token', { path: '/api/auth/refresh' });
     res.clearCookie('user_role', { path: '/' });
     res.clearCookie('account_type', { path: '/' });

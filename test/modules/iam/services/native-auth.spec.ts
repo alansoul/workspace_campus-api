@@ -226,4 +226,63 @@ describe('Native Auth Challenge & Account Resolution', () => {
       isFreelancerEnabled: true,
     });
   });
+
+  it('issues 24h access tokens bound to session sid and coalesces concurrent refresh calls within 15s grace window', async () => {
+    const jwtService = new JwtService({ secret: 'test-grace-secret' });
+    const rawRefresh = 'rt_concurrent_raw_token_01';
+    const incomingHash = crypto.createHash('sha256').update(rawRefresh).digest('hex');
+
+    let updateCalls = 0;
+    let createCalls = 0;
+    const prismaMock = {
+      session: {
+        findUnique: vi.fn(async ({ where }: any) => {
+          if (where.refreshTokenHash !== incomingHash) return null;
+          return {
+            id: 'sess-1',
+            userId: 'u-1',
+            isRevoked: false,
+            expiresAt: new Date(Date.now() + 86400_000),
+            user: {
+              id: 'u-1',
+              email: 'alan@gmail.com',
+              role: 'STUDENT',
+              universityId: null,
+              fullName: 'Alan Scholar',
+            },
+          };
+        }),
+        update: vi.fn(async () => {
+          updateCalls += 1;
+          return { id: 'sess-1', isRevoked: true };
+        }),
+        updateMany: vi.fn(),
+        create: vi.fn(async () => {
+          createCalls += 1;
+          return { id: `sess-rotated-${createCalls}` };
+        }),
+      },
+    };
+
+    const service = new AuthService(
+      prismaMock as any,
+      {} as any,
+      {} as any,
+      jwtService,
+    );
+
+    const [first, second] = await Promise.all([
+      service.rotateRefreshToken(rawRefresh, 'Chrome', '1.1.1.1'),
+      service.rotateRefreshToken(rawRefresh, 'Chrome', '1.1.1.1'),
+    ]);
+
+    expect(first.sessionId).toBe(second.sessionId);
+    expect(createCalls).toBe(1);
+    expect(updateCalls).toBe(1);
+    expect(prismaMock.session.updateMany).not.toHaveBeenCalled();
+
+    const decoded = jwtService.decode(first.accessToken) as { exp: number; iat: number; sid: string };
+    expect(decoded.sid).toBe(first.sessionId);
+    expect(decoded.exp - decoded.iat).toBeGreaterThanOrEqual(23 * 3600);
+  });
 });
