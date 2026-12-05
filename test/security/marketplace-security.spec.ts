@@ -112,10 +112,21 @@ describe('Northstar Task 8: Marketplace & Finance OWASP Security Matrix', () => 
     );
 
     process.env.NODE_ENV = 'production';
+    delete process.env.FINANCE_SANDBOX_MODE;
     await expect(
       financeService.simulateSandboxCaptureForClient('pay-1', 'client-1'),
     ).rejects.toThrow(ForbiddenException);
 
+    // Even if FINANCE_SANDBOX_MODE=true, presence of live gateway keys in production stays blocked
+    process.env.FINANCE_SANDBOX_MODE = 'true';
+    process.env.RAZORPAY_KEY_ID = 'rzp_live_key';
+    process.env.RAZORPAY_KEY_SECRET = 'rzp_live_secret';
+    await expect(
+      financeService.simulateSandboxCaptureForClient('pay-1', 'client-1'),
+    ).rejects.toThrow(ForbiddenException);
+
+    delete process.env.RAZORPAY_KEY_ID;
+    delete process.env.RAZORPAY_KEY_SECRET;
     process.env.NODE_ENV = 'development';
     process.env.FINANCE_SANDBOX_MODE = 'false';
     await expect(

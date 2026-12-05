@@ -212,8 +212,15 @@ export class ContractsService {
         data: { status: JobStatus.IN_PROGRESS },
       });
 
-      const channelName = `contract-${proposal.job!.id.slice(0, 8)}-${crypto
-        .randomBytes(3)
+      const rawTitle = dto.title?.trim() || proposal.job!.title;
+      const titleSlug =
+        rawTitle
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 26) || 'project';
+      const channelName = `contract-${titleSlug}-${crypto
+        .randomBytes(2)
         .toString('hex')}`;
 
       const membersToCreate =
@@ -227,7 +234,8 @@ export class ContractsService {
       const channel = await tx.channel.create({
         data: {
           name: channelName,
-          description: `Contract workspace: ${dto.title?.trim() || proposal.job!.title}`,
+          description: `Private contract chat: ${rawTitle}`,
+          topic: 'Contract Workspace',
           isDirect: false,
           createdById: proposal.job!.clientId,
           members: { create: membersToCreate },
