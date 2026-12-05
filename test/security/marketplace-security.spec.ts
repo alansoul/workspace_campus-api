@@ -134,6 +134,71 @@ describe('Northstar Task 8: Marketplace & Finance OWASP Security Matrix', () => 
     ).rejects.toThrow(ForbiddenException);
   });
 
+  it('allows explicit FINANCE_SANDBOX_MODE=true capture in production when live keys and webhook secrets are unset', async () => {
+    delete process.env.RAZORPAY_KEY_ID;
+    delete process.env.RAZORPAY_KEY_SECRET;
+    delete process.env.CASHFREE_APP_ID;
+    delete process.env.CASHFREE_SECRET_KEY;
+    delete process.env.RAZORPAY_WEBHOOK_SECRET;
+    delete process.env.CASHFREE_WEBHOOK_SECRET;
+    process.env.NODE_ENV = 'production';
+    process.env.FINANCE_SANDBOX_MODE = 'true';
+
+    const paymentRow = {
+      id: 'pay-sandbox-prod',
+      milestoneId: 'ms-prod-1',
+      clientId: 'client-1',
+      provider: PaymentProviderType.RAZORPAY_ROUTE,
+      providerOrderId: 'order_rzp_prod_sandbox',
+      amountMinor: BigInt(300000),
+      currency: 'INR',
+      status: PaymentOrderStatus.PENDING,
+      isSandbox: true,
+      milestone: { id: 'ms-prod-1', status: MilestoneStatus.FUNDING_PENDING },
+    };
+
+    const txMock = {
+      providerWebhookEvent: { create: vi.fn().mockResolvedValue({ id: 'whe-1' }) },
+      payment: {
+        findUnique: vi.fn().mockResolvedValue(paymentRow),
+        update: vi.fn().mockResolvedValue({ ...paymentRow, status: PaymentOrderStatus.CAPTURED }),
+      },
+      paymentAttempt: { create: vi.fn().mockResolvedValue({ id: 'pa-1' }) },
+      milestone: { update: vi.fn().mockResolvedValue({ id: 'ms-prod-1', status: MilestoneStatus.FUNDED }) },
+      ledgerTransaction: {
+        findUnique: vi.fn().mockResolvedValue(null),
+        create: vi.fn().mockResolvedValue({ id: 'ltx-prod-1' }),
+      },
+      ledgerAccount: {
+        findUnique: vi
+          .fn()
+          .mockResolvedValueOnce({ id: 'acc-asset' })
+          .mockResolvedValueOnce({ id: 'acc-escrow' }),
+      },
+    };
+    const mockPrisma = {
+      payment: { findUnique: vi.fn().mockResolvedValue(paymentRow) },
+      providerWebhookEvent: { findUnique: vi.fn().mockResolvedValue(null) },
+      $transaction: vi.fn(async (cb: (tx: typeof txMock) => Promise<unknown>) => cb(txMock)),
+    } as any;
+
+    const financeService = new FinanceService(
+      mockPrisma,
+      new LedgerService(mockPrisma),
+      new RazorpayProvider(),
+      new CashfreeProvider(),
+    );
+
+    const res = await financeService.simulateSandboxCaptureForClient('pay-sandbox-prod', 'client-1');
+    expect(res.status).toBe('processed');
+    expect(txMock.milestone.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'ms-prod-1' },
+        data: { status: MilestoneStatus.FUNDED },
+      }),
+    );
+  });
+
   it('enforces multi-tenant isolation on CAMPUS jobs and validates non-negative integer minor amounts', async () => {
     const mockPrisma = {
       job: {
