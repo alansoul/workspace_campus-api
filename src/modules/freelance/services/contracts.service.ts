@@ -471,9 +471,15 @@ export class ContractsService {
         },
       });
 
+      const now = new Date();
+      const autoApproveAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
       const updatedMilestone = await tx.milestone.update({
         where: { id: milestoneId },
-        data: { status: MilestoneStatus.SUBMITTED },
+        data: {
+          status: MilestoneStatus.SUBMITTED,
+          submittedAt: now,
+          autoApproveAt,
+        },
       });
 
       return {
