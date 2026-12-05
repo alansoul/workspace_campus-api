@@ -47,7 +47,7 @@ export class UpdateCircleProfileDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(2000)
+  @MaxLength(150000)
   avatarUrl?: string;
 
   @IsOptional()
