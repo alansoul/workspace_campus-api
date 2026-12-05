@@ -75,6 +75,20 @@ type SerializableAuthUser = {
 
 @Injectable()
 export class AuthService {
+  private static readonly refreshGraceCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      sessionPromise: Promise<{
+        accessToken: string;
+        refreshToken: string;
+        sessionId: string;
+      }>;
+    }
+  >();
+
+  private static readonly consumedBridgeSessions = new Map<string, number>();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly passwordService: PasswordService,
@@ -1041,7 +1055,7 @@ export class AuthService {
       throw new UnauthorizedException('Your account has been suspended.');
     }
 
-    const { accessToken, refreshToken } = await this.issueAuthSession(
+    const { accessToken, refreshToken, sessionId } = await this.issueAuthSession(
       user.id,
       user.email,
       user.role,
@@ -1050,10 +1064,112 @@ export class AuthService {
       'Google OAuth Web/App',
     );
 
+    const bridgeCode = sessionId
+      ? await this.jwtService.signAsync(
+          {
+            type: 'google-cookie-bridge',
+            sub: user.id,
+            sid: sessionId,
+            email: user.email,
+            role: user.role,
+            universityId: user.universityId || null,
+            fullName: user.fullName,
+          },
+          { expiresIn: '2m' },
+        )
+      : null;
+
     return {
       accessToken,
       refreshToken,
+      bridgeCode,
       user: this.serializeAuthUser(user, user.email),
+    };
+  }
+
+  /**
+   * Exchanges a short-lived Google OAuth bridge code server-to-server from Vercel's /api/auth/callback
+   * so first-party HttpOnly `token` + `refresh_token` cookies are issued without exposing `refreshToken` in URLs.
+   */
+  async exchangeGoogleBridgeCode(
+    code: string,
+    deviceInfo?: string,
+    ipAddress?: string,
+  ): Promise<{ accessToken: string; refreshToken: string }> {
+    if (!code) {
+      throw new UnauthorizedException('OAuth bridge code is required.');
+    }
+    let payload: {
+      type?: string;
+      sub?: string;
+      sid?: string;
+      email?: string;
+      role?: string;
+      universityId?: string | null;
+      fullName?: string;
+    };
+    try {
+      payload = await this.jwtService.verifyAsync(code);
+    } catch {
+      throw new UnauthorizedException('Expired or invalid OAuth bridge code.');
+    }
+
+    if (payload.type !== 'google-cookie-bridge' || !payload.sub || !payload.sid) {
+      throw new UnauthorizedException('Invalid OAuth bridge payload.');
+    }
+
+    const now = Date.now();
+    for (const [k, exp] of AuthService.consumedBridgeSessions.entries()) {
+      if (exp <= now) AuthService.consumedBridgeSessions.delete(k);
+    }
+    if (AuthService.consumedBridgeSessions.has(payload.sid)) {
+      throw new UnauthorizedException('OAuth bridge code has already been redeemed.');
+    }
+    AuthService.consumedBridgeSessions.set(payload.sid, now + 3 * 60_000);
+
+    const session = await this.prisma.session.findUnique({
+      where: { id: payload.sid },
+      include: {
+        user: {
+          select: {
+            id: true,
+            email: true,
+            role: true,
+            universityId: true,
+            fullName: true,
+            status: true,
+          },
+        },
+      },
+    });
+
+    if (
+      !session ||
+      session.userId !== payload.sub ||
+      session.isRevoked ||
+      session.expiresAt < new Date() ||
+      session.user.status !== 'ACTIVE'
+    ) {
+      throw new UnauthorizedException('OAuth session is no longer active.');
+    }
+
+    await this.prisma.session.update({
+      where: { id: session.id },
+      data: { isRevoked: true },
+    });
+
+    const rotated = await this.createSession(
+      session.user.id,
+      session.user.email,
+      session.user.role,
+      session.user.universityId,
+      session.user.fullName,
+      deviceInfo || 'Google OAuth Web Bridge',
+      ipAddress,
+    );
+    return {
+      accessToken: rotated.accessToken,
+      refreshToken: rotated.refreshToken,
     };
   }
 
@@ -1140,7 +1256,9 @@ export class AuthService {
       },
     });
 
-    // 3. Short-lived Access Token (15 minutes) bound to Session ID
+    // 3. Ergonomic Access Token (24h default) bound to DB Session ID (`sid`) so instant revocation
+    // remains active on every request via JwtAuthGuard while preventing abrupt 15-minute edge logouts.
+    const accessExpiresIn = (process.env.JWT_ACCESS_EXPIRES_IN || '24h') as '24h';
     const accessToken = await this.jwtService.signAsync(
       {
         sub: userId,
@@ -1150,7 +1268,7 @@ export class AuthService {
         fullName,
         sid: session.id,
       },
-      { expiresIn: '15m' },
+      { expiresIn: accessExpiresIn },
     );
 
     return {
@@ -1161,7 +1279,8 @@ export class AuthService {
   }
 
   /**
-   * Validates the refresh token, detects token reuse/theft, and issues rotated tokens.
+   * Validates the refresh token, coalesces simultaneous multi-tab refreshes within a 15s grace
+   * window, detects true token reuse after the grace period, and issues rotated tokens.
    */
   async rotateRefreshToken(
     rawRefreshToken: string,
@@ -1177,51 +1296,74 @@ export class AuthService {
       .update(rawRefreshToken)
       .digest('hex');
 
-    const existingSession = await this.prisma.session.findUnique({
-      where: { refreshTokenHash: incomingHash },
-      include: {
-        user: {
-          select: {
-            id: true,
-            email: true,
-            role: true,
-            universityId: true,
-            fullName: true,
+    const now = Date.now();
+    for (const [hashKey, entry] of AuthService.refreshGraceCache.entries()) {
+      if (entry.expiresAt <= now) {
+        AuthService.refreshGraceCache.delete(hashKey);
+      }
+    }
+
+    const cached = AuthService.refreshGraceCache.get(incomingHash);
+    if (cached && cached.expiresAt > now) {
+      return cached.sessionPromise;
+    }
+
+    const sessionPromise = (async () => {
+      const existingSession = await this.prisma.session.findUnique({
+        where: { refreshTokenHash: incomingHash },
+        include: {
+          user: {
+            select: {
+              id: true,
+              email: true,
+              role: true,
+              universityId: true,
+              fullName: true,
+            },
           },
         },
-      },
-    });
+      });
 
-    // Anomaly Detection: Token reuse or expired session
-    if (!existingSession) {
-      throw new UnauthorizedException('Invalid or expired refresh session');
-    }
+      if (!existingSession) {
+        throw new UnauthorizedException('Invalid or expired refresh session');
+      }
 
-    if (existingSession.isRevoked || existingSession.expiresAt < new Date()) {
-      // Security Incident: If an already-revoked token is re-submitted, revoke ALL sessions for this user
-      await this.prisma.session.updateMany({
-        where: { userId: existingSession.userId },
+      if (existingSession.isRevoked || existingSession.expiresAt < new Date()) {
+        // Security Incident: Only triggered outside the 15s multi-tab grace window
+        await this.prisma.session.updateMany({
+          where: { userId: existingSession.userId },
+          data: { isRevoked: true },
+        });
+        throw new UnauthorizedException('Session revoked due to token reuse detection');
+      }
+
+      await this.prisma.session.update({
+        where: { id: existingSession.id },
         data: { isRevoked: true },
       });
-      throw new UnauthorizedException('Session revoked due to token reuse detection');
-    }
 
-    // Revoke the old session before issuing the new one
-    await this.prisma.session.update({
-      where: { id: existingSession.id },
-      data: { isRevoked: true },
+      return this.createSession(
+        existingSession.user.id,
+        existingSession.user.email,
+        existingSession.user.role,
+        existingSession.user.universityId,
+        existingSession.user.fullName,
+        deviceInfo,
+        ipAddress,
+      );
+    })();
+
+    AuthService.refreshGraceCache.set(incomingHash, {
+      expiresAt: now + 15_000,
+      sessionPromise,
     });
 
-    // Create a fresh rotated session
-    return this.createSession(
-      existingSession.user.id,
-      existingSession.user.email,
-      existingSession.user.role,
-      existingSession.user.universityId,
-      existingSession.user.fullName,
-      deviceInfo,
-      ipAddress,
-    );
+    try {
+      return await sessionPromise;
+    } catch (err) {
+      AuthService.refreshGraceCache.delete(incomingHash);
+      throw err;
+    }
   }
 
   /**
