@@ -1,0 +1,238 @@
+import { Injectable, Logger } from '@nestjs/common';
+import * as crypto from 'node:crypto';
+import { readFile, unlink } from 'node:fs/promises';
+
+export type StorageProviderKind = 'r2_s3' | 'cloudinary' | 'local';
+
+export interface CloudUploadInput {
+  localPath: string;
+  fileName: string;
+  mimeType: string;
+  folder?: string;
+}
+
+export interface CloudUploadResult {
+  provider: StorageProviderKind;
+  url: string;
+  key?: string;
+}
+
+function hmacSha256(key: Buffer | string, data: string): Buffer {
+  return crypto.createHmac('sha256', key).update(data, 'utf8').digest();
+}
+
+function sha256Hex(data: Buffer | string): string {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+/**
+ * Pluggable zero-dependency object storage service:
+ * 1) Cloudflare R2 / S3 / self-hosted University Linux MinIO (AWS SigV4 PUT)
+ * 2) Cloudinary Free (SHA-1 signed HTTPS multipart upload — no credit card needed)
+ * 3) Local ephemeral disk fallback when neither cloud provider is configured
+ */
+@Injectable()
+export class CloudStorageService {
+  private readonly logger = new Logger(CloudStorageService.name);
+
+  private getR2Config() {
+    const endpoint = (process.env.R2_ENDPOINT || process.env.S3_ENDPOINT || '').trim().replace(/\/+$/, '');
+    const bucket = (process.env.R2_BUCKET || process.env.S3_BUCKET || '').trim();
+    const accessKeyId = (process.env.R2_ACCESS_KEY_ID || process.env.S3_ACCESS_KEY_ID || '').trim();
+    const secretAccessKey = (process.env.R2_SECRET_ACCESS_KEY || process.env.S3_SECRET_ACCESS_KEY || '').trim();
+    const publicUrl = (process.env.R2_PUBLIC_URL || process.env.S3_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+    const region = (process.env.R2_REGION || process.env.S3_REGION || 'auto').trim();
+    const configured = Boolean(endpoint && bucket && accessKeyId && secretAccessKey && publicUrl);
+    return { configured, endpoint, bucket, accessKeyId, secretAccessKey, publicUrl, region };
+  }
+
+  private getCloudinaryConfig() {
+    const cloudName = (process.env.CLOUDINARY_CLOUD_NAME || '').trim();
+    const apiKey = (process.env.CLOUDINARY_API_KEY || '').trim();
+    const apiSecret = (process.env.CLOUDINARY_API_SECRET || '').trim();
+    const configured = Boolean(cloudName && apiKey && apiSecret);
+    return { configured, cloudName, apiKey, apiSecret };
+  }
+
+  getActiveProvider(): StorageProviderKind {
+    if (this.getR2Config().configured) return 'r2_s3';
+    if (this.getCloudinaryConfig().configured) return 'cloudinary';
+    return 'local';
+  }
+
+  getStatus() {
+    const r2 = this.getR2Config();
+    const cloudinary = this.getCloudinaryConfig();
+    return {
+      activeProvider: this.getActiveProvider(),
+      persistent: r2.configured || cloudinary.configured,
+      r2Configured: r2.configured,
+      cloudinaryConfigured: cloudinary.configured,
+    };
+  }
+
+  /**
+   * Attempts persistent upload to R2/S3 or Cloudinary; returns null if unconfigured
+   * or if upload fails (caller cleanly falls back to local /api/chat/files/:name).
+   */
+  async uploadFile(input: CloudUploadInput): Promise<CloudUploadResult | null> {
+    const folder = (input.folder || 'northstar/uploads').replace(/^\/+|\/+$/g, '');
+    const r2 = this.getR2Config();
+    if (r2.configured) {
+      try {
+        const res = await this.uploadToS3Compatible(input, folder, r2);
+        await unlink(input.localPath).catch(() => null);
+        return res;
+      } catch (err) {
+        this.logger.warn(
+          `R2/S3 upload failed, falling back: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const cloudinary = this.getCloudinaryConfig();
+    if (cloudinary.configured) {
+      try {
+        const res = await this.uploadToCloudinary(input, folder, cloudinary);
+        await unlink(input.localPath).catch(() => null);
+        return res;
+      } catch (err) {
+        this.logger.warn(
+          `Cloudinary upload failed, falling back: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    return null;
+  }
+
+  private async uploadToS3Compatible(
+    input: CloudUploadInput,
+    folder: string,
+    cfg: ReturnType<CloudStorageService['getR2Config']>,
+  ): Promise<CloudUploadResult> {
+    const body = await readFile(input.localPath);
+    const objectKey = `${folder}/${input.fileName}`;
+    const encodedKey = objectKey
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+
+    const endpointUrl = new URL(cfg.endpoint);
+    const canonicalUri = `/${encodeURIComponent(cfg.bucket)}/${encodedKey}`;
+    const targetUrl = `${cfg.endpoint}${canonicalUri}`;
+
+    const now = new Date();
+    const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+    const dateStamp = amzDate.slice(0, 8);
+    const payloadHash = sha256Hex(body);
+    const contentType = (input.mimeType || 'application/octet-stream').split(';')[0].trim();
+
+    const canonicalHeaders =
+      `content-type:${contentType}\n` +
+      `host:${endpointUrl.host}\n` +
+      `x-amz-content-sha256:${payloadHash}\n` +
+      `x-amz-date:${amzDate}\n`;
+    const signedHeaders = 'content-type;host;x-amz-content-sha256;x-amz-date';
+
+    const canonicalRequest = [
+      'PUT',
+      canonicalUri,
+      '',
+      canonicalHeaders,
+      signedHeaders,
+      payloadHash,
+    ].join('\n');
+
+    const credentialScope = `${dateStamp}/${cfg.region}/s3/aws4_request`;
+    const stringToSign = [
+      'AWS4-HMAC-SHA256',
+      amzDate,
+      credentialScope,
+      sha256Hex(canonicalRequest),
+    ].join('\n');
+
+    const kDate = hmacSha256(`AWS4${cfg.secretAccessKey}`, dateStamp);
+    const kRegion = hmacSha256(kDate, cfg.region);
+    const kService = hmacSha256(kRegion, 's3');
+    const kSigning = hmacSha256(kService, 'aws4_request');
+    const signature = crypto
+      .createHmac('sha256', kSigning)
+      .update(stringToSign, 'utf8')
+      .digest('hex');
+
+    const authorization =
+      `AWS4-HMAC-SHA256 Credential=${cfg.accessKeyId}/${credentialScope}, ` +
+      `SignedHeaders=${signedHeaders}, Signature=${signature}`;
+
+    const response = await fetch(targetUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': contentType,
+        'x-amz-content-sha256': payloadHash,
+        'x-amz-date': amzDate,
+        Authorization: authorization,
+      },
+      body,
+      signal: AbortSignal.timeout(25000),
+    });
+
+    if (!response.ok) {
+      const errBody = await response.text().catch(() => '');
+      throw new Error(`HTTP ${response.status}: ${errBody.slice(0, 200)}`);
+    }
+
+    return {
+      provider: 'r2_s3',
+      url: `${cfg.publicUrl}/${encodedKey}`,
+      key: objectKey,
+    };
+  }
+
+  private async uploadToCloudinary(
+    input: CloudUploadInput,
+    folder: string,
+    cfg: ReturnType<CloudStorageService['getCloudinaryConfig']>,
+  ): Promise<CloudUploadResult> {
+    const fileBytes = await readFile(input.localPath);
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const signaturePayload = `folder=${folder}&timestamp=${timestamp}${cfg.apiSecret}`;
+    const signature = crypto.createHash('sha1').update(signaturePayload).digest('hex');
+
+    const cleanMime = (input.mimeType || 'application/octet-stream').split(';')[0].trim();
+    const form = new FormData();
+    form.append('file', new Blob([fileBytes], { type: cleanMime }), input.fileName);
+    form.append('api_key', cfg.apiKey);
+    form.append('timestamp', timestamp);
+    form.append('folder', folder);
+    form.append('signature', signature);
+
+    const response = await fetch(
+      `https://api.cloudinary.com/v1_1/${encodeURIComponent(cfg.cloudName)}/auto/upload`,
+      {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(25000),
+      },
+    );
+
+    if (!response.ok) {
+      const errBody = await response.text().catch(() => '');
+      throw new Error(`HTTP ${response.status}: ${errBody.slice(0, 200)}`);
+    }
+
+    const json = (await response.json()) as {
+      secure_url?: string;
+      public_id?: string;
+    };
+    if (!json.secure_url) {
+      throw new Error('Cloudinary did not return secure_url');
+    }
+
+    return {
+      provider: 'cloudinary',
+      url: json.secure_url,
+      key: json.public_id,
+    };
+  }
+}

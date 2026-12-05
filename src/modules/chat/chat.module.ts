@@ -4,6 +4,7 @@ import { ChatGateway } from './chat.gateway.js';
 import { ChatService } from './chat.service.js';
 import { ChatController } from './chat.controller.js';
 import { PrismaService } from '../../prisma.service.js';
+import { CloudStorageService } from '../../common/storage/cloud-storage.service.js';
 
 @Module({
   imports: [
@@ -14,7 +15,8 @@ import { PrismaService } from '../../prisma.service.js';
     ChatGateway,
     ChatService,
     PrismaService,
+    CloudStorageService,
   ],
-  exports: [ChatGateway, ChatService],
+  exports: [ChatGateway, ChatService, CloudStorageService],
 })
 export class ChatModule {}

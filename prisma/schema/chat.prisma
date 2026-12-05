@@ -605,13 +605,14 @@ model ChatPaymentRequest {
   submittedAt      DateTime?
   verifiedMethod   String?     @db.VarChar(32) // UTR_PAYEE_CONFIRMED | RAZORPAY_WEBHOOK | CASHFREE_WEBHOOK | SANDBOX_GATEWAY
   gatewayProvider  String?     @db.VarChar(32)
-  gatewayOrderId   String?     @unique @db.VarChar(120)
+  gatewayOrderId   String?     @db.VarChar(120)
   gatewayPaymentId String?     @db.VarChar(120)
   paidById         String?
   paidAt           DateTime?
   createdAt        DateTime    @default(now())
 
   @@index([channelId, createdAt])
+  @@index([gatewayOrderId])
   @@schema("chat")
   @@map("chat_payment_requests")
 }

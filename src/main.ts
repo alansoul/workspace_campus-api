@@ -49,7 +49,9 @@ async function bootstrap() {
     'http://localhost:3000',
     'http://127.0.0.1:3000',
     'https://workspace-campus-web.vercel.app',
+    'https://workspace-campus-app.vercel.app',
     ...(process.env.FRONTEND_URL ? [process.env.FRONTEND_URL] : []),
+    ...(process.env.MOBILE_WEB_URL ? [process.env.MOBILE_WEB_URL] : []),
   ];
 
   app.enableCors({
@@ -57,6 +59,7 @@ async function bootstrap() {
       if (
         !origin ||
         allowedOrigins.includes(origin) ||
+        /^https:\/\/[a-z0-9_-]+\.vercel\.app$/i.test(origin) ||
         /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin) ||
         /^https:\/\/[a-z0-9-]+-\d+\.app\.github\.dev$/.test(origin)
       ) {
@@ -67,7 +70,15 @@ async function bootstrap() {
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Cookie', 'X-Requested-With'],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'Cookie',
+      'X-Requested-With',
+      'x-refresh-token',
+      'x-device-key',
+      'Accept',
+    ],
   });
 
   const port = process.env.PORT || 4000;
