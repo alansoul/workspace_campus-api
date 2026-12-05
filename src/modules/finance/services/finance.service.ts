@@ -63,6 +63,54 @@ export class FinanceService {
     );
   }
 
+  getGatewayStatus() {
+    const sandboxFlag = isSandboxEnabled();
+    const razorpayKeysPresent =
+      Boolean(process.env.RAZORPAY_KEY_ID?.trim()) &&
+      Boolean(process.env.RAZORPAY_KEY_SECRET?.trim());
+    const razorpayWebhookPresent = Boolean(process.env.RAZORPAY_WEBHOOK_SECRET?.trim());
+    const cashfreeKeysPresent =
+      Boolean(process.env.CASHFREE_APP_ID?.trim()) &&
+      Boolean(process.env.CASHFREE_SECRET_KEY?.trim());
+    const cashfreeWebhookPresent = Boolean(process.env.CASHFREE_WEBHOOK_SECRET?.trim());
+
+    return {
+      sandboxModeForced: sandboxFlag,
+      upiP2pReady: true,
+      razorpay: {
+        mode: !sandboxFlag && razorpayKeysPresent ? 'LIVE' : 'SANDBOX',
+        keysConfigured: razorpayKeysPresent,
+        webhookConfigured: razorpayWebhookPresent,
+      },
+      cashfree: {
+        mode: !sandboxFlag && cashfreeKeysPresent ? 'LIVE' : 'SANDBOX',
+        keysConfigured: cashfreeKeysPresent,
+        webhookConfigured: cashfreeWebhookPresent,
+      },
+    };
+  }
+
+  async createDirectGatewayOrder(input: {
+    amountMinor: bigint;
+    currency: string;
+    receipt: string;
+    provider?: PaymentProviderType;
+    notes?: Record<string, string>;
+  }) {
+    const providerType = input.provider ?? PaymentProviderType.RAZORPAY_ROUTE;
+    const adapter = this.getProviderAdapter(providerType);
+    const created = await adapter.createFundingOrder({
+      amountMinor: input.amountMinor,
+      currency: input.currency || 'INR',
+      receipt: input.receipt,
+      notes: input.notes ?? {},
+    });
+    return {
+      provider: providerType,
+      ...created,
+    };
+  }
+
   /**
    * Authoritatively creates a gateway funding order using the database-persisted Milestone amount.
    * Never trusts client-supplied amounts and never marks a milestone FUNDED during order creation.
@@ -267,6 +315,53 @@ export class FinanceService {
         });
 
         if (!payment) {
+          const chatPayRepo = (tx as any).chatPaymentRequest;
+          const chatPayment = chatPayRepo?.findUnique
+            ? await chatPayRepo.findUnique({
+                where: { gatewayOrderId: parsed.providerOrderId },
+              })
+            : null;
+
+          if (chatPayment && chatPayment.status !== 'PAID' && chatPayment.status !== 'CANCELLED') {
+            if (
+              parsed.amountMinor !== undefined &&
+              parsed.amountMinor !== BigInt(chatPayment.amountPaise)
+            ) {
+              throw new BadRequestException(
+                'Captured webhook amount does not match chat payment request.',
+              );
+            }
+            await tx.providerWebhookEvent.create({
+              data: {
+                provider,
+                externalEventId: parsed.externalEventId,
+                eventType: parsed.eventType,
+                signatureVerified: true,
+                processingState: WebhookProcessingState.PROCESSED,
+                payloadHash,
+                rawPayload: payload as any,
+                processedAt: new Date(),
+              },
+            });
+            await chatPayRepo.update({
+              where: { id: chatPayment.id },
+              data: {
+                status: 'PAID',
+                verifiedMethod:
+                  provider === PaymentProviderType.RAZORPAY_ROUTE
+                    ? 'RAZORPAY_WEBHOOK'
+                    : 'CASHFREE_WEBHOOK',
+                gatewayPaymentId: parsed.providerPaymentId ?? null,
+                paidAt: new Date(),
+              },
+            });
+            return {
+              status: 'processed_chat_payment',
+              externalEventId: parsed.externalEventId,
+              chatPaymentId: chatPayment.id,
+            };
+          }
+
           await tx.providerWebhookEvent.create({
             data: {
               provider,

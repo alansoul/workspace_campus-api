@@ -228,7 +228,8 @@ export class ChatController {
       limits: { fileSize: 100 * 1024 * 1024 },
       fileFilter: (req, file, cb) => {
         const ext = extname(file.originalname).toLowerCase();
-        if (!ALLOWED_EXTENSIONS.has(ext) || !ALLOWED_MIME_TYPES.has(file.mimetype)) {
+        const baseMime = (file.mimetype || '').split(';')[0].trim().toLowerCase();
+        if (!ALLOWED_EXTENSIONS.has(ext) || !ALLOWED_MIME_TYPES.has(baseMime)) {
           SecurityAuditService.recordEvent({
             type: 'SUSPICIOUS_UPLOAD',
             ip: req.ip,

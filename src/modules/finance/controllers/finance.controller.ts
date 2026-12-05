@@ -14,6 +14,11 @@ import {
 export class FinanceController {
   constructor(private readonly financeService: FinanceService) {}
 
+  @Get('gateway-status')
+  getGatewayStatus() {
+    return this.financeService.getGatewayStatus();
+  }
+
   @Get('overview')
   async getFinancialOverview(@CurrentUser() user: AuthenticatedUser) {
     return this.financeService.getFinancialOverview(user.sub);

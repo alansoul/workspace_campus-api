@@ -811,6 +811,20 @@ export class CreatePaymentRequestDto {
   escrowContractId?: string;
 }
 
+export class SubmitPaymentUtrDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(64)
+  utrNumber!: string;
+}
+
+export class CreateChatGatewayOrderDto {
+  @IsOptional()
+  @IsString()
+  @IsIn(['RAZORPAY_ROUTE', 'CASHFREE_EASY_SPLIT'])
+  provider?: 'RAZORPAY_ROUTE' | 'CASHFREE_EASY_SPLIT';
+}
+
 export class CreateChatEventDto {
   @IsString()
   @IsNotEmpty()

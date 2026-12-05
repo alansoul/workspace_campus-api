@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service.js';
 import { ChatModule } from '../chat/chat.module.js';
+import { FinanceModule } from '../finance/finance.module.js';
 import { IamModule } from '../iam/iam.module.js';
 import { CircleCallsController } from './circle-calls.controller.js';
 import { CircleCallsService } from './circle-calls.service.js';
@@ -16,7 +17,7 @@ import { CircleStatusService } from './circle-status.service.js';
 import { CircleService } from './circle.service.js';
 
 @Module({
-  imports: [IamModule, ChatModule],
+  imports: [IamModule, ChatModule, FinanceModule],
   controllers: [
     CircleController,
     CircleCallsController,

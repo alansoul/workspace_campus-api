@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadGatewayException, Injectable } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { PaymentProviderType } from '@prisma/client';
 import {
@@ -17,6 +17,20 @@ import {
 export class CashfreeProvider implements PaymentProvider {
   readonly providerType = PaymentProviderType.CASHFREE_EASY_SPLIT;
 
+  private isLiveConfigured(): boolean {
+    return (
+      !isSandboxEnabled() &&
+      Boolean(process.env.CASHFREE_APP_ID?.trim()) &&
+      Boolean(process.env.CASHFREE_SECRET_KEY?.trim())
+    );
+  }
+
+  private getBaseUrl(): string {
+    return (process.env.CASHFREE_ENV || '').toUpperCase() === 'SANDBOX'
+      ? 'https://sandbox.cashfree.com/pg'
+      : 'https://api.cashfree.com/pg';
+  }
+
   private getWebhookSecret(): string | null {
     if (process.env.CASHFREE_WEBHOOK_SECRET) {
       return process.env.CASHFREE_WEBHOOK_SECRET;
@@ -27,20 +41,71 @@ export class CashfreeProvider implements PaymentProvider {
   }
 
   async createFundingOrder(input: CreateOrderInput): Promise<CreateOrderResult> {
-    const sandbox =
-      isSandboxEnabled() || !process.env.CASHFREE_APP_ID || !process.env.CASHFREE_SECRET_KEY;
-    const providerOrderId = `order_cf_${crypto.randomBytes(6).toString('hex')}`;
+    if (!this.isLiveConfigured()) {
+      const providerOrderId = `order_cf_${crypto.randomBytes(6).toString('hex')}`;
+      return {
+        providerOrderId,
+        isSandbox: true,
+        checkoutPayload: {
+          gateway: 'CASHFREE_EASY_SPLIT',
+          orderId: providerOrderId,
+          paymentSessionId: `session_cf_${crypto.randomBytes(8).toString('hex')}`,
+          amountMinor: Number(input.amountMinor),
+          currency: input.currency,
+          receipt: input.receipt,
+          isSandbox: true,
+        },
+      };
+    }
+
+    const orderId = `cf_${input.receipt.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 28)}_${crypto.randomBytes(3).toString('hex')}`;
+    const orderAmount = Number((Number(input.amountMinor) / 100).toFixed(2));
+    const response = await fetch(`${this.getBaseUrl()}/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-version': '2023-08-01',
+        'x-client-id': process.env.CASHFREE_APP_ID!.trim(),
+        'x-client-secret': process.env.CASHFREE_SECRET_KEY!.trim(),
+      },
+      body: JSON.stringify({
+        order_id: orderId,
+        order_amount: orderAmount,
+        order_currency: input.currency || 'INR',
+        customer_details: {
+          customer_id: input.notes?.clientId || input.notes?.userId || 'northstar_user',
+          customer_email: input.notes?.email || 'billing@northstar.edu',
+          customer_phone: input.notes?.phone || '9999999999',
+        },
+        order_note: input.notes?.note || `Northstar Order ${input.receipt}`,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      throw new BadGatewayException(
+        `Cashfree order creation failed (${response.status}): ${errText.slice(0, 200)}`,
+      );
+    }
+
+    const json = (await response.json()) as {
+      order_id?: string;
+      payment_session_id?: string;
+    };
+    const finalOrderId = json.order_id || orderId;
 
     return {
-      providerOrderId,
-      isSandbox: sandbox,
+      providerOrderId: finalOrderId,
+      isSandbox: false,
       checkoutPayload: {
         gateway: 'CASHFREE_EASY_SPLIT',
-        orderId: providerOrderId,
-        paymentSessionId: `session_cf_${crypto.randomBytes(8).toString('hex')}`,
+        orderId: finalOrderId,
+        paymentSessionId: json.payment_session_id || '',
         amountMinor: Number(input.amountMinor),
         currency: input.currency,
         receipt: input.receipt,
+        isSandbox: false,
       },
     };
   }

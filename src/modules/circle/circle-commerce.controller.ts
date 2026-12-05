@@ -5,8 +5,10 @@ import { JwtAuthGuard } from '../iam/guards/jwt-auth.guard.js';
 import { CircleCommerceService } from './circle-commerce.service.js';
 import {
   CreateChatEventDto,
+  CreateChatGatewayOrderDto,
   CreatePaymentRequestDto,
   RsvpChatEventDto,
+  SubmitPaymentUtrDto,
 } from './dto/circle.dto.js';
 
 @Controller('circle')
@@ -23,12 +25,65 @@ export class CircleCommerceController {
     return this.commerceService.createPaymentRequest(user.sub, channelId, body);
   }
 
+  @Post('payments/:paymentId/submit-utr')
+  submitPaymentUtr(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('paymentId') paymentId: string,
+    @Body() body: SubmitPaymentUtrDto,
+  ) {
+    return this.commerceService.submitPaymentUtr(
+      user.sub,
+      paymentId,
+      body.utrNumber,
+    );
+  }
+
+  @Post('payments/:paymentId/confirm')
+  confirmPaymentReceived(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('paymentId') paymentId: string,
+  ) {
+    return this.commerceService.markPaymentPaid(user.sub, paymentId);
+  }
+
   @Post('payments/:paymentId/mark-paid')
   markPaymentPaid(
     @CurrentUser() user: AuthenticatedUser,
     @Param('paymentId') paymentId: string,
   ) {
     return this.commerceService.markPaymentPaid(user.sub, paymentId);
+  }
+
+  @Post('payments/:paymentId/reject-utr')
+  rejectPaymentUtr(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('paymentId') paymentId: string,
+  ) {
+    return this.commerceService.rejectPaymentUtr(user.sub, paymentId);
+  }
+
+  @Post('payments/:paymentId/gateway-order')
+  createChatGatewayOrder(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('paymentId') paymentId: string,
+    @Body() body: CreateChatGatewayOrderDto,
+  ) {
+    return this.commerceService.createChatGatewayOrder(
+      user.sub,
+      paymentId,
+      body?.provider,
+    );
+  }
+
+  @Post('payments/:paymentId/sandbox-capture')
+  captureSandboxChatGatewayOrder(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('paymentId') paymentId: string,
+  ) {
+    return this.commerceService.captureSandboxChatGatewayOrder(
+      user.sub,
+      paymentId,
+    );
   }
 
   @Post('payments/:paymentId/cancel')
