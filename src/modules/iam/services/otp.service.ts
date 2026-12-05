@@ -3,8 +3,10 @@ import {
   BadRequestException,
   InternalServerErrorException,
   Logger,
+  OnModuleDestroy,
 } from '@nestjs/common';
-import { Redis } from '@upstash/redis';
+import { Redis as UpstashRedis } from '@upstash/redis';
+import { Redis as IoRedis } from 'ioredis';
 import * as crypto from 'crypto';
 import { MailService } from './mail.service.js';
 import { maskEmail } from '../../../common/security/security-audit.service.js';
@@ -15,28 +17,103 @@ interface OtpRecord {
 }
 
 @Injectable()
-export class OtpService {
+export class OtpService implements OnModuleDestroy {
   private readonly logger = new Logger(OtpService.name);
-  private redis: Redis | null = null;
+  private tcpRedis: IoRedis | null = null;
+  private upstashRedis: UpstashRedis | null = null;
   private inMemoryFallback = new Map<
     string,
     { code: string; expiresAt: number; attempts: number }
   >();
 
   constructor(private readonly mailService: MailService) {
-    if (
-      process.env.UPSTASH_REDIS_REST_URL &&
-      process.env.UPSTASH_REDIS_REST_TOKEN
-    ) {
-      this.redis = new Redis({
-        url: process.env.UPSTASH_REDIS_REST_URL,
-        token: process.env.UPSTASH_REDIS_REST_TOKEN,
+    const redisUrl = process.env.REDIS_URL?.trim();
+    const upstashUrl = process.env.UPSTASH_REDIS_REST_URL?.trim();
+    const upstashToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+
+    if (redisUrl) {
+      this.tcpRedis = new IoRedis(redisUrl, {
+        maxRetriesPerRequest: 2,
+        connectTimeout: 3000,
+        lazyConnect: true,
+      });
+      this.tcpRedis.on('error', () => {
+        /* handled per operation */
+      });
+      void this.tcpRedis.connect().catch((err: Error) => {
+        this.logger.warn(`OTP TCP Redis initial connect deferred: ${err.message}`);
+      });
+      this.logger.log('Connected to self-hosted TCP Redis (REDIS_URL) for OTP storage');
+    } else if (upstashUrl && upstashToken) {
+      this.upstashRedis = new UpstashRedis({
+        url: upstashUrl,
+        token: upstashToken,
       });
       this.logger.log('Connected to Upstash Redis for OTP storage');
     } else {
       this.logger.warn(
         'Redis credentials not found. Falling back to in-memory store (Local dev only)',
       );
+    }
+  }
+
+  async onModuleDestroy() {
+    try {
+      await this.tcpRedis?.quit();
+    } catch {
+      this.tcpRedis?.disconnect();
+    }
+    this.tcpRedis = null;
+  }
+
+  private get hasRedis(): boolean {
+    return this.tcpRedis !== null || this.upstashRedis !== null;
+  }
+
+  private async kvGet<T>(key: string): Promise<T | null> {
+    if (this.tcpRedis) {
+      const raw = await this.tcpRedis.get(key);
+      if (raw === null) return null;
+      try {
+        return JSON.parse(raw) as T;
+      } catch {
+        return raw as unknown as T;
+      }
+    }
+    if (this.upstashRedis) {
+      return (await this.upstashRedis.get<T>(key)) ?? null;
+    }
+    return null;
+  }
+
+  private async kvSet(key: string, value: unknown, ttlSeconds: number): Promise<void> {
+    const ttl = Math.max(1, Math.round(ttlSeconds));
+    if (this.tcpRedis) {
+      await this.tcpRedis.set(key, JSON.stringify(value), 'EX', ttl);
+      return;
+    }
+    if (this.upstashRedis) {
+      await this.upstashRedis.set(key, value, { ex: ttl });
+    }
+  }
+
+  private async kvSetKeepTtl(key: string, value: unknown): Promise<void> {
+    if (this.tcpRedis) {
+      await this.tcpRedis.set(key, JSON.stringify(value), 'KEEPTTL');
+      return;
+    }
+    if (this.upstashRedis) {
+      await this.upstashRedis.set(key, value, { keepTtl: true });
+    }
+  }
+
+  private async kvDel(key: string): Promise<void> {
+    if (this.tcpRedis) {
+      await this.tcpRedis.del(key);
+      return;
+    }
+    if (this.upstashRedis) {
+      await this.upstashRedis.del(key);
     }
   }
 
@@ -49,8 +126,8 @@ export class OtpService {
     const cooldownSeconds = 25;
 
     // Enforce per-email resend cooldown to prevent abuse across web and native clients
-    if (this.redis) {
-      const activeCooldown = await this.redis.get(cooldownKey);
+    if (this.hasRedis) {
+      const activeCooldown = await this.kvGet(cooldownKey);
       if (activeCooldown) {
         throw new BadRequestException(
           'Please wait a few seconds before requesting another verification code.',
@@ -66,15 +143,15 @@ export class OtpService {
     }
 
     // 1. Rate-limit and persist in Redis / Fallback Store
-    if (this.redis) {
-      const existing = await this.redis.get<OtpRecord>(key);
+    if (this.hasRedis) {
+      const existing = await this.kvGet<OtpRecord>(key);
       if (existing && existing.attempts >= 5) {
         throw new BadRequestException(
           'Too many verification attempts. Please wait 10 minutes.',
         );
       }
-      await this.redis.set(key, { code: otp, attempts: 0 }, { ex: ttlSeconds });
-      await this.redis.set(cooldownKey, '1', { ex: cooldownSeconds });
+      await this.kvSet(key, { code: otp, attempts: 0 }, ttlSeconds);
+      await this.kvSet(cooldownKey, '1', cooldownSeconds);
     } else {
       const existing = this.inMemoryFallback.get(key);
       if (
@@ -115,9 +192,9 @@ export class OtpService {
         `Failed to deliver OTP email to ${maskEmail(normalizedEmail)}`,
         err,
       );
-      if (this.redis) {
-        await this.redis.del(key);
-        await this.redis.del(cooldownKey);
+      if (this.hasRedis) {
+        await this.kvDel(key);
+        await this.kvDel(cooldownKey);
       } else {
         this.inMemoryFallback.delete(key);
         this.inMemoryFallback.delete(cooldownKey);
@@ -134,29 +211,25 @@ export class OtpService {
     const key = `otp:${email.toLowerCase().trim()}`;
     const trimmedInput = inputOtp.trim();
 
-    if (this.redis) {
-      const record = await this.redis.get<OtpRecord>(key);
+    if (this.hasRedis) {
+      const record = await this.kvGet<OtpRecord>(key);
       if (!record) return false;
 
       // Lockout gate (anti-brute-force)
       if (record.attempts >= 5) {
-        await this.redis.del(key);
+        await this.kvDel(key);
         throw new BadRequestException(
           'Maximum verification attempts exceeded. Request a new code.',
         );
       }
 
       if (record.code !== trimmedInput) {
-        await this.redis.set(
-          key,
-          { ...record, attempts: record.attempts + 1 },
-          { keepTtl: true },
-        );
+        await this.kvSetKeepTtl(key, { ...record, attempts: record.attempts + 1 });
         return false;
       }
 
       // One-time use: delete immediately upon success
-      await this.redis.del(key);
+      await this.kvDel(key);
       return true;
     }
 
@@ -181,41 +254,41 @@ export class OtpService {
   }
 
   async markPasswordSetupVerified(email: string): Promise<void> {
-  const key = `pwd_setup:${email.toLowerCase().trim()}`;
-  if (this.redis) {
-    await this.redis.set(key, 'true', { ex: 600 }); // 10 min window
-  } else {
-    this.inMemoryFallback.set(key, {
-      code: 'true',
-      expiresAt: Date.now() + 600 * 1000,
-      attempts: 0,
-    });
+    const key = `pwd_setup:${email.toLowerCase().trim()}`;
+    if (this.hasRedis) {
+      await this.kvSet(key, 'true', 600); // 10 min window
+    } else {
+      this.inMemoryFallback.set(key, {
+        code: 'true',
+        expiresAt: Date.now() + 600 * 1000,
+        attempts: 0,
+      });
+    }
   }
-}
 
-async consumePasswordSetupVerified(email: string): Promise<boolean> {
-  const key = `pwd_setup:${email.toLowerCase().trim()}`;
-  if (this.redis) {
-    const val = await this.redis.get(key);
-    if (!val) return false;
-    await this.redis.del(key);
+  async consumePasswordSetupVerified(email: string): Promise<boolean> {
+    const key = `pwd_setup:${email.toLowerCase().trim()}`;
+    if (this.hasRedis) {
+      const val = await this.kvGet(key);
+      if (!val) return false;
+      await this.kvDel(key);
+      return true;
+    }
+    const record = this.inMemoryFallback.get(key);
+    if (!record || record.expiresAt < Date.now()) return false;
+    this.inMemoryFallback.delete(key);
     return true;
   }
-  const record = this.inMemoryFallback.get(key);
-  if (!record || record.expiresAt < Date.now()) return false;
-  this.inMemoryFallback.delete(key);
-  return true;
-}
 
   /**
    * Atomically marks a native challenge JTI as used to prevent replay.
    */
   async consumeNativeChallenge(jti: string, ttlSeconds = 180): Promise<boolean> {
     const key = `native_challenge:${jti}`;
-    if (this.redis) {
-      const alreadyUsed = await this.redis.get(key);
+    if (this.hasRedis) {
+      const alreadyUsed = await this.kvGet(key);
       if (alreadyUsed) return false;
-      await this.redis.set(key, '1', { ex: ttlSeconds });
+      await this.kvSet(key, '1', ttlSeconds);
       return true;
     }
     const existing = this.inMemoryFallback.get(key);
