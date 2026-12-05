@@ -37,34 +37,76 @@ const DEFAULT_CATEGORIES: Array<{
   skills: string[];
 }> = [
   {
-    name: 'Fullstack & Backend Engineering',
-    slug: 'fullstack-backend',
-    description: 'Web apps, APIs, microservices, PostgreSQL, and SaaS platforms.',
-    skills: ['TypeScript', 'Next.js', 'NestJS', 'PostgreSQL', 'Prisma', 'Node.js'],
+    name: 'Software & Web Development',
+    slug: 'software-web-development',
+    description: 'Websites, SaaS platforms, APIs, backend databases, and fullstack apps.',
+    skills: ['TypeScript', 'React', 'Next.js', 'NestJS', 'PostgreSQL', 'Python'],
   },
   {
     name: 'Mobile & Cross-Platform',
     slug: 'mobile-cross-platform',
     description: 'Flutter, iOS, Android, and desktop client experiences.',
-    skills: ['Flutter', 'Dart', 'Swift', 'Kotlin', 'Material UI'],
+    skills: ['Flutter', 'Dart', 'Swift', 'Kotlin', 'React Native'],
   },
   {
-    name: 'AI & Data Systems',
+    name: 'AI, Data Science & Analytics',
     slug: 'ai-data-systems',
-    description: 'LLM workflows, RAG pipelines, Python analytics, and computer vision.',
-    skills: ['Python', 'Gemini API', 'RAG', 'PyTorch', 'FastAPI'],
+    description: 'LLM workflows, RAG pipelines, Python analytics, dashboards, and automation.',
+    skills: ['Python', 'Gemini API', 'Data Analysis', 'Excel / SQL', 'PyTorch'],
   },
   {
-    name: 'UI/UX & Product Design',
+    name: 'Design, UI/UX & Branding',
     slug: 'ui-ux-design',
-    description: 'Design systems, responsive web flows, and interactive prototypes.',
-    skills: ['Figma', 'Design Systems', 'Tailwind CSS', 'Motion UI'],
+    description: 'Logos, posters, UI/UX flows, brand kits, Figma prototypes, and packaging.',
+    skills: ['Figma', 'Logo Design', 'Graphic Design', 'Brand Identity', 'Canva'],
   },
   {
-    name: 'Cloud, DevOps & Security',
-    slug: 'cloud-devops-security',
-    description: 'CI/CD pipelines, Cloudflare, Neon, observability, and security audits.',
-    skills: ['Docker', 'PostgreSQL', 'Cloudflare', 'Security Audit', 'CI/CD'],
+    name: 'Video Editing, Motion & Photography',
+    slug: 'video-photo-production',
+    description: 'Reels, YouTube edits, motion graphics, podcasts, and campus event photography.',
+    skills: ['Premiere Pro', 'After Effects', 'Video Editing', 'Color Grading', 'Photography'],
+  },
+  {
+    name: 'Writing, Copywriting & Translation',
+    slug: 'writing-translation',
+    description: 'Articles, technical docs, SOPs, pitch decks, resumes, and translation.',
+    skills: ['Copywriting', 'Technical Writing', 'Content Strategy', 'Proofreading', 'Translation'],
+  },
+  {
+    name: 'Digital Marketing, SEO & Social Media',
+    slug: 'digital-marketing-seo',
+    description: 'SEO audits, Instagram/LinkedIn growth, performance ads, and creator campaigns.',
+    skills: ['SEO', 'Social Media', 'Meta Ads', 'Google Analytics', 'Email Marketing'],
+  },
+  {
+    name: 'Tutoring, Research & Academic Help',
+    slug: 'tutoring-research',
+    description: '1-on-1 coding/math tutoring, exam coaching, lab reports, and research surveys.',
+    skills: ['Math Tutoring', 'Research', 'LaTeX', 'Presentation Decks', 'Academic Mentoring'],
+  },
+  {
+    name: 'Finance, Accounting & Legal Docs',
+    slug: 'finance-accounting-legal',
+    description: 'Bookkeeping, GST/tax preparation, financial modeling, contracts, and agreements.',
+    skills: ['Accounting', 'Financial Modeling', 'GST Filing', 'Legal Drafting', 'Tally'],
+  },
+  {
+    name: 'Business Ops, VA & Data Entry',
+    slug: 'business-ops-va',
+    description: 'Virtual assistance, CRM cleanup, lead generation, spreadsheets, and customer support.',
+    skills: ['Virtual Assistant', 'Google Sheets', 'Data Entry', 'Lead Research', 'Notion'],
+  },
+  {
+    name: 'CAD, 3D & Hardware Engineering',
+    slug: 'cad-3d-hardware',
+    description: 'AutoCAD, SolidWorks, Blender 3D modeling, PCB layout, and IoT robotics.',
+    skills: ['AutoCAD', 'SolidWorks', 'Blender 3D', 'Arduino / ESP32', 'PCB Design'],
+  },
+  {
+    name: 'Events, Campus Logistics & General Work',
+    slug: 'events-general-work',
+    description: 'Campus event hosting, music/audio mixing, voiceovers, architecture & any custom task.',
+    skills: ['Event Management', 'Voiceover', 'Audio Mixing', 'Interior 3D', 'Custom Tasks'],
   },
 ];
 
@@ -97,7 +139,7 @@ export class MarketplaceService {
   }
 
   /**
-   * Returns marketplace categories and skills taxonomy, bootstrapping canonical entries on fresh DBs.
+   * Returns marketplace categories and skills taxonomy, seeding any missing canonical entries across professions.
    */
   async listCategories() {
     let existing = await this.prisma.category.findMany({
@@ -105,8 +147,11 @@ export class MarketplaceService {
       orderBy: { name: 'asc' },
     });
 
-    if (existing.length === 0) {
-      for (const cat of DEFAULT_CATEGORIES) {
+    const existingSlugs = new Set(existing.map((c) => c.slug));
+    const missing = DEFAULT_CATEGORIES.filter((c) => !existingSlugs.has(c.slug));
+
+    if (missing.length > 0) {
+      for (const cat of missing) {
         await this.prisma.category.upsert({
           where: { slug: cat.slug },
           create: {

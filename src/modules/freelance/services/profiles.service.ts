@@ -320,7 +320,7 @@ export class ProfilesService {
       }),
       this.prisma.proposal.findMany({
         where: { freelancerId: userId },
-        select: { id: true, status: true },
+        select: { id: true, status: true, createdAt: true },
       }),
       this.prisma.contract.findMany({
         where: { clientId: userId },
@@ -328,6 +328,7 @@ export class ProfilesService {
           id: true,
           status: true,
           agreedPriceMinor: true,
+          createdAt: true,
           milestones: { select: { amountMinor: true, status: true } },
         },
       }),
@@ -337,6 +338,7 @@ export class ProfilesService {
           id: true,
           status: true,
           agreedPriceMinor: true,
+          createdAt: true,
           milestones: { select: { amountMinor: true, status: true } },
         },
       }),
@@ -361,19 +363,80 @@ export class ProfilesService {
 
     let totalSpentMinor = 0n;
     let escrowHeldMinor = 0n;
+    const clientMilestones = { funded: 0, submitted: 0, settled: 0, pending: 0 };
     for (const ctr of clientContracts) {
       for (const ms of ctr.milestones) {
-        if (ms.status === 'SETTLED') totalSpentMinor += ms.amountMinor;
-        else if (['FUNDED', 'IN_PROGRESS', 'SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'DISPUTED'].includes(ms.status)) {
+        if (ms.status === 'SETTLED') {
+          totalSpentMinor += ms.amountMinor;
+          clientMilestones.settled += 1;
+        } else if (['SUBMITTED', 'UNDER_REVIEW', 'APPROVED'].includes(ms.status)) {
           escrowHeldMinor += ms.amountMinor;
+          clientMilestones.submitted += 1;
+        } else if (['FUNDED', 'IN_PROGRESS', 'DISPUTED'].includes(ms.status)) {
+          escrowHeldMinor += ms.amountMinor;
+          clientMilestones.funded += 1;
+        } else {
+          clientMilestones.pending += 1;
         }
       }
     }
 
     let totalEarnedMinor = 0n;
+    const freelancerMilestones = { funded: 0, submitted: 0, settled: 0, pending: 0 };
     for (const ctr of freelancerContracts) {
       for (const ms of ctr.milestones) {
-        if (ms.status === 'SETTLED') totalEarnedMinor += ms.amountMinor;
+        if (ms.status === 'SETTLED') {
+          totalEarnedMinor += ms.amountMinor;
+          freelancerMilestones.settled += 1;
+        } else if (['SUBMITTED', 'UNDER_REVIEW', 'APPROVED'].includes(ms.status)) {
+          freelancerMilestones.submitted += 1;
+        } else if (['FUNDED', 'IN_PROGRESS', 'DISPUTED'].includes(ms.status)) {
+          freelancerMilestones.funded += 1;
+        } else {
+          freelancerMilestones.pending += 1;
+        }
+      }
+    }
+
+    // Build real 6-month chart series for both Client Spend & Freelancer Earnings
+    const now = new Date();
+    const monthBuckets = Array.from({ length: 6 }, (_, idx) => {
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (5 - idx), 1));
+      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+      const label = d.toLocaleString('en-US', { month: 'short', timeZone: 'UTC' });
+      return {
+        key,
+        month: label,
+        earnedMinor: 0,
+        spentMinor: 0,
+        contractsCount: 0,
+        proposalsCount: 0,
+      };
+    });
+    const bucketMap = new Map(monthBuckets.map((b) => [b.key, b]));
+    const monthKey = (raw: unknown) => {
+      const d = raw ? new Date(raw as string | Date) : null;
+      if (!d || Number.isNaN(d.getTime())) return null;
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    };
+    for (const p of freelancerProposals as Array<{ createdAt?: Date }>) {
+      const b = bucketMap.get(monthKey(p.createdAt) || '');
+      if (b) b.proposalsCount += 1;
+    }
+    for (const ctr of clientContracts as Array<{ createdAt?: Date; milestones: Array<{ amountMinor: bigint; status: string }> }>) {
+      const b = bucketMap.get(monthKey(ctr.createdAt) || '');
+      if (!b) continue;
+      b.contractsCount += 1;
+      for (const ms of ctr.milestones || []) {
+        if (ms.status === 'SETTLED') b.spentMinor += Number(ms.amountMinor || 0n);
+      }
+    }
+    for (const ctr of freelancerContracts as Array<{ createdAt?: Date; milestones: Array<{ amountMinor: bigint; status: string }> }>) {
+      const b = bucketMap.get(monthKey(ctr.createdAt) || '');
+      if (!b) continue;
+      b.contractsCount += 1;
+      for (const ms of ctr.milestones || []) {
+        if (ms.status === 'SETTLED') b.earnedMinor += Number(ms.amountMinor || 0n);
       }
     }
 
@@ -398,6 +461,7 @@ export class ProfilesService {
           clientJobs.length > 0 ? Math.min(100, Math.round((hiredCount / clientJobs.length) * 100)) : 0,
         totalSpentMinor,
         escrowHeldMinor,
+        milestoneBreakdown: clientMilestones,
         categoryBreakdown: Object.entries(categoryCounts).map(([category, count]) => ({
           category,
           count,
@@ -419,7 +483,9 @@ export class ProfilesService {
         totalReviewsReceived: receivedReviews.length,
         totalReviewsGiven: authoredReviews.length,
         averageRatingGiven: avg(authoredReviews),
+        milestoneBreakdown: freelancerMilestones,
       },
+      monthlySeries: monthBuckets,
     });
   }
 
