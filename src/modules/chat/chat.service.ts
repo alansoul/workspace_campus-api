@@ -4,8 +4,12 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service.js';
+import { CacheService } from '../../common/cache/cache.service.js';
+import { ChatReadStateStore } from './chat-read-state.store.js';
+import { ChatMessageSearchStore } from './chat-message-search.store.js';
 import {
   type EffectivePermissionResolution,
   resolveChannelPermissions,
@@ -28,7 +32,52 @@ export type CirclePresenceStatus = (typeof CIRCLE_PRESENCE_STATUSES)[number];
 export class ChatService implements OnModuleInit {
   private readonly pendingUploadOwners = new Map<string, string>();
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly readState?: ChatReadStateStore,
+    @Optional() private readonly messageSearch?: ChatMessageSearchStore,
+    @Optional() private readonly cache?: CacheService,
+  ) {}
+
+  /** Duck-typed so tests that pass other objects as 2nd arg keep working. */
+  private advanceReadPointer(userId: string, channelId: string, messageId: string, readAt: Date) {
+    const store = this.readState as Partial<ChatReadStateStore> | undefined;
+    if (store && typeof store.advance === 'function') {
+      store.advance(userId, channelId, readAt, messageId);
+    }
+    this.invalidateConversationCache(userId);
+  }
+
+  private indexMessageForSearch(msg: any): void {
+    const searchStore = this.messageSearch as Partial<ChatMessageSearchStore> | undefined;
+    if (searchStore && typeof searchStore.indexMessage === 'function' && msg?.id) {
+      searchStore.indexMessage(msg);
+    }
+  }
+
+  private markMessageDeletedInSearch(messageId: string, hard: boolean): void {
+    const searchStore = this.messageSearch as Partial<ChatMessageSearchStore> | undefined;
+    if (searchStore && typeof searchStore.markDeleted === 'function' && messageId) {
+      searchStore.markDeleted(messageId, hard);
+    }
+  }
+
+  invalidateConversationCache(userId?: string): void {
+    const cache = this.cache as Partial<CacheService> | undefined;
+    if (!cache) return;
+    if (userId && typeof cache.del === 'function') {
+      void cache.del(`circle:convs:${userId}`);
+    } else if (typeof cache.invalidatePrefix === 'function') {
+      cache.invalidatePrefix('circle:convs:');
+    }
+  }
+
+  invalidateChannelAccessCache(channelId?: string): void {
+    const cache = this.cache as Partial<CacheService> | undefined;
+    if (cache && typeof cache.invalidatePrefix === 'function') {
+      cache.invalidatePrefix(channelId ? `chat:access:${channelId}:` : 'chat:access:');
+    }
+  }
 
   async onModuleInit() {
     const defaultChannels = ['general', 'announcements', 'random'];
@@ -342,6 +391,13 @@ export class ChatService implements OnModuleInit {
       throw new ForbiddenException('Channel access denied.');
     }
 
+    const cacheKey = `chat:access:${channelId}:${userId}`;
+    const cache = this.cache as Partial<CacheService> | undefined;
+    if (cache && typeof cache.get === 'function') {
+      const allowed = await cache.get<boolean>(cacheKey);
+      if (allowed === true) return;
+    }
+
     const channel = await (this.prisma as any).channel.findUnique({
       where: { id: channelId },
       include: { members: { where: { userId } } },
@@ -361,6 +417,9 @@ export class ChatService implements OnModuleInit {
               : 'You do not have permission to view this channel.',
           );
         }
+        if (cache && typeof cache.set === 'function') {
+          void cache.set(cacheKey, true, 20);
+        }
         return;
       }
     }
@@ -373,6 +432,10 @@ export class ChatService implements OnModuleInit {
 
     if (!isDefaultPublic && !isCreator && !isMember) {
       throw new ForbiddenException('You do not have access to this channel.');
+    }
+
+    if (cache && typeof cache.set === 'function') {
+      void cache.set(cacheKey, true, 20);
     }
   }
 
@@ -448,12 +511,15 @@ export class ChatService implements OnModuleInit {
     if (userId) {
       await this.assertChannelAccess(channelId, userId);
     }
+    // Newest `limit` messages (keyset order), returned oldest -> newest for display.
+    // The previous `orderBy asc, take limit` returned the OLDEST page forever.
+    const take = Math.min(Math.max(Number.isFinite(limit) ? Math.floor(limit) : 50, 1), 200);
     const rows = await (this.prisma as any).chatMessage.findMany({
       where: { channelId, threadId: null },
-      orderBy: { createdAt: 'asc' },
-      take: limit,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take,
     });
-    return this.hydrateMessages(rows, userId);
+    return this.hydrateMessages([...rows].reverse(), userId);
   }
 
   private serializeMessageMetadata(metadata?: Record<string, unknown> | null): string | null {
@@ -657,6 +723,8 @@ export class ChatService implements OnModuleInit {
         ...(data.fileSize !== undefined ? { fileSize: data.fileSize } : {}),
       },
     });
+    this.indexMessageForSearch(created);
+    this.invalidateConversationCache();
     const [hydrated] = await this.hydrateMessages([created], data.senderId);
     return hydrated;
   }
@@ -898,8 +966,11 @@ export class ChatService implements OnModuleInit {
     messageId: string,
   ): Promise<{ recorded: boolean; channelId: string; messageId: string; userId: string; readAt: Date }> {
     await this.assertChannelAccess(channelId, userId);
-    const flags = await this.getCirclePrivacyFlags(userId);
     const now = new Date();
+    // Private read pointer (never shown to peers). Advances even when the user
+    // disabled read-receipt ticks, so unread badges always clear.
+    this.advanceReadPointer(userId, channelId, messageId, now);
+    const flags = await this.getCirclePrivacyFlags(userId);
     if (!flags.readReceiptsEnabled) {
       return { recorded: false, channelId, messageId, userId, readAt: now };
     }
@@ -992,11 +1063,15 @@ export class ChatService implements OnModuleInit {
         });
       }
 
+      this.markMessageDeletedInSearch(messageId, false);
+      this.invalidateConversationCache();
       return { success: true, message: updated, isSoftDeleted: true, channelId: message.channelId };
     } else {
       await (this.prisma as any).chatMessage.delete({
         where: { id: messageId },
       });
+      this.markMessageDeletedInSearch(messageId, true);
+      this.invalidateConversationCache();
       return { success: true, messageId, isSoftDeleted: false, channelId: message.channelId };
     }
   }
@@ -1048,6 +1123,7 @@ export class ChatService implements OnModuleInit {
       });
     }
 
+    this.indexMessageForSearch(updated);
     return { success: true, message: updated, channelId: message.channelId };
   }
 
