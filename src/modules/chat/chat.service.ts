@@ -836,7 +836,9 @@ export class ChatService implements OnModuleInit {
       const pollRow = pollByMessageId.get(msg.id);
       const paymentRow = paymentByMessageId.get(msg.id);
       const eventRow = eventByMessageId.get(msg.id);
-      const rawSenderAvatar = msg.senderAvatarUrl ?? senderAvatarById.get(msg.senderId) ?? null;
+      const rawSenderAvatar = senderAvatarById.has(msg.senderId)
+        ? (senderAvatarById.get(msg.senderId) ?? null)
+        : (msg.senderAvatarUrl ?? null);
       const photoVis = photoVisibilityById.get(msg.senderId) ?? 'EVERYONE';
       const senderAvatarUrl =
         !rawSenderAvatar
