@@ -107,11 +107,13 @@ describe('Northstar Analytics, Saved Talent & Reviews Ledger', () => {
         { id: 'fp1', status: 'ACCEPTED' },
         { id: 'fp2', status: 'SUBMITTED' },
       ]);
+    const now = new Date();
     mockPrisma.contract.findMany
       .mockResolvedValueOnce([
         {
           id: 'c1',
           status: 'ACTIVE',
+          createdAt: now,
           agreedPriceMinor: BigInt(900000),
           milestones: [
             { amountMinor: BigInt(400000), status: 'SETTLED' },
@@ -123,6 +125,7 @@ describe('Northstar Analytics, Saved Talent & Reviews Ledger', () => {
         {
           id: 'c2',
           status: 'COMPLETED',
+          createdAt: now,
           agreedPriceMinor: BigInt(600000),
           milestones: [{ amountMinor: BigInt(600000), status: 'SETTLED' }],
         },
@@ -140,6 +143,12 @@ describe('Northstar Analytics, Saved Talent & Reviews Ledger', () => {
     expect(stats.client.totalSpentMinor).toBe(400000);
     expect(stats.client.escrowHeldMinor).toBe(500000);
     expect(stats.client.conversionRatePct).toBe(50);
+    expect(stats.client.milestoneBreakdown).toEqual({
+      funded: 1,
+      submitted: 0,
+      settled: 1,
+      pending: 0,
+    });
 
     expect(stats.freelancer.proposalsSent).toBe(2);
     expect(stats.freelancer.acceptedProposals).toBe(1);
@@ -147,6 +156,9 @@ describe('Northstar Analytics, Saved Talent & Reviews Ledger', () => {
     expect(stats.freelancer.totalEarnedMinor).toBe(600000);
     expect(stats.freelancer.loggedMinutes).toBe(245);
     expect(stats.freelancer.averageRating).toBe(4.5);
+    expect(stats.monthlySeries).toHaveLength(6);
+    expect(stats.monthlySeries[5].earnedMinor).toBe(600000);
+    expect(stats.monthlySeries[5].spentMinor).toBe(400000);
   });
 
   it('returns authored and received verified reviews summary', async () => {
