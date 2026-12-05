@@ -1,0 +1,158 @@
+import { describe, it, expect, vi } from 'vitest';
+import { ServicesMarketplaceService } from '../../../src/modules/freelance/services/services-marketplace.service.js';
+import { WorkflowGrowthService } from '../../../src/modules/freelance/services/workflow-growth.service.js';
+
+describe('Northstar Workflow V2 — Services Marketplace, Orders, Change Orders, Reputation & AI', () => {
+  it('orders a Fiverr-style service package + extras into the unified Contract + Milestone engine', async () => {
+    const createdContract = { id: 'ctr-svc-1', milestones: [{ id: 'ms-1' }] };
+    const createdOrder = {
+      id: 'ord-1',
+      serviceId: 'svc-1',
+      contractId: 'ctr-svc-1',
+      status: 'REQUIREMENTS_NEEDED',
+      totalMinor: 700000n,
+    };
+
+    const prismaMock: any = {
+      serviceListing: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'svc-1',
+          sellerId: 'seller-1',
+          title: 'I will build a React SaaS website',
+          currency: 'INR',
+          packages: [
+            {
+              id: 'pkg-std',
+              tier: 'STANDARD',
+              name: 'Standard',
+              description: '5-page responsive site',
+              priceMinor: 500000n,
+              deliveryDays: 5,
+              revisions: 3,
+            },
+          ],
+          addons: [
+            { id: 'add-1', title: 'Backend Integration', priceMinor: 200000n, extraDays: 2 },
+          ],
+          requirements: [{ id: 'req-1', question: 'Share brand logo', required: true }],
+        }),
+      },
+      freelanceNotification: { create: vi.fn().mockResolvedValue({}) },
+      $transaction: vi.fn().mockImplementation(async (cb: any) =>
+        cb({
+          contract: { create: vi.fn().mockResolvedValue(createdContract) },
+          serviceOrder: { create: vi.fn().mockResolvedValue(createdOrder) },
+          serviceListing: { update: vi.fn().mockResolvedValue({}) },
+        }),
+      ),
+    };
+
+    const svc = new ServicesMarketplaceService(prismaMock);
+    const res = await svc.createServiceOrder('buyer-1', 'svc-1', {
+      packageTier: 'STANDARD',
+      addonIds: ['add-1'],
+    });
+
+    expect(res.contract.id).toBe('ctr-svc-1');
+    expect(res.order.status).toBe('REQUIREMENTS_NEEDED');
+    expect(res.order.totalMinor).toBe(700000);
+  });
+
+  it('auto-adds a milestone when both client and freelancer approve a Change Order', async () => {
+    const milestoneCreate = vi.fn().mockResolvedValue({ id: 'ms-co-1' });
+    const contractUpdate = vi.fn().mockResolvedValue({});
+    const changeOrderUpdate = vi.fn().mockResolvedValue({
+      id: 'co-1',
+      status: 'APPROVED',
+      createdMilestoneId: 'ms-co-1',
+    });
+
+    const prismaMock: any = {
+      changeOrder: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'co-1',
+          contractId: 'ctr-1',
+          title: 'Add 5 extra pages',
+          requestedScope: '5 extra marketing pages',
+          additionalPriceMinor: 250000n,
+          clientApproved: true,
+          freelancerApproved: false,
+          status: 'PENDING',
+        }),
+      },
+      contract: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'ctr-1',
+          clientId: 'client-1',
+          freelancerId: 'fl-1',
+          currency: 'INR',
+          agreedPriceMinor: 500000n,
+          milestones: [{ id: 'ms-1' }],
+        }),
+      },
+      $transaction: vi.fn().mockImplementation(async (cb: any) =>
+        cb({
+          milestone: { create: milestoneCreate },
+          contract: { update: contractUpdate },
+          changeOrder: { update: changeOrderUpdate },
+        }),
+      ),
+    };
+
+    const growth = new WorkflowGrowthService(prismaMock);
+    const res = await growth.respondChangeOrder('co-1', 'fl-1', 'APPROVE');
+
+    expect(milestoneCreate).toHaveBeenCalledTimes(1);
+    expect(contractUpdate).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe('APPROVED');
+    expect(res.createdMilestoneId).toBe('ms-co-1');
+  });
+
+  it('computes transparent Northstar Reputation levels and generates Workflow AI drafts', async () => {
+    const prismaMock: any = {
+      user: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'fl-1',
+          fullName: 'Alan Soul',
+          avatarUrl: null,
+          universityId: 'uni-1',
+          university: { name: 'IIIT Naya Raipur', shortCode: 'IIITNR' },
+          isEmailVerified: true,
+        }),
+      },
+      freelancerProfile: {
+        findUnique: vi.fn().mockResolvedValue({
+          completedJobs: 6,
+          averageRating: 4.8,
+          kycStatus: 'VERIFIED',
+        }),
+      },
+      contract: {
+        findMany: vi.fn().mockResolvedValue([
+          { id: 'c1', clientId: 'cl-1', status: 'COMPLETED' },
+          { id: 'c2', clientId: 'cl-1', status: 'COMPLETED' },
+        ]),
+      },
+      review: {
+        findMany: vi.fn().mockResolvedValue([{ rating: 5 }, { rating: 5 }]),
+      },
+      portfolioProject: { count: vi.fn().mockResolvedValue(3) },
+      serviceListing: { count: vi.fn().mockResolvedValue(2) },
+    };
+
+    const growth = new WorkflowGrowthService(prismaMock);
+    const rep = await growth.getReputationSummary('fl-1');
+    expect(rep.level).toBe('EXPERT');
+    expect(rep.badges.some((b: any) => b.id === 'VERIFIED_UNIVERSITY')).toBe(true);
+    expect(rep.badges.some((b: any) => b.id === 'IDENTITY_VERIFIED')).toBe(true);
+
+    const ai = await growth.generateWorkflowAiAssist({
+      mode: 'SERVICE_COPY',
+      prompt: 'build a modern Next.js portfolio website',
+      budgetRupees: 3000,
+    });
+    expect(ai.output).toContain('Basic');
+    expect(ai.output).toContain('Standard');
+    expect(ai.output).toContain('Premium');
+  });
+});

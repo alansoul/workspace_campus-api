@@ -317,6 +317,8 @@ model Milestone {
   sequenceOrder Int             @default(1)
   revisionCount Int             @default(0)
   status        MilestoneStatus @default(CREATED)
+  submittedAt   DateTime?
+  autoApproveAt DateTime?
 
   deliverables  Deliverable[]
   payments      Payment[]
@@ -447,4 +449,332 @@ enum EscrowStatus {
   REFUNDED
 
   @@schema("freelance")
+}
+
+// =============================================================================
+// NORTHSTAR WORKFLOW V2: UNIFIED UPWORK × FIVERR MARKETPLACE MODELS (P0 - P3)
+// =============================================================================
+
+model PortfolioProject {
+  id            String   @id @default(uuid())
+  userId        String
+  title         String   @db.VarChar(160)
+  summary       String?  @db.VarChar(320)
+  description   String   @db.Text
+  category      String   @default("Development") @db.VarChar(80)
+  coverImageUrl String?
+  galleryJson   Json?
+  githubUrl     String?  @db.VarChar(300)
+  liveDemoUrl   String?  @db.VarChar(300)
+  techStack     String[] @default([])
+  durationText  String?  @db.VarChar(80)
+  isPinned      Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([userId, isPinned])
+  @@schema("freelance")
+  @@map("portfolio_projects")
+}
+
+model FreelanceNotification {
+  id           String   @id @default(uuid())
+  userId       String
+  kind         String   @db.VarChar(48)
+  title        String   @db.VarChar(160)
+  body         String   @db.VarChar(500)
+  linkHref     String?  @db.VarChar(240)
+  isRead       Boolean  @default(false)
+  metadataJson Json?
+  createdAt    DateTime @default(now())
+
+  @@index([userId, isRead, createdAt])
+  @@schema("freelance")
+  @@map("freelance_notifications")
+}
+
+model ServiceListing {
+  id                 String               @id @default(uuid())
+  sellerId           String
+  universityId       String?
+  title              String               @db.VarChar(180)
+  slug               String               @db.VarChar(200)
+  category           String               @default("Development") @db.VarChar(80)
+  subcategory        String?              @db.VarChar(80)
+  visibilityScope    String               @default("GLOBAL") @db.VarChar(24)
+  description        String               @db.Text
+  skills             String[]             @default([])
+  thumbnailUrl       String?
+  galleryJson        Json?
+  faqsJson           Json?
+  currency           String               @default("INR") @db.VarChar(8)
+  status             String               @default("ACTIVE") @db.VarChar(24)
+  startingPriceMinor BigInt               @default(99900)
+  deliveryDays       Int                  @default(3)
+  orderCount         Int                  @default(0)
+  ratingAvg          Float                @default(5.0)
+  packages           ServicePackage[]
+  addons             ServiceAddon[]
+  requirements       ServiceRequirement[]
+  orders             ServiceOrder[]
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+
+  @@index([status, category])
+  @@index([sellerId])
+  @@index([slug])
+  @@schema("freelance")
+  @@map("service_listings")
+}
+
+model ServicePackage {
+  id           String         @id @default(uuid())
+  serviceId    String
+  service      ServiceListing @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  tier         String         @db.VarChar(16) // BASIC | STANDARD | PREMIUM
+  name         String         @db.VarChar(80)
+  description  String         @db.VarChar(400)
+  priceMinor   BigInt
+  deliveryDays Int            @default(3)
+  revisions    Int            @default(2)
+  features     String[]       @default([])
+
+  @@index([serviceId])
+  @@schema("freelance")
+  @@map("service_packages")
+}
+
+model ServiceAddon {
+  id          String         @id @default(uuid())
+  serviceId   String
+  service     ServiceListing @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  title       String         @db.VarChar(120)
+  description String?        @db.VarChar(260)
+  priceMinor  BigInt
+  extraDays   Int            @default(0)
+
+  @@index([serviceId])
+  @@schema("freelance")
+  @@map("service_addons")
+}
+
+model ServiceRequirement {
+  id        String         @id @default(uuid())
+  serviceId String
+  service   ServiceListing @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  question  String         @db.VarChar(260)
+  fieldType String         @default("TEXT") @db.VarChar(24) // TEXT | CHOICE | FILE | LINK | CHECKBOX
+  required  Boolean        @default(true)
+  options   String[]       @default([])
+  sortOrder Int            @default(0)
+
+  @@index([serviceId])
+  @@schema("freelance")
+  @@map("service_requirements")
+}
+
+model ServiceOrder {
+  id                String         @id @default(uuid())
+  serviceId         String
+  service           ServiceListing @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  contractId        String?
+  buyerId           String
+  sellerId          String
+  packageTier       String         @default("BASIC") @db.VarChar(16)
+  basePriceMinor    BigInt
+  addonsJson        Json?
+  totalMinor        BigInt
+  currency          String         @default("INR") @db.VarChar(8)
+  deliveryDays      Int            @default(3)
+  revisionsIncluded Int            @default(2)
+  requirementsJson  Json?
+  deliveryNotes     String?        @db.Text
+  deliveryFilesJson Json?
+  status            String         @default("REQUIREMENTS_NEEDED") @db.VarChar(32)
+  dueAt             DateTime?
+  deliveredAt       DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  @@index([buyerId, status])
+  @@index([sellerId, status])
+  @@schema("freelance")
+  @@map("service_orders")
+}
+
+model SavedService {
+  id        String   @id @default(uuid())
+  userId    String
+  serviceId String
+  createdAt DateTime @default(now())
+
+  @@unique([userId, serviceId])
+  @@index([userId])
+  @@schema("freelance")
+  @@map("saved_services")
+}
+
+model CustomOffer {
+  id               String   @id @default(uuid())
+  senderId         String
+  recipientId      String
+  channelId        String?
+  title            String   @db.VarChar(160)
+  description      String   @db.Text
+  priceMinor       BigInt
+  currency         String   @default("INR") @db.VarChar(8)
+  deliveryDays     Int      @default(5)
+  revisions        Int      @default(2)
+  milestonesJson   Json?
+  requirementsJson Json?
+  status           String   @default("PENDING") @db.VarChar(24) // PENDING | ACCEPTED | DECLINED
+  contractId       String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([senderId, status])
+  @@index([recipientId, status])
+  @@schema("freelance")
+  @@map("custom_offers")
+}
+
+model TalentInvitation {
+  id           String   @id @default(uuid())
+  jobId        String
+  clientId     String
+  freelancerId String
+  message      String?  @db.VarChar(600)
+  status       String   @default("PENDING") @db.VarChar(24) // PENDING | ACCEPTED | DECLINED
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([freelancerId, status])
+  @@index([clientId, jobId])
+  @@schema("freelance")
+  @@map("talent_invitations")
+}
+
+model SavedSearch {
+  id            String   @id @default(uuid())
+  userId        String
+  kind          String   @default("JOBS") @db.VarChar(24) // JOBS | SERVICES | TALENT
+  label         String   @db.VarChar(120)
+  query         String   @db.VarChar(200)
+  filtersJson   Json?
+  alertsEnabled Boolean  @default(true)
+  createdAt     DateTime @default(now())
+
+  @@index([userId, kind])
+  @@schema("freelance")
+  @@map("saved_searches")
+}
+
+model WorkSession {
+  id                 String    @id @default(uuid())
+  contractId         String
+  userId             String
+  taskTitle          String?   @db.VarChar(160)
+  activityLabel      String    @default("Development") @db.VarChar(64)
+  memo               String?   @db.VarChar(400)
+  startedAt          DateTime  @default(now())
+  pausedAt           DateTime?
+  endedAt            DateTime?
+  durationMinutes    Int       @default(0)
+  hourlyRateMinor    BigInt    @default(0)
+  status             String    @default("ACTIVE") @db.VarChar(24) // ACTIVE | PAUSED | SUBMITTED | APPROVED | DISPUTED
+  consentScreenshots Boolean   @default(false)
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@index([contractId, userId])
+  @@index([userId, status])
+  @@schema("freelance")
+  @@map("work_sessions")
+}
+
+model ChangeOrder {
+  id                   String   @id @default(uuid())
+  contractId           String
+  requestedById        String
+  title                String   @db.VarChar(160)
+  originalScope        String   @db.Text
+  requestedScope       String   @db.Text
+  additionalPriceMinor BigInt
+  additionalDays       Int      @default(0)
+  clientApproved       Boolean  @default(false)
+  freelancerApproved   Boolean  @default(false)
+  status               String   @default("PENDING") @db.VarChar(24) // PENDING | APPROVED | REJECTED
+  createdMilestoneId   String?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  @@index([contractId, status])
+  @@schema("freelance")
+  @@map("change_orders")
+}
+
+model SubscriptionContract {
+  id               String    @id @default(uuid())
+  serviceId        String?
+  clientId         String
+  freelancerId     String
+  title            String    @db.VarChar(160)
+  billingCycle     String    @default("MONTHLY") @db.VarChar(16) // WEEKLY | MONTHLY
+  priceMinor       BigInt
+  currency         String    @default("INR") @db.VarChar(8)
+  deliverables     String[]  @default([])
+  status           String    @default("ACTIVE") @db.VarChar(24) // ACTIVE | PAUSED | CANCELLED
+  nextRenewalAt    DateTime?
+  periodsCompleted Int       @default(0)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([clientId, status])
+  @@index([freelancerId, status])
+  @@schema("freelance")
+  @@map("subscription_contracts")
+}
+
+model ConsultationOffering {
+  id               String                @id @default(uuid())
+  expertId         String
+  title            String                @db.VarChar(160)
+  description      String                @db.Text
+  durationMinutes  Int                   @default(30)
+  priceMinor       BigInt
+  currency         String                @default("INR") @db.VarChar(8)
+  topics           String[]              @default([])
+  availabilityNote String?               @db.VarChar(200)
+  isActive         Boolean               @default(true)
+  bookings         ConsultationBooking[]
+  createdAt        DateTime              @default(now())
+  updatedAt        DateTime              @updatedAt
+
+  @@index([expertId, isActive])
+  @@schema("freelance")
+  @@map("consultation_offerings")
+}
+
+model ConsultationBooking {
+  id              String               @id @default(uuid())
+  offeringId      String
+  offering        ConsultationOffering @relation(fields: [offeringId], references: [id], onDelete: Cascade)
+  expertId        String
+  clientId        String
+  scheduledAt     DateTime
+  durationMinutes Int                  @default(30)
+  priceMinor      BigInt
+  currency        String               @default("INR") @db.VarChar(8)
+  clientNotes     String?              @db.Text
+  livekitRoomName String               @db.VarChar(120)
+  status          String               @default("BOOKED") @db.VarChar(24) // BOOKED | COMPLETED | CANCELLED
+  followUpNotes   String?              @db.Text
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  @@index([expertId, scheduledAt])
+  @@index([clientId, scheduledAt])
+  @@schema("freelance")
+  @@map("consultation_bookings")
 }
