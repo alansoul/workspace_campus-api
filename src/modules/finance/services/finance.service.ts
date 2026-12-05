@@ -264,6 +264,19 @@ export class FinanceService {
       throw new BadRequestException('Malformed JSON webhook payload');
     }
 
+    return this.processVerifiedWebhook(provider, rawBody, payload, headerEventId);
+  }
+
+  /**
+   * Processes a verified or internally authenticated sandbox payment webhook payload.
+   */
+  private async processVerifiedWebhook(
+    provider: PaymentProviderType,
+    rawBody: Buffer | string,
+    payload: Record<string, unknown>,
+    headerEventId?: string,
+  ) {
+    const adapter = this.getProviderAdapter(provider);
     const parsed = adapter.parseWebhookEvent(payload, headerEventId);
     const payloadHash = crypto.createHash('sha256').update(rawBody).digest('hex');
 
@@ -902,9 +915,7 @@ export class FinanceService {
 
     const eventId = `evt_sandbox_${payment.id}`;
     if (payment.provider === PaymentProviderType.RAZORPAY_ROUTE) {
-      const secret =
-        process.env.RAZORPAY_WEBHOOK_SECRET || 'dev-sandbox-razorpay-webhook-secret';
-      const body = JSON.stringify({
+      const payload = {
         event: 'payment.captured',
         event_id: eventId,
         payload: {
@@ -918,15 +929,20 @@ export class FinanceService {
             },
           },
         },
-      });
-      const sig = crypto.createHmac('sha256', secret).update(body).digest('hex');
-      return this.handleWebhook(PaymentProviderType.RAZORPAY_ROUTE, body, sig, eventId);
+      };
+      const body = JSON.stringify(payload);
+      const configuredSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+      if (configuredSecret || !isProd) {
+        const secret = configuredSecret || 'dev-sandbox-razorpay-webhook-secret';
+        const sig = crypto.createHmac('sha256', secret).update(body).digest('hex');
+        return this.handleWebhook(PaymentProviderType.RAZORPAY_ROUTE, body, sig, eventId);
+      }
+      // Explicit FINANCE_SANDBOX_MODE=true without external webhook secrets processes after JWT & ownership verification.
+      return this.processVerifiedWebhook(PaymentProviderType.RAZORPAY_ROUTE, body, payload, eventId);
     }
 
-    const secret =
-      process.env.CASHFREE_WEBHOOK_SECRET || 'dev-sandbox-cashfree-webhook-secret';
     const ts = `${Math.floor(Date.now() / 1000)}`;
-    const body = JSON.stringify({
+    const payload = {
       type: 'PAYMENT_SUCCESS_WEBHOOK',
       event_time: ts,
       data: {
@@ -937,12 +953,18 @@ export class FinanceService {
           payment_group: 'sandbox_upi',
         },
       },
-    });
-    const sig = crypto
-      .createHmac('sha256', secret)
-      .update(`${ts}${body}`)
-      .digest('base64');
-    return this.handleWebhook(PaymentProviderType.CASHFREE_EASY_SPLIT, body, sig, eventId, ts);
+    };
+    const body = JSON.stringify(payload);
+    const configuredSecret = process.env.CASHFREE_WEBHOOK_SECRET;
+    if (configuredSecret || !isProd) {
+      const secret = configuredSecret || 'dev-sandbox-cashfree-webhook-secret';
+      const sig = crypto
+        .createHmac('sha256', secret)
+        .update(`${ts}${body}`)
+        .digest('base64');
+      return this.handleWebhook(PaymentProviderType.CASHFREE_EASY_SPLIT, body, sig, eventId, ts);
+    }
+    return this.processVerifiedWebhook(PaymentProviderType.CASHFREE_EASY_SPLIT, body, payload, eventId);
   }
 
   /**
