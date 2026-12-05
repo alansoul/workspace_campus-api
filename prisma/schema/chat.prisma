@@ -599,7 +599,14 @@ model ChatPaymentRequest {
   currency         String      @default("INR") @db.VarChar(8)
   note             String?     @db.VarChar(200)
   escrowContractId String?     @db.VarChar(120)
-  status           String      @default("PENDING") @db.VarChar(24) // PENDING | PAID | CANCELLED
+  status           String      @default("PENDING") @db.VarChar(24) // PENDING | VERIFICATION_PENDING | PAID | CANCELLED
+  utrNumber        String?     @db.VarChar(64)
+  submittedById    String?
+  submittedAt      DateTime?
+  verifiedMethod   String?     @db.VarChar(32) // UTR_PAYEE_CONFIRMED | RAZORPAY_WEBHOOK | CASHFREE_WEBHOOK | SANDBOX_GATEWAY
+  gatewayProvider  String?     @db.VarChar(32)
+  gatewayOrderId   String?     @unique @db.VarChar(120)
+  gatewayPaymentId String?     @db.VarChar(120)
   paidById         String?
   paidAt           DateTime?
   createdAt        DateTime    @default(now())

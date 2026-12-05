@@ -70,13 +70,24 @@ describe('Northstar Circle Phases 6 & 7: UPI Payments, Events & Conversation Org
     expect(created.paymentRequest.escrowContractId).toBe('escrow-42');
     expect(gateway.emitToChannel).toHaveBeenCalledWith('ch-1', 'newMessage', expect.anything());
 
-    // Non-requester cannot cancel
+    // Non-requester cannot cancel OR fake-confirm PAID
     await expect(commerce.cancelPaymentRequest('user-2', 'pay-1')).rejects.toThrow(
       /Only the requester/i,
     );
+    await expect(commerce.markPaymentPaid('user-2', 'pay-1')).rejects.toThrow(
+      /Only the payee/i,
+    );
 
-    const paid = await commerce.markPaymentPaid('user-2', 'pay-1');
+    // Payer submits 12-digit UPI UTR -> VERIFICATION_PENDING
+    const submitted = await commerce.submitPaymentUtr('user-2', 'pay-1', '428910445566');
+    expect(submitted.status).toBe('VERIFICATION_PENDING');
+    expect(submitted.utrNumber).toBe('428910445566');
+    expect(submitted.submittedById).toBe('user-2');
+
+    // Requester (payee) confirms receipt -> PAID
+    const paid = await commerce.markPaymentPaid('user-1', 'pay-1');
     expect(paid.status).toBe('PAID');
+    expect(paid.verifiedMethod).toBe('UTR_PAYEE_CONFIRMED');
     expect(paid.paidById).toBe('user-2');
     expect(gateway.emitToChannel).toHaveBeenCalledWith(
       'ch-1',

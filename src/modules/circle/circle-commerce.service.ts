@@ -3,10 +3,14 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { PaymentProviderType } from '@prisma/client';
 import { PrismaService } from '../../prisma.service.js';
 import { ChatGateway } from '../chat/chat.gateway.js';
 import { ChatService } from '../chat/chat.service.js';
+import { isSandboxEnabled } from '../finance/providers/payment-provider.interface.js';
+import { FinanceService } from '../finance/services/finance.service.js';
 import {
   CreateChatEventDto,
   CreatePaymentRequestDto,
@@ -14,6 +18,7 @@ import {
 } from './dto/circle.dto.js';
 
 const UPI_VPA_REGEX = /^[a-zA-Z0-9.\-_]{2,64}@[a-zA-Z0-9]{2,32}$/;
+const UTR_REGEX = /^[A-Za-z0-9]{8,32}$/;
 
 @Injectable()
 export class CircleCommerceService {
@@ -21,6 +26,7 @@ export class CircleCommerceService {
     private readonly prisma: PrismaService,
     private readonly chatService: ChatService,
     private readonly chatGateway: ChatGateway,
+    @Optional() private readonly financeService?: FinanceService,
   ) {}
 
   private async resolveSenderName(userId: string): Promise<string> {
@@ -105,7 +111,19 @@ export class CircleCommerceService {
     return hydratedMessage;
   }
 
-  async markPaymentPaid(userId: string, paymentId: string) {
+  /**
+   * Step 1 of secure P2P UPI flow:
+   * Payer transfers money in GPay/PhonePe/Paytm and submits the 12-digit UTR / Ref ID.
+   * Status moves to VERIFICATION_PENDING — only the requester (payee) can confirm receipt.
+   */
+  async submitPaymentUtr(userId: string, paymentId: string, utrNumber: string) {
+    const cleanUtr = utrNumber.trim().replace(/\s+/g, '');
+    if (!UTR_REGEX.test(cleanUtr)) {
+      throw new BadRequestException(
+        'Enter a valid UPI UTR / Reference number (8–32 alphanumeric characters).',
+      );
+    }
+
     const repo = (this.prisma as any).chatPaymentRequest;
     const existing = await repo?.findUnique?.({ where: { id: paymentId } });
     if (!existing) {
@@ -123,7 +141,200 @@ export class CircleCommerceService {
     const updated = await repo.update({
       where: { id: paymentId },
       data: {
+        status: 'VERIFICATION_PENDING',
+        utrNumber: cleanUtr,
+        submittedById: userId,
+        submittedAt: new Date(),
+      },
+    });
+
+    const summary = this.chatService.formatPaymentRequestSummary(updated);
+    this.chatGateway.emitToChannel?.(existing.channelId, 'circle:payment:updated', {
+      channelId: existing.channelId,
+      messageId: existing.messageId,
+      paymentRequest: summary,
+      actorUserId: userId,
+    });
+    return summary;
+  }
+
+  /**
+   * Step 2 of secure P2P UPI flow:
+   * Only the requester (payee who received the funds in their bank) can confirm PAID.
+   */
+  async markPaymentPaid(userId: string, paymentId: string) {
+    const repo = (this.prisma as any).chatPaymentRequest;
+    const existing = await repo?.findUnique?.({ where: { id: paymentId } });
+    if (!existing) {
+      throw new NotFoundException('Payment request not found.');
+    }
+    await this.chatService.assertChannelAccess(existing.channelId, userId);
+
+    if (existing.requesterId !== userId) {
+      throw new ForbiddenException(
+        'Only the payee (requester) can confirm receipt. Submit your UPI UTR reference so the payee can verify and confirm.',
+      );
+    }
+    if (existing.status === 'CANCELLED') {
+      throw new BadRequestException('This payment request was cancelled.');
+    }
+    if (existing.status === 'PAID') {
+      return this.chatService.formatPaymentRequestSummary(existing);
+    }
+
+    const updated = await repo.update({
+      where: { id: paymentId },
+      data: {
         status: 'PAID',
+        verifiedMethod: 'UTR_PAYEE_CONFIRMED',
+        paidById: existing.submittedById || userId,
+        paidAt: new Date(),
+      },
+    });
+
+    const summary = this.chatService.formatPaymentRequestSummary(updated);
+    this.chatGateway.emitToChannel?.(existing.channelId, 'circle:payment:updated', {
+      channelId: existing.channelId,
+      messageId: existing.messageId,
+      paymentRequest: summary,
+      actorUserId: userId,
+    });
+    return summary;
+  }
+
+  async rejectPaymentUtr(userId: string, paymentId: string) {
+    const repo = (this.prisma as any).chatPaymentRequest;
+    const existing = await repo?.findUnique?.({ where: { id: paymentId } });
+    if (!existing) {
+      throw new NotFoundException('Payment request not found.');
+    }
+    if (existing.requesterId !== userId) {
+      throw new ForbiddenException('Only the payee can reject a submitted UTR.');
+    }
+    if (existing.status === 'PAID') {
+      throw new BadRequestException('Confirmed payments cannot be rejected.');
+    }
+
+    const updated = await repo.update({
+      where: { id: paymentId },
+      data: {
+        status: 'PENDING',
+        utrNumber: null,
+        submittedById: null,
+        submittedAt: null,
+      },
+    });
+
+    const summary = this.chatService.formatPaymentRequestSummary(updated);
+    this.chatGateway.emitToChannel?.(existing.channelId, 'circle:payment:updated', {
+      channelId: existing.channelId,
+      messageId: existing.messageId,
+      paymentRequest: summary,
+      actorUserId: userId,
+    });
+    return summary;
+  }
+
+  async createChatGatewayOrder(
+    userId: string,
+    paymentId: string,
+    provider?: 'RAZORPAY_ROUTE' | 'CASHFREE_EASY_SPLIT',
+  ) {
+    const repo = (this.prisma as any).chatPaymentRequest;
+    const existing = await repo?.findUnique?.({ where: { id: paymentId } });
+    if (!existing) {
+      throw new NotFoundException('Payment request not found.');
+    }
+    await this.chatService.assertChannelAccess(existing.channelId, userId);
+
+    if (existing.status === 'PAID') {
+      throw new BadRequestException('This payment request is already paid.');
+    }
+    if (existing.status === 'CANCELLED') {
+      throw new BadRequestException('This payment request was cancelled.');
+    }
+    if (!this.financeService) {
+      throw new BadRequestException('Payment gateway service is unavailable.');
+    }
+
+    const providerEnum =
+      provider === 'CASHFREE_EASY_SPLIT'
+        ? PaymentProviderType.CASHFREE_EASY_SPLIT
+        : PaymentProviderType.RAZORPAY_ROUTE;
+
+    const order = await this.financeService.createDirectGatewayOrder({
+      amountMinor: BigInt(existing.amountPaise),
+      currency: existing.currency || 'INR',
+      receipt: `chat_${existing.id.slice(0, 12)}`,
+      provider: providerEnum,
+      notes: {
+        chatPaymentId: existing.id,
+        channelId: existing.channelId,
+        userId,
+        payeeUpi: existing.upiId,
+        note: existing.note || 'Northstar Circle Payment',
+      },
+    });
+
+    const updated = await repo.update({
+      where: { id: paymentId },
+      data: {
+        gatewayProvider: providerEnum,
+        gatewayOrderId: order.providerOrderId,
+      },
+    });
+
+    const summary = this.chatService.formatPaymentRequestSummary(updated);
+    this.chatGateway.emitToChannel?.(existing.channelId, 'circle:payment:updated', {
+      channelId: existing.channelId,
+      messageId: existing.messageId,
+      paymentRequest: summary,
+      actorUserId: userId,
+    });
+
+    return {
+      paymentRequest: summary,
+      order,
+    };
+  }
+
+  async captureSandboxChatGatewayOrder(userId: string, paymentId: string) {
+    const isRazorpayLive =
+      !isSandboxEnabled() &&
+      Boolean(process.env.RAZORPAY_KEY_ID?.trim()) &&
+      Boolean(process.env.RAZORPAY_KEY_SECRET?.trim());
+    const isCashfreeLive =
+      !isSandboxEnabled() &&
+      Boolean(process.env.CASHFREE_APP_ID?.trim()) &&
+      Boolean(process.env.CASHFREE_SECRET_KEY?.trim());
+
+    const repo = (this.prisma as any).chatPaymentRequest;
+    const existing = await repo?.findUnique?.({ where: { id: paymentId } });
+    if (!existing) {
+      throw new NotFoundException('Payment request not found.');
+    }
+    await this.chatService.assertChannelAccess(existing.channelId, userId);
+
+    const providerIsLive =
+      existing.gatewayProvider === 'CASHFREE_EASY_SPLIT'
+        ? isCashfreeLive
+        : isRazorpayLive;
+
+    if (providerIsLive) {
+      throw new ForbiddenException(
+        'Sandbox capture is disabled while live payment gateway keys are active. Complete payment via checkout webhook.',
+      );
+    }
+    if (!existing.gatewayOrderId) {
+      throw new BadRequestException('Initialize a gateway order first.');
+    }
+
+    const updated = await repo.update({
+      where: { id: paymentId },
+      data: {
+        status: 'PAID',
+        verifiedMethod: 'SANDBOX_GATEWAY',
+        gatewayPaymentId: `pay_sandbox_${Date.now()}`,
         paidById: userId,
         paidAt: new Date(),
       },
