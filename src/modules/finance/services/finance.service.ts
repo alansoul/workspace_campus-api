@@ -713,7 +713,9 @@ export class FinanceService {
     }
 
     const sandboxAutoVerify =
-      process.env.NODE_ENV !== 'production' && isSandboxEnabled();
+      (process.env.NODE_ENV !== 'production' ||
+        process.env.FINANCE_SANDBOX_MODE === 'true') &&
+      isSandboxEnabled();
 
     const account = await this.prisma.providerAccount.create({
       data: {
@@ -872,12 +874,22 @@ export class FinanceService {
   }
 
   /**
-   * Executes an authentic server-signed sandbox webhook capture for localhost development ONLY.
-   * Blocked unconditionally in production or when FINANCE_SANDBOX_MODE=false.
+   * Executes an authentic server-signed sandbox webhook capture for local development or
+   * deployments with FINANCE_SANDBOX_MODE=true explicitly enabled (and no live gateway keys).
+   * Blocked in production when FINANCE_SANDBOX_MODE is unset/'false' or when live keys exist.
    */
   async simulateSandboxCaptureForClient(paymentId: string, clientId: string) {
-    if (process.env.NODE_ENV === 'production' || !isSandboxEnabled()) {
-      throw new ForbiddenException('Sandbox payment simulation is disabled in production.');
+    const isProd = process.env.NODE_ENV === 'production';
+    const explicitProdSandbox = process.env.FINANCE_SANDBOX_MODE === 'true';
+    const hasLiveGatewayKeys = Boolean(
+      (process.env.RAZORPAY_KEY_ID?.trim() && process.env.RAZORPAY_KEY_SECRET?.trim()) ||
+      (process.env.CASHFREE_APP_ID?.trim() && process.env.CASHFREE_SECRET_KEY?.trim()),
+    );
+
+    if ((isProd && (!explicitProdSandbox || hasLiveGatewayKeys)) || !isSandboxEnabled()) {
+      throw new ForbiddenException(
+        'Sandbox payment simulation is disabled in production unless FINANCE_SANDBOX_MODE=true is set without live gateway keys.',
+      );
     }
 
     const payment = await this.prisma.payment.findUnique({
