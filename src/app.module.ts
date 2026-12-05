@@ -15,6 +15,8 @@ import { ChatModule } from './modules/chat/chat.module.js';
 import { CircleModule } from './modules/circle/circle.module.js';
 import { AiModule } from './modules/ai/ai.module.js';
 import { CopilotModule } from './modules/copilot/copilot.module.js';
+import { MongoModule } from './common/mongo/mongo.module.js';
+import { CacheModule } from './common/cache/cache.module.js';
 
 @Module({
   imports: [
@@ -23,6 +25,8 @@ import { CopilotModule } from './modules/copilot/copilot.module.js';
       ttl: 60000, // 1 minute window
       limit: 180, // resilient global ceiling per IP across dashboard/chat/mobile bursts
     }]),
+    MongoModule,
+    CacheModule,
     IamModule,
     UniversityModule,
     FreelanceModule,

@@ -4,6 +4,8 @@ import type { Response } from 'express';
 import { PrismaService } from '../../prisma.service.js';
 import { MailService } from '../iam/services/mail.service.js';
 import { CloudStorageService } from '../../common/storage/cloud-storage.service.js';
+import { MongoService } from '../../common/mongo/mongo.service.js';
+import { CacheService } from '../../common/cache/cache.service.js';
 
 @Controller('health')
 export class HealthController {
@@ -11,6 +13,8 @@ export class HealthController {
     private readonly prisma: PrismaService,
     private readonly mailService: MailService,
     @Optional() private readonly cloudStorage?: CloudStorageService,
+    @Optional() private readonly mongo?: MongoService,
+    @Optional() private readonly cache?: CacheService,
   ) {}
 
   @Get()
@@ -46,6 +50,21 @@ export class HealthController {
             process.env.UPSTASH_REDIS_REST_TOKEN,
         ),
         sentryConfigured: Boolean(process.env.SENTRY_DSN),
+        mongo: this.mongo?.getStatus() ?? {
+          configured: false,
+          connected: false,
+          circuitOpen: false,
+          database: null,
+          lastError: null,
+        },
+        cache: this.cache?.getStats() ?? {
+          redisConfigured: false,
+          l1Entries: 0,
+          l1Hits: 0,
+          l2Hits: 0,
+          misses: 0,
+          hitRatePct: 0,
+        },
         mail,
         storage: this.cloudStorage?.getStatus() ?? {
           activeProvider: 'local',

@@ -3,10 +3,14 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service.js';
+import { CacheService } from '../../common/cache/cache.service.js';
 import { ChatGateway } from '../chat/chat.gateway.js';
 import { ChatService } from '../chat/chat.service.js';
+import { ChatReadStateStore } from '../chat/chat-read-state.store.js';
+import { ChatMessageSearchStore } from '../chat/chat-message-search.store.js';
 import {
   RegisterCircleDeviceDto,
   SendCircleMessageDto,
@@ -15,13 +19,125 @@ import {
   UpdateConversationStateDto,
 } from './dto/circle.dto.js';
 
+/** Unread badges stop counting here ("99+"), which also bounds the SQL work. */
+const UNREAD_CAP = 99;
+/** Parallelism cap for per-conversation unread queries (small DB pool on free tiers). */
+const UNREAD_QUERY_CONCURRENCY = 6;
+
 @Injectable()
 export class CircleService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly chatService: ChatService,
     private readonly chatGateway: ChatGateway,
+    @Optional() private readonly readState?: ChatReadStateStore,
+    @Optional() private readonly messageSearch?: ChatMessageSearchStore,
+    @Optional() private readonly cache?: CacheService,
   ) {}
+
+  /**
+   * Last-read timestamp per conversation. Fast path: ONE Mongo primary-key
+   * query. Conversations without a pointer (legacy users) are derived once
+   * from per-message receipts via a grouped MAX query, then seeded into Mongo.
+   */
+  private async resolveLastReadByChannel(
+    userId: string,
+    channelIds: string[],
+  ): Promise<Map<string, number>> {
+    const lastRead = new Map<string, number>();
+    const store = this.readState as Partial<ChatReadStateStore> | undefined;
+    const mongoReady = Boolean(store && typeof store.isEnabled === 'function' && store.isEnabled());
+
+    let pointers: Map<string, Date> | null = null;
+    if (mongoReady) {
+      pointers = (await store!.getMany!(userId, channelIds)) ?? null;
+      for (const [id, d] of pointers ?? []) lastRead.set(id, d.getTime());
+    }
+
+    const missing = channelIds.filter((id) => !lastRead.has(id));
+    if (missing.length === 0) return lastRead;
+
+    const receiptRepo = (this.prisma as any).messageReadReceipt;
+    const derived = new Map<string, number>();
+    if (receiptRepo?.groupBy) {
+      const grouped = await receiptRepo.groupBy({
+        by: ['channelId'],
+        where: { userId, channelId: { in: missing } },
+        _max: { readAt: true },
+      });
+      for (const row of grouped || []) {
+        const at = row?._max?.readAt;
+        if (at) derived.set(row.channelId, new Date(at).getTime());
+      }
+    } else if (receiptRepo?.findMany) {
+      const rows = await receiptRepo.findMany({
+        where: { userId, channelId: { in: missing } },
+        select: { channelId: true, readAt: true },
+      });
+      for (const rec of rows || []) {
+        const ts = new Date(rec.readAt).getTime();
+        if (ts > (derived.get(rec.channelId) ?? 0)) derived.set(rec.channelId, ts);
+      }
+    }
+
+    for (const [id, ts] of derived) lastRead.set(id, ts);
+    if (pointers && derived.size > 0 && typeof store!.seed === 'function') {
+      store!.seed(userId, new Map([...derived].map(([id, ts]) => [id, new Date(ts)])));
+    }
+    return lastRead;
+  }
+
+  /**
+   * Per-conversation unread counts (messages from others newer than the read
+   * pointer). Conversations whose latest message is already read cost ZERO
+   * extra queries; the rest use an indexed, capped query. This replaces the old
+   * global "newest 400 messages across all chats" scan, which starved quiet
+   * conversations (unread showed 0 whenever a busy channel existed).
+   */
+  private async computeUnreadByChannel(
+    userId: string,
+    conversations: Array<{ id: string; lastMessageAt?: Date | string | null }>,
+  ): Promise<Map<string, number>> {
+    const unread = new Map<string, number>();
+    const msgRepo = (this.prisma as any).chatMessage;
+    if (conversations.length === 0 || !msgRepo?.findMany) return unread;
+
+    const lastRead = await this.resolveLastReadByChannel(
+      userId,
+      conversations.map((c) => c.id),
+    );
+
+    const needsCount = conversations.filter((c) => {
+      if (!c.lastMessageAt) return true;
+      return new Date(c.lastMessageAt).getTime() > (lastRead.get(c.id) ?? 0);
+    });
+
+    for (let i = 0; i < needsCount.length; i += UNREAD_QUERY_CONCURRENCY) {
+      const batch = needsCount.slice(i, i + UNREAD_QUERY_CONCURRENCY);
+      const counts = await Promise.all(
+        batch.map(async (c) => {
+          const since = lastRead.get(c.id) ?? 0;
+          const rows = await msgRepo.findMany({
+            where: {
+              channelId: c.id,
+              senderId: { not: userId },
+              isDeleted: false,
+              threadId: null,
+              ...(since > 0 ? { createdAt: { gt: new Date(since) } } : {}),
+            },
+            select: { id: true },
+            orderBy: { createdAt: 'desc' },
+            take: UNREAD_CAP,
+          });
+          return [c.id, Array.isArray(rows) ? rows.length : 0] as const;
+        }),
+      );
+      for (const [id, n] of counts) {
+        if (n > 0) unread.set(id, n);
+      }
+    }
+    return unread;
+  }
 
   private defaultPreferences(userId: string) {
     return {
@@ -465,9 +581,17 @@ export class CircleService {
   }
 
   async listConversations(userId: string) {
+    const cache = this.cache as Partial<CacheService> | undefined;
+    if (cache && typeof cache.getOrSet === 'function') {
+      return cache.getOrSet(`circle:convs:${userId}`, 8, () =>
+        this.computeConversationList(userId),
+      );
+    }
+    return this.computeConversationList(userId);
+  }
+
+  private async computeConversationList(userId: string) {
     const stateRepo = (this.prisma as any).conversationUserState;
-    const receiptRepo = (this.prisma as any).messageReadReceipt;
-    const msgRepo = (this.prisma as any).chatMessage;
 
     const [channels, directConversations, blockedRows, stateRows] = await Promise.all([
       (this.prisma as any).channel.findMany({
@@ -482,7 +606,8 @@ export class CircleService {
           ],
         },
         include: {
-          members: true,
+          // Count only: loading every member row of every channel was pure fan-out.
+          _count: { select: { members: true } },
           messages: {
             take: 1,
             orderBy: { createdAt: 'desc' },
@@ -514,45 +639,13 @@ export class CircleService {
       (stateRows || []).map((s: any) => [s.channelId, s]),
     );
 
-    const allChannelIds = [
-      ...channels.map((c: any) => c.id),
-      ...(directConversations as any[]).map((d: any) => d.id),
-    ];
-
-    const unreadByChannel = new Map<string, number>();
-    if (allChannelIds.length > 0 && receiptRepo?.findMany && msgRepo?.findMany) {
-      const [receipts, recentMessages] = await Promise.all([
-        receiptRepo.findMany({
-          where: { userId, channelId: { in: allChannelIds } },
-          select: { channelId: true, readAt: true },
-        }),
-        msgRepo.findMany({
-          where: {
-            channelId: { in: allChannelIds },
-            senderId: { not: userId },
-            isDeleted: false,
-            threadId: null,
-          },
-          select: { channelId: true, createdAt: true },
-          orderBy: { createdAt: 'desc' },
-          take: 400,
-        }),
-      ]);
-
-      const lastReadAtByChannel = new Map<string, number>();
-      for (const rec of receipts || []) {
-        const ts = new Date(rec.readAt).getTime();
-        const prev = lastReadAtByChannel.get(rec.channelId) ?? 0;
-        if (ts > prev) lastReadAtByChannel.set(rec.channelId, ts);
-      }
-
-      for (const m of recentMessages || []) {
-        const lastRead = lastReadAtByChannel.get(m.channelId) ?? 0;
-        if (new Date(m.createdAt).getTime() > lastRead) {
-          unreadByChannel.set(m.channelId, (unreadByChannel.get(m.channelId) ?? 0) + 1);
-        }
-      }
-    }
+    const unreadByChannel = await this.computeUnreadByChannel(userId, [
+      ...channels.map((c: any) => ({ id: c.id, lastMessageAt: c.messages?.[0]?.createdAt })),
+      ...(directConversations as any[]).map((d: any) => ({
+        id: d.id,
+        lastMessageAt: d.messages?.[0]?.createdAt,
+      })),
+    ]);
 
     const resolveState = (channelId: string) => {
       const s = stateByChannelId.get(channelId);
@@ -576,7 +669,7 @@ export class CircleService {
         isDirect: false,
         isPrivate: Boolean(ch.isPrivate),
         slowModeSeconds: ch.slowModeSeconds ?? 0,
-        memberCount: Array.isArray(ch.members) ? ch.members.length : 0,
+        memberCount: ch._count?.members ?? (Array.isArray(ch.members) ? ch.members.length : 0),
         lastMessage: ch.messages?.[0] ?? null,
         unreadCount: unreadByChannel.get(ch.id) ?? 0,
         userState: resolveState(ch.id),
@@ -645,6 +738,11 @@ export class CircleService {
       },
       update: updateData,
     });
+
+    const cache = this.cache as Partial<CacheService> | undefined;
+    if (cache && typeof cache.del === 'function') {
+      void cache.del(`circle:convs:${userId}`);
+    }
 
     return {
       channelId,
@@ -1018,6 +1116,46 @@ export class CircleService {
     }
 
     const safeLimit = Math.min(Math.max(limit, 1), 50);
+
+    // Fast path: MongoDB weighted $text index (O(log N) inverted index, relevance-ranked).
+    // Automatically falls back to PostgreSQL when Mongo is unconfigured/unavailable or
+    // returns empty (e.g., pre-backfill history).
+    const searchStore = this.messageSearch as Partial<ChatMessageSearchStore> | undefined;
+    if (searchStore && typeof searchStore.isEnabled === 'function' && searchStore.isEnabled()) {
+      const mongoHits = await searchStore.search!(targetChannelIds, q, safeLimit);
+      if (Array.isArray(mongoHits) && mongoHits.length > 0) {
+        const hitChannelIds = Array.from(new Set(mongoHits.map((m) => m.channelId)));
+        const channelMetaRows = (this.prisma as any).channel?.findMany
+          ? await (this.prisma as any).channel.findMany({
+              where: { id: { in: hitChannelIds } },
+              select: { id: true, name: true, isDirect: true, type: true },
+            })
+          : [];
+        const channelById = new Map<string, any>(
+          (channelMetaRows || []).map((c: any) => [c.id, c]),
+        );
+        const results = mongoHits.map((doc) => ({
+          id: doc._id,
+          channelId: doc.channelId,
+          senderId: doc.senderId,
+          senderName: doc.senderName,
+          content: doc.content,
+          messageType: doc.messageType,
+          fileName: doc.fileName ?? null,
+          fileUrl: doc.fileUrl ?? null,
+          isDeleted: false,
+          isEdited: Boolean(doc.isEdited),
+          createdAt: doc.createdAt,
+          channel: channelById.get(doc.channelId) ?? { id: doc.channelId, name: 'channel', isDirect: false, type: 'TEXT' },
+        }));
+        return {
+          results,
+          total: results.length,
+          engine: 'mongodb' as const,
+        };
+      }
+    }
+
     const results = await (this.prisma as any).chatMessage.findMany({
       where: {
         channelId: { in: targetChannelIds },
@@ -1036,6 +1174,7 @@ export class CircleService {
     return {
       results,
       total: results.length,
+      engine: 'postgres' as const,
     };
   }
 
