@@ -332,6 +332,9 @@ describe('Northstar Task 5: Double-Entry Ledger, Dual Payment Providers & Signed
     );
 
     const overview = (await overviewService.getFinancialOverview('u-free')) as any;
+    expect(() => JSON.stringify(overview)).not.toThrow();
+    expect(overview.balances.availableBalanceMinor).toBe(270000);
+    expect(overview.balancesByCurrency.INR.availableBalanceMinor).toBe(270000);
     expect(overview.summary.grossSettledMinor).toBe(300000);
     expect(overview.summary.totalCommissionMinor).toBe(30000);
     expect(overview.summary.netSettledMinor).toBe(270000);

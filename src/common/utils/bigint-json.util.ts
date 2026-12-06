@@ -5,7 +5,7 @@ const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
  * Recursively converts Prisma `BigInt` fields into JSON-safe numbers when within
  * JS safe integer bounds, or exact decimal strings when larger.
  */
-export function toJsonSafe<T>(value: T, seen = new WeakSet<object>()): T {
+export function toJsonSafe<T>(value: T, seen = new WeakMap<object, unknown>()): T {
   if (typeof value === 'bigint') {
     const converted =
       value <= MAX_SAFE_BIGINT && value >= MIN_SAFE_BIGINT ? Number(value) : value.toString();
@@ -21,15 +21,20 @@ export function toJsonSafe<T>(value: T, seen = new WeakSet<object>()): T {
   }
 
   if (seen.has(value)) {
-    return value;
+    return seen.get(value) as T;
   }
-  seen.add(value);
 
   if (Array.isArray(value)) {
-    return value.map((item) => toJsonSafe(item, seen)) as unknown as T;
+    const output: unknown[] = [];
+    seen.set(value, output);
+    for (const item of value) {
+      output.push(toJsonSafe(item, seen));
+    }
+    return output as unknown as T;
   }
 
   const output: Record<string, unknown> = {};
+  seen.set(value, output);
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
     output[key] = toJsonSafe(entry, seen);
   }

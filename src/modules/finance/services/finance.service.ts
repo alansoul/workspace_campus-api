@@ -1106,10 +1106,10 @@ export class FinanceService {
       .reduce((sum: bigint, p: any) => sum + BigInt(p.amountMinor ?? 0), 0n);
 
     return toJsonSafe({
-      balances,
+      balances: { ...balances },
       balancesByCurrency: {
-        INR: inrBalances,
-        USD: usdBalances,
+        INR: { ...inrBalances },
+        USD: { ...usdBalances },
       },
       summary: {
         grossSettledMinor,
