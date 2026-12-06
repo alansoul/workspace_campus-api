@@ -282,4 +282,60 @@ describe('Northstar Task 5: Double-Entry Ledger, Dual Payment Providers & Signed
       }),
     ).rejects.toThrow(BadRequestException);
   });
+
+  it('computes 10% commission summary and degrades cleanly if a sub-query fails in getFinancialOverview', async () => {
+    const overviewPrisma = {
+      ledgerAccount: { findUnique: vi.fn().mockResolvedValue({ id: 'acc-1' }) },
+      ledgerEntry: {
+        findMany: vi
+          .fn()
+          .mockResolvedValue([{ direction: LedgerDirection.CREDIT, amountMinor: BigInt(270000) }]),
+      },
+      payment: {
+        findMany: vi.fn().mockResolvedValueOnce([
+          {
+            id: 'pay-ov-1',
+            providerOrderId: 'order_rzp_ov1',
+            amountMinor: BigInt(300000),
+            currency: 'INR',
+            status: PaymentOrderStatus.CAPTURED,
+          },
+        ]),
+      },
+      payout: {
+        findMany: vi.fn().mockRejectedValueOnce(new Error('transient payout error')),
+      },
+      invoice: {
+        findMany: vi.fn().mockResolvedValueOnce([
+          {
+            id: 'inv-ov-1',
+            invoiceNumber: 'INV-2026-OV01',
+            subtotalMinor: BigInt(300000),
+            platformFeeMinor: BigInt(30000),
+            taxMinor: BigInt(0),
+            totalMinor: BigInt(300000),
+            currency: 'INR',
+            contract: { id: 'ctr-1', title: 'Promo Reel', commissionBps: 1000 },
+          },
+        ]),
+      },
+      providerAccount: {
+        findMany: vi.fn().mockResolvedValueOnce([]),
+      },
+    } as any;
+
+    const overviewService = new FinanceService(
+      overviewPrisma,
+      new LedgerService(overviewPrisma),
+      new RazorpayProvider(),
+      new CashfreeProvider(),
+    );
+
+    const overview = (await overviewService.getFinancialOverview('u-free')) as any;
+    expect(overview.summary.grossSettledMinor).toBe(300000);
+    expect(overview.summary.totalCommissionMinor).toBe(30000);
+    expect(overview.summary.netSettledMinor).toBe(270000);
+    expect(overview.invoices[0].netPayoutMinor).toBe(270000);
+    expect(overview.payouts).toEqual([]);
+  });
 });

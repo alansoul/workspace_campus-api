@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -36,6 +37,8 @@ import {
 
 @Injectable()
 export class FinanceService {
+  private readonly logger = new Logger(FinanceService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly ledgerService: LedgerService,
@@ -968,47 +971,137 @@ export class FinanceService {
   }
 
   /**
-   * Returns complete ledger-backed balances, payouts, payments, and beneficiary accounts.
+   * Returns complete ledger-backed balances, payouts, payments, 10% commission totals,
+   * and enriched GST tax invoices. Each sub-query degrades safely instead of failing
+   * the entire overview if any relation is transiently unavailable.
    */
   async getFinancialOverview(userId: string, preferredCurrency = 'INR') {
+    const safeRun = async <T>(label: string, fallback: T, fn: () => Promise<T>): Promise<T> => {
+      try {
+        const res = await fn();
+        return res ?? fallback;
+      } catch (err) {
+        this.logger.warn(
+          `getFinancialOverview.${label} fallback for user=${userId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        return fallback;
+      }
+    };
+
+    const zeroBalance = (currency: string) => ({
+      currency,
+      availableBalanceMinor: 0n,
+      withdrawnTotalMinor: 0n,
+    });
+
     const [inrBalances, usdBalances, payments, payouts, invoices, providerAccounts] =
       await Promise.all([
-        this.ledgerService.getUserFinancialBalances(userId, 'INR'),
-        this.ledgerService.getUserFinancialBalances(userId, 'USD'),
-        this.prisma.payment.findMany({
-          where: {
-            OR: [
-              { clientId: userId },
-              { milestone: { contract: { freelancerId: userId } } },
-            ],
-          },
-          orderBy: { createdAt: 'desc' },
-          take: 30,
-          include: {
-            milestone: { select: { id: true, title: true, status: true, contractId: true } },
-          },
-        }),
-        this.prisma.payout.findMany({
-          where: { userId },
-          orderBy: { createdAt: 'desc' },
-          take: 30,
-        }),
-        this.prisma.invoice.findMany({
-          where: {
-            contract: {
-              OR: [{ clientId: userId }, { freelancerId: userId }],
+        safeRun('inrBalances', zeroBalance('INR'), () =>
+          this.ledgerService.getUserFinancialBalances(userId, 'INR'),
+        ),
+        safeRun('usdBalances', zeroBalance('USD'), () =>
+          this.ledgerService.getUserFinancialBalances(userId, 'USD'),
+        ),
+        safeRun('payments', [], () =>
+          this.prisma.payment.findMany({
+            where: {
+              OR: [
+                { clientId: userId },
+                { milestone: { contract: { freelancerId: userId } } },
+              ],
             },
-          },
-          orderBy: { createdAt: 'desc' },
-          take: 30,
-        }),
-        this.prisma.providerAccount.findMany({
-          where: { userId },
-          orderBy: { createdAt: 'desc' },
-        }),
+            orderBy: { createdAt: 'desc' },
+            take: 30,
+            include: {
+              milestone: {
+                select: {
+                  id: true,
+                  title: true,
+                  status: true,
+                  contractId: true,
+                  contract: {
+                    select: { id: true, title: true, commissionBps: true },
+                  },
+                },
+              },
+            },
+          }),
+        ),
+        safeRun('payouts', [], () =>
+          this.prisma.payout.findMany({
+            where: { userId },
+            orderBy: { createdAt: 'desc' },
+            take: 30,
+          }),
+        ),
+        safeRun('invoices', [], () =>
+          this.prisma.invoice.findMany({
+            where: {
+              contract: {
+                OR: [{ clientId: userId }, { freelancerId: userId }],
+              },
+            },
+            orderBy: { createdAt: 'desc' },
+            take: 30,
+            include: {
+              contract: {
+                select: {
+                  id: true,
+                  title: true,
+                  commissionBps: true,
+                  clientId: true,
+                  freelancerId: true,
+                  client: { select: { id: true, fullName: true } },
+                  freelancer: { select: { id: true, fullName: true } },
+                },
+              },
+              payment: {
+                select: {
+                  id: true,
+                  provider: true,
+                  providerOrderId: true,
+                  isSandbox: true,
+                },
+              },
+            },
+          }),
+        ),
+        safeRun('providerAccounts', [], () =>
+          this.prisma.providerAccount.findMany({
+            where: { userId },
+            orderBy: { createdAt: 'desc' },
+          }),
+        ),
       ]);
 
     const balances = preferredCurrency === 'USD' ? usdBalances : inrBalances;
+    const enrichedInvoices = invoices.map((inv: any) => {
+      const total = BigInt(inv.totalMinor ?? 0);
+      const fee = BigInt(inv.platformFeeMinor ?? 0);
+      const netMinor = total > fee ? total - fee : 0n;
+      const commissionBps = inv.contract?.commissionBps ?? 1000;
+      return {
+        ...inv,
+        commissionBps,
+        netPayoutMinor: netMinor,
+      };
+    });
+
+    const grossSettledMinor = enrichedInvoices.reduce(
+      (sum: bigint, inv: any) => sum + BigInt(inv.totalMinor ?? 0),
+      0n,
+    );
+    const totalCommissionMinor = enrichedInvoices.reduce(
+      (sum: bigint, inv: any) => sum + BigInt(inv.platformFeeMinor ?? 0),
+      0n,
+    );
+    const netSettledMinor =
+      grossSettledMinor > totalCommissionMinor ? grossSettledMinor - totalCommissionMinor : 0n;
+    const escrowCapturedMinor = payments
+      .filter((p: any) => p.status === PaymentOrderStatus.CAPTURED)
+      .reduce((sum: bigint, p: any) => sum + BigInt(p.amountMinor ?? 0), 0n);
 
     return toJsonSafe({
       balances,
@@ -1016,9 +1109,18 @@ export class FinanceService {
         INR: inrBalances,
         USD: usdBalances,
       },
+      summary: {
+        grossSettledMinor,
+        totalCommissionMinor,
+        netSettledMinor,
+        escrowCapturedMinor,
+        invoiceCount: enrichedInvoices.length,
+        paymentCount: payments.length,
+        payoutCount: payouts.length,
+      },
       payments,
       payouts,
-      invoices,
+      invoices: enrichedInvoices,
       providerAccounts,
     });
   }
