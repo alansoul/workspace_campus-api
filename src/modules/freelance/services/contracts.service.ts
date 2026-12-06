@@ -324,7 +324,10 @@ export class ContractsService {
       },
       orderBy: { updatedAt: 'desc' },
       include: {
-        milestones: { orderBy: { sequenceOrder: 'asc' } },
+        milestones: {
+          orderBy: { sequenceOrder: 'asc' },
+          include: { deliverables: { orderBy: { createdAt: 'desc' } } },
+        },
         client: { select: { id: true, fullName: true, username: true, avatarUrl: true } },
         freelancer: { select: { id: true, fullName: true, username: true, avatarUrl: true } },
         clientOrganization: { select: { id: true, name: true, slug: true } },
