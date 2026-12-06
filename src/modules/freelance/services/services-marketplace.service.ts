@@ -64,6 +64,68 @@ export class ServicesMarketplaceService {
     return new Map(users.map((u) => [u.id, u]));
   }
 
+  private async hydrateRatingsMap(services: Array<{ id: string; sellerId: string }>) {
+    const result = new Map<string, { ratingAvg: number; reviewCount: number }>();
+    const reviewRepo = (this.prisma as any).review;
+    if (!reviewRepo || typeof reviewRepo.findMany !== 'function' || services.length === 0) {
+      return result;
+    }
+
+    const sellerIds = Array.from(new Set(services.map((s) => String(s.sellerId)).filter(Boolean)));
+    const serviceIds = Array.from(new Set(services.map((s) => String(s.id)).filter(Boolean)));
+    const orderRepo = (this.prisma as any).serviceOrder;
+
+    const [orders, reviews] = await Promise.all([
+      orderRepo && typeof orderRepo.findMany === 'function' && serviceIds.length > 0
+        ? orderRepo.findMany({
+            where: { serviceId: { in: serviceIds }, contractId: { not: null } },
+            select: { serviceId: true, contractId: true },
+          })
+        : Promise.resolve([]),
+      sellerIds.length > 0
+        ? reviewRepo.findMany({
+            where: { targetUserId: { in: sellerIds }, isModerated: false },
+            select: { contractId: true, targetUserId: true, rating: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const serviceByContract = new Map<string, string>();
+    for (const o of orders as Array<{ serviceId?: string; contractId?: string | null }>) {
+      if (o.contractId && o.serviceId) serviceByContract.set(o.contractId, o.serviceId);
+    }
+
+    const serviceRatings = new Map<string, number[]>();
+    const sellerRatings = new Map<string, number[]>();
+    for (const r of reviews as Array<{ contractId?: string; targetUserId: string; rating: number }>) {
+      const ratingVal = Number(r.rating || 0);
+      if (ratingVal <= 0) continue;
+      if (r.contractId && serviceByContract.has(r.contractId)) {
+        const sid = serviceByContract.get(r.contractId)!;
+        const arr = serviceRatings.get(sid) ?? [];
+        arr.push(ratingVal);
+        serviceRatings.set(sid, arr);
+      }
+      const sArr = sellerRatings.get(r.targetUserId) ?? [];
+      sArr.push(ratingVal);
+      sellerRatings.set(r.targetUserId, sArr);
+    }
+
+    for (const s of services) {
+      const ratings = serviceRatings.get(s.id) ?? sellerRatings.get(s.sellerId) ?? [];
+      if (ratings.length === 0) {
+        result.set(s.id, { ratingAvg: 0, reviewCount: 0 });
+      } else {
+        const avg = ratings.reduce((sum, v) => sum + v, 0) / ratings.length;
+        result.set(s.id, {
+          ratingAvg: Number(avg.toFixed(1)),
+          reviewCount: ratings.length,
+        });
+      }
+    }
+    return result;
+  }
+
   async listServices(params: {
     search?: string;
     category?: string;
@@ -103,20 +165,26 @@ export class ServicesMarketplaceService {
       take: 60,
     });
 
-    const sellerMap = await this.hydrateUsersMap(
-      items.map((i: any) => String(i.sellerId)),
-    );
+    const [sellerMap, ratingsMap] = await Promise.all([
+      this.hydrateUsersMap(items.map((i: any) => String(i.sellerId))),
+      this.hydrateRatingsMap(items.map((i: any) => ({ id: String(i.id), sellerId: String(i.sellerId) }))),
+    ]);
 
     return toJsonSafe(
-      items.map((item: any) => ({
-        ...item,
-        seller: sellerMap.get(item.sellerId) ?? {
-          id: item.sellerId,
-          fullName: 'Northstar Specialist',
-          username: 'specialist',
-          avatarUrl: null,
-        },
-      })),
+      items.map((item: any) => {
+        const ratingStats = ratingsMap.get(String(item.id)) ?? { ratingAvg: 0, reviewCount: 0 };
+        return {
+          ...item,
+          ratingAvg: ratingStats.ratingAvg,
+          reviewCount: ratingStats.reviewCount,
+          seller: sellerMap.get(item.sellerId) ?? {
+            id: item.sellerId,
+            fullName: 'Northstar Specialist',
+            username: 'specialist',
+            avatarUrl: null,
+          },
+        };
+      }),
     );
   }
 
@@ -130,9 +198,15 @@ export class ServicesMarketplaceService {
       },
     });
     if (!item) throw new NotFoundException('Service listing not found.');
-    const sellerMap = await this.hydrateUsersMap([item.sellerId]);
+    const [sellerMap, ratingsMap] = await Promise.all([
+      this.hydrateUsersMap([item.sellerId]),
+      this.hydrateRatingsMap([{ id: String(item.id), sellerId: String(item.sellerId) }]),
+    ]);
+    const ratingStats = ratingsMap.get(String(item.id)) ?? { ratingAvg: 0, reviewCount: 0 };
     return toJsonSafe({
       ...item,
+      ratingAvg: ratingStats.ratingAvg,
+      reviewCount: ratingStats.reviewCount,
       seller: sellerMap.get(item.sellerId) ?? null,
     });
   }
@@ -305,14 +379,20 @@ export class ServicesMarketplaceService {
       where: { id: { in: ids } },
       include: { packages: true, addons: true, requirements: true },
     });
-    const sellerMap = await this.hydrateUsersMap(
-      services.map((s: any) => String(s.sellerId)),
-    );
+    const [sellerMap, ratingsMap] = await Promise.all([
+      this.hydrateUsersMap(services.map((s: any) => String(s.sellerId))),
+      this.hydrateRatingsMap(services.map((s: any) => ({ id: String(s.id), sellerId: String(s.sellerId) }))),
+    ]);
     return toJsonSafe(
-      services.map((s: any) => ({
-        ...s,
-        seller: sellerMap.get(s.sellerId) ?? null,
-      })),
+      services.map((s: any) => {
+        const ratingStats = ratingsMap.get(String(s.id)) ?? { ratingAvg: 0, reviewCount: 0 };
+        return {
+          ...s,
+          ratingAvg: ratingStats.ratingAvg,
+          reviewCount: ratingStats.reviewCount,
+          seller: sellerMap.get(s.sellerId) ?? null,
+        };
+      }),
     );
   }
 

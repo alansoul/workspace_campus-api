@@ -155,4 +155,60 @@ describe('Northstar Workflow V2 — Services Marketplace, Orders, Change Orders,
     expect(ai.output).toContain('Standard');
     expect(ai.output).toContain('Premium');
   });
+
+  it('hydrates real verified service review counts instead of faking 5.0 on zero-review services', async () => {
+    const prismaMock: any = {
+      serviceListing: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            id: 'svc-new',
+            sellerId: 'seller-new',
+            title: 'Brand New Video Editing Gig',
+            category: 'Video Editing',
+            status: 'ACTIVE',
+            ratingAvg: 5.0,
+            packages: [],
+            addons: [],
+            requirements: [],
+          },
+          {
+            id: 'svc-rated',
+            sellerId: 'seller-rated',
+            title: 'Battle-Tested React SaaS Setup',
+            category: 'Software & Web Development',
+            status: 'ACTIVE',
+            ratingAvg: 5.0,
+            packages: [],
+            addons: [],
+            requirements: [],
+          },
+        ]),
+      },
+      user: {
+        findMany: vi.fn().mockResolvedValue([
+          { id: 'seller-new', fullName: 'New Seller', username: 'newseller', avatarUrl: null },
+          { id: 'seller-rated', fullName: 'Pro Seller', username: 'proseller', avatarUrl: null },
+        ]),
+      },
+      serviceOrder: {
+        findMany: vi.fn().mockResolvedValue([{ serviceId: 'svc-rated', contractId: 'ctr-r-1' }]),
+      },
+      review: {
+        findMany: vi.fn().mockResolvedValue([
+          { contractId: 'ctr-r-1', targetUserId: 'seller-rated', rating: 4 },
+          { contractId: 'ctr-r-2', targetUserId: 'seller-rated', rating: 5 },
+        ]),
+      },
+    };
+
+    const svc = new ServicesMarketplaceService(prismaMock);
+    const list = (await svc.listServices({})) as Array<Record<string, unknown>>;
+
+    const brandNew = list.find((item) => item.id === 'svc-new');
+    const rated = list.find((item) => item.id === 'svc-rated');
+    expect(brandNew?.ratingAvg).toBe(0);
+    expect(brandNew?.reviewCount).toBe(0);
+    expect(rated?.ratingAvg).toBe(4);
+    expect(rated?.reviewCount).toBe(1);
+  });
 });

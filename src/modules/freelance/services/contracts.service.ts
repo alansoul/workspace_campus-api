@@ -333,6 +333,12 @@ export class ContractsService {
         clientOrganization: { select: { id: true, name: true, slug: true } },
         freelancerOrganization: { select: { id: true, name: true, slug: true } },
         disputes: { where: { status: { in: [DisputeStatus.OPEN, DisputeStatus.UNDER_REVIEW] } } },
+        reviews: {
+          orderBy: { createdAt: 'desc' },
+          include: {
+            author: { select: { id: true, fullName: true, avatarUrl: true } },
+          },
+        },
       },
     });
 
@@ -699,6 +705,33 @@ export class ContractsService {
           where: { userId: targetUserId },
           data: { averageRating: avg },
         });
+        const linkedOrder = await (tx as any).serviceOrder?.findFirst?.({
+          where: { contractId },
+          select: { serviceId: true },
+        });
+        if (linkedOrder?.serviceId) {
+          const serviceOrders = await (tx as any).serviceOrder.findMany({
+            where: { serviceId: linkedOrder.serviceId, contractId: { not: null } },
+            select: { contractId: true },
+          });
+          const orderContractIds = serviceOrders
+            .map((o: { contractId?: string | null }) => o.contractId)
+            .filter((id: unknown): id is string => typeof id === 'string');
+          const svcReviews = orderContractIds.length
+            ? await tx.review.aggregate({
+                where: {
+                  contractId: { in: orderContractIds },
+                  targetUserId,
+                  isModerated: false,
+                },
+                _avg: { rating: true },
+              })
+            : { _avg: { rating: dto.rating } };
+          await (tx as any).serviceListing?.update?.({
+            where: { id: linkedOrder.serviceId },
+            data: { ratingAvg: svcReviews._avg.rating ?? avg },
+          });
+        }
       } else {
         await tx.clientProfile.updateMany({
           where: { userId: targetUserId },
