@@ -211,4 +211,68 @@ describe('Northstar Workflow V2 — Services Marketplace, Orders, Change Orders,
     expect(rated?.ratingAvg).toBe(4);
     expect(rated?.reviewCount).toBe(1);
   });
+
+  it('resolves custom offer recipients by @username/email/name and rejects unknown recipients', async () => {
+    const customOfferCreate = vi.fn().mockImplementation(async ({ data }: any) => ({
+      id: 'offer-1',
+      status: 'PENDING',
+      ...data,
+    }));
+    const prismaMock: any = {
+      user: {
+        findFirst: vi
+          .fn()
+          .mockResolvedValueOnce({
+            id: 'client-uuid-99',
+            fullName: 'Rohan Bhandari',
+            username: 'rohanb',
+            avatarUrl: null,
+          })
+          .mockResolvedValueOnce(null),
+        findMany: vi
+          .fn()
+          .mockResolvedValueOnce([
+            {
+              id: 'seller-1',
+              fullName: 'Alan Soul',
+              username: 'alansoul',
+              avatarUrl: null,
+            },
+            {
+              id: 'client-uuid-99',
+              fullName: 'Rohan Bhandari',
+              username: 'rohanb',
+              avatarUrl: null,
+            },
+          ])
+          .mockResolvedValueOnce([]), // unknown name lookup
+      },
+      customOffer: { create: customOfferCreate },
+      freelanceNotification: { create: vi.fn().mockResolvedValue({}) },
+    };
+
+    const svc = new ServicesMarketplaceService(prismaMock);
+    const created = (await svc.createCustomOffer('seller-1', {
+      recipientId: '@rohanb',
+      title: '2-Week Social Media Reel Bundle (4 Videos)',
+      description: 'Four 45-second edited reels with hooks, captions & thumbnails.',
+      priceMinor: 350000,
+    })) as Record<string, any>;
+
+    expect(created.recipientId).toBe('client-uuid-99');
+    expect(customOfferCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ recipientId: 'client-uuid-99' }),
+      }),
+    );
+
+    await expect(
+      svc.createCustomOffer('seller-1', {
+        recipientId: 'nonexistent-user',
+        title: 'Custom Reel Package',
+        description: 'Should fail cleanly when user does not exist.',
+        priceMinor: 250000,
+      }),
+    ).rejects.toThrow('No registered user found');
+  });
 });
