@@ -337,5 +337,6 @@ describe('Northstar Task 5: Double-Entry Ledger, Dual Payment Providers & Signed
     expect(overview.summary.netSettledMinor).toBe(270000);
     expect(overview.invoices[0].netPayoutMinor).toBe(270000);
     expect(overview.payouts).toEqual([]);
+    expect(overview.diagnostics?.degradedSections).toEqual(['payouts']);
   });
 });

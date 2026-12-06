@@ -976,11 +976,13 @@ export class FinanceService {
    * the entire overview if any relation is transiently unavailable.
    */
   async getFinancialOverview(userId: string, preferredCurrency = 'INR') {
+    const degradedSections: string[] = [];
     const safeRun = async <T>(label: string, fallback: T, fn: () => Promise<T>): Promise<T> => {
       try {
         const res = await fn();
         return res ?? fallback;
       } catch (err) {
+        degradedSections.push(label);
         this.logger.warn(
           `getFinancialOverview.${label} fallback for user=${userId}: ${
             err instanceof Error ? err.message : String(err)
@@ -1122,6 +1124,9 @@ export class FinanceService {
       payouts,
       invoices: enrichedInvoices,
       providerAccounts,
+      diagnostics: {
+        degradedSections,
+      },
     });
   }
 }
