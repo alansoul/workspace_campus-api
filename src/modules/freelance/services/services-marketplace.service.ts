@@ -676,13 +676,52 @@ export class ServicesMarketplaceService {
       milestones?: Array<{ title: string; amountMinor: number }>;
     },
   ) {
-    if (!body.recipientId || body.recipientId === senderId) {
+    const rawRecipient = String(body.recipientId || '').trim();
+    if (!rawRecipient) {
       throw new BadRequestException('Select a valid recipient for your custom offer.');
     }
+    const cleanHandle = rawRecipient.replace(/^@/, '');
+    let recipientUser = await this.prisma.user.findFirst({
+      where: {
+        OR: [
+          { id: rawRecipient },
+          { email: { equals: rawRecipient, mode: 'insensitive' } },
+          { username: { equals: cleanHandle, mode: 'insensitive' } },
+        ],
+      },
+      select: { id: true, fullName: true, username: true, avatarUrl: true },
+    });
+    if (!recipientUser) {
+      const byName = await this.prisma.user.findMany({
+        where: {
+          fullName: { equals: rawRecipient, mode: 'insensitive' },
+          id: { not: senderId },
+        },
+        select: { id: true, fullName: true, username: true, avatarUrl: true },
+        take: 2,
+      });
+      if (byName.length === 1) {
+        recipientUser = byName[0];
+      } else if (byName.length > 1) {
+        throw new BadRequestException(
+          'Multiple users share that name. Enter their exact email, @username, or User ID.',
+        );
+      }
+    }
+    if (!recipientUser) {
+      throw new BadRequestException(
+        'No registered user found matching that User ID, @username, email, or name.',
+      );
+    }
+    if (recipientUser.id === senderId) {
+      throw new BadRequestException('You cannot send a custom offer to yourself.');
+    }
+
+    const resolvedRecipientId = recipientUser.id;
     const created = await (this.prisma as any).customOffer.create({
       data: {
         senderId,
-        recipientId: body.recipientId,
+        recipientId: resolvedRecipientId,
         channelId: body.channelId || null,
         title: body.title.trim().slice(0, 160),
         description: body.description.trim(),
@@ -695,13 +734,18 @@ export class ServicesMarketplaceService {
     });
 
     await this.notify(
-      body.recipientId,
+      resolvedRecipientId,
       'CUSTOM_OFFER',
       `New Custom Offer: ${body.title.trim()}`,
       `Review and accept to automatically launch an escrow contract.`,
       '/freelance',
     );
-    return toJsonSafe(created);
+    const userMap = await this.hydrateUsersMap([senderId, resolvedRecipientId]);
+    return toJsonSafe({
+      ...created,
+      sender: userMap.get(senderId) ?? null,
+      recipient: userMap.get(resolvedRecipientId) ?? recipientUser,
+    });
   }
 
   async listCustomOffers(userId: string) {
