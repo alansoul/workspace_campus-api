@@ -192,6 +192,7 @@ model Job {
   milestoneTemplates Json?
   proposalCount      Int             @default(0)
   isModerated        Boolean         @default(false)
+  moderationReason   String?         @db.VarChar(400)
 
   proposals          Proposal[]
   savedBy            SavedJob[]
@@ -469,6 +470,8 @@ model PortfolioProject {
   techStack     String[] @default([])
   durationText  String?  @db.VarChar(80)
   isPinned      Boolean  @default(false)
+  isModerated   Boolean  @default(false)
+  moderationReason String? @db.VarChar(400)
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
@@ -513,6 +516,8 @@ model ServiceListing {
   deliveryDays       Int                  @default(3)
   orderCount         Int                  @default(0)
   ratingAvg          Float                @default(5.0)
+  isModerated        Boolean              @default(false)
+  moderationReason   String?              @db.VarChar(400)
   packages           ServicePackage[]
   addons             ServiceAddon[]
   requirements       ServiceRequirement[]

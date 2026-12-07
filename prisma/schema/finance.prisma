@@ -309,3 +309,84 @@ model AuditLog {
   @@index([actorId])
   @@schema("finance")
 }
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  WAITING_USER
+  RESOLVED
+  CLOSED
+
+  @@schema("finance")
+}
+
+enum TicketPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+
+  @@schema("finance")
+}
+
+enum ReportStatus {
+  OPEN
+  UNDER_REVIEW
+  ACTIONED
+  DISMISSED
+
+  @@schema("finance")
+}
+
+model PlatformSetting {
+  key         String   @id @db.VarChar(120)
+  valueJson   Json
+  category    String   @default("GENERAL") @db.VarChar(48)
+  updatedById String?
+  updatedAt   DateTime @updatedAt
+
+  @@schema("finance")
+  @@map("platform_settings")
+}
+
+model SupportTicket {
+  id              String         @id @default(uuid())
+  requesterId     String
+  assignedToId    String?
+  universityId    String?
+  contractId      String?
+  category        String         @default("GENERAL") @db.VarChar(48)
+  priority        TicketPriority @default(NORMAL)
+  status          TicketStatus   @default(OPEN)
+  subject         String         @db.VarChar(200)
+  description     String         @db.Text
+  resolutionNotes String?        @db.Text
+  resolvedAt      DateTime?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  @@index([status, priority])
+  @@index([requesterId])
+  @@index([universityId])
+  @@schema("finance")
+  @@map("support_tickets")
+}
+
+model ContentReport {
+  id             String       @id @default(uuid())
+  reporterId     String
+  entityType     String       @db.VarChar(32) // USER | JOB | SERVICE | REVIEW | PORTFOLIO | MESSAGE
+  entityId       String
+  reason         String       @db.VarChar(160)
+  details        String?      @db.Text
+  status         ReportStatus @default(OPEN)
+  reviewedById   String?
+  resolutionNote String?      @db.VarChar(500)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@index([status, entityType])
+  @@index([entityId])
+  @@schema("finance")
+  @@map("content_reports")
+}

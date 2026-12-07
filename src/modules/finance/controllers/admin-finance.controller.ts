@@ -89,4 +89,64 @@ export class AdminFinanceController {
   async listAuditLogs() {
     return this.adminFinanceService.listAuditLogs();
   }
+
+  @Get('payments')
+  @Roles('ADMIN', 'SUPER_ADMIN', 'FINANCE_OPERATOR')
+  async listPayments(
+    @Query('status') status?: string,
+    @Query('search') search?: string,
+  ) {
+    return this.adminFinanceService.listEscrowAndPayments(status, search);
+  }
+
+  @Get('payouts')
+  @Roles('ADMIN', 'SUPER_ADMIN', 'FINANCE_OPERATOR')
+  async listPayouts(@Query('status') status?: string) {
+    return this.adminFinanceService.listPayouts(status);
+  }
+
+  @Post('payouts/:payoutId/review')
+  @HttpCode(HttpStatus.OK)
+  @Roles('ADMIN', 'SUPER_ADMIN', 'FINANCE_OPERATOR')
+  async reviewPayout(
+    @CurrentUser() admin: AuthenticatedUser,
+    @Param('payoutId') payoutId: string,
+    @Body()
+    body: {
+      action: 'MARK_SETTLED' | 'MARK_FAILED_REVERSE';
+      reason: string;
+      providerPayoutId?: string;
+    },
+  ) {
+    return this.adminFinanceService.reviewPayout(admin.sub, payoutId, body);
+  }
+
+  @Get('refunds')
+  @Roles('ADMIN', 'SUPER_ADMIN', 'FINANCE_OPERATOR')
+  async listRefunds() {
+    return this.adminFinanceService.listRefunds();
+  }
+
+  @Post('payments/:paymentId/refund')
+  @HttpCode(HttpStatus.OK)
+  @Roles('ADMIN', 'SUPER_ADMIN', 'FINANCE_OPERATOR')
+  async issueRefund(
+    @CurrentUser() admin: AuthenticatedUser,
+    @Param('paymentId') paymentId: string,
+    @Body() body: { reason: string },
+  ) {
+    return this.adminFinanceService.issueEscrowRefund(admin.sub, paymentId, body?.reason || 'Admin escrow refund');
+  }
+
+  @Get('webhooks')
+  @Roles('ADMIN', 'SUPER_ADMIN', 'FINANCE_OPERATOR')
+  async listWebhookEvents(@Query('state') state?: string) {
+    return this.adminFinanceService.listWebhookEvents(state);
+  }
+
+  @Get('invoices')
+  @Roles('ADMIN', 'SUPER_ADMIN', 'FINANCE_OPERATOR')
+  async listInvoicesAndCommissions() {
+    return this.adminFinanceService.listInvoicesAndCommissions();
+  }
 }
