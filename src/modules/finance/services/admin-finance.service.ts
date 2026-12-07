@@ -14,6 +14,8 @@ import {
   MilestoneStatus,
   PaymentOrderStatus,
   PaymentProviderType,
+  PayoutStatus,
+  Prisma,
   ReconciliationStatus,
   RefundStatus,
   TransferStatus,
@@ -811,5 +813,390 @@ export class AdminFinanceService {
       },
     });
     return toJsonSafe(logs);
+  }
+
+  async listEscrowAndPayments(status?: string, search?: string) {
+    const where: Prisma.PaymentWhereInput = {};
+    if (
+      status &&
+      status !== 'ALL' &&
+      Object.values(PaymentOrderStatus).includes(status as PaymentOrderStatus)
+    ) {
+      where.status = status as PaymentOrderStatus;
+    }
+    if (search?.trim()) {
+      const q = search.trim();
+      where.OR = [
+        { providerOrderId: { contains: q, mode: 'insensitive' } },
+        { client: { fullName: { contains: q, mode: 'insensitive' } } },
+        { client: { email: { contains: q, mode: 'insensitive' } } },
+      ];
+    }
+
+    const [payments, escrowLiabilityMinor, platformFeeRevenueMinor] = await Promise.all([
+      this.prisma.payment.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        take: 60,
+        include: {
+          client: { select: { id: true, fullName: true, email: true } },
+          milestone: {
+            select: {
+              id: true,
+              title: true,
+              status: true,
+              amountMinor: true,
+              currency: true,
+              contract: {
+                select: {
+                  id: true,
+                  title: true,
+                  freelancer: { select: { id: true, fullName: true, email: true } },
+                },
+              },
+            },
+          },
+          refunds: { select: { id: true, status: true, amountMinor: true } },
+        },
+      }),
+      this.ledgerService.getCreditMinusDebitBalanceMinor(
+        this.prisma,
+        'ESCROW_LIABILITY:INR',
+      ),
+      this.ledgerService.getCreditMinusDebitBalanceMinor(
+        this.prisma,
+        'PLATFORM_FEE_REVENUE:INR',
+      ),
+    ]);
+
+    return toJsonSafe({
+      summary: {
+        escrowLiabilityMinor: escrowLiabilityMinor > 0n ? escrowLiabilityMinor : 0n,
+        platformFeeRevenueMinor: platformFeeRevenueMinor > 0n ? platformFeeRevenueMinor : 0n,
+      },
+      items: payments,
+    });
+  }
+
+  async listPayouts(status?: string) {
+    const where: Prisma.PayoutWhereInput = {};
+    if (status && status !== 'ALL' && Object.values(PayoutStatus).includes(status as PayoutStatus)) {
+      where.status = status as PayoutStatus;
+    }
+    const items = await this.prisma.payout.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take: 60,
+      include: {
+        user: { select: { id: true, fullName: true, email: true } },
+        providerAccount: {
+          select: { id: true, provider: true, maskedBankLast4: true, kycStatus: true, isSandbox: true },
+        },
+      },
+    });
+    return toJsonSafe(items);
+  }
+
+  /**
+   * Finalizes or fails+reverses an async payout using balanced double-entry ledger reversal and AuditLog.
+   */
+  async reviewPayout(
+    adminId: string,
+    payoutId: string,
+    payload: { action: 'MARK_SETTLED' | 'MARK_FAILED_REVERSE'; reason: string; providerPayoutId?: string },
+  ) {
+    const payout = await this.prisma.payout.findUnique({
+      where: { id: payoutId },
+    });
+    if (!payout) {
+      throw new NotFoundException('Payout record not found.');
+    }
+    if (payout.status !== PayoutStatus.REQUESTED && payout.status !== PayoutStatus.PROCESSING) {
+      throw new BadRequestException(
+        `Payout is ${payout.status} and cannot be modified again.`,
+      );
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const claim = await tx.payout.updateMany({
+        where: {
+          id: payoutId,
+          status: { in: [PayoutStatus.REQUESTED, PayoutStatus.PROCESSING] },
+        },
+        data: {
+          status:
+            payload.action === 'MARK_SETTLED'
+              ? PayoutStatus.SETTLED
+              : PayoutStatus.FAILED,
+          ...(payload.providerPayoutId?.trim()
+            ? { providerPayoutId: payload.providerPayoutId.trim() }
+            : {}),
+          failureReason:
+            payload.action === 'MARK_FAILED_REVERSE' ? payload.reason.trim() : null,
+        },
+      });
+      if (claim.count !== 1) {
+        throw new ConflictException('Payout has already been updated concurrently.');
+      }
+
+      if (payload.action === 'MARK_FAILED_REVERSE') {
+        await this.ledgerService.recordBalancedTransaction(tx, {
+          idempotencyKey: `admin_payout_reversal:${payout.id}`,
+          referenceType: 'PAYOUT_REVERSAL',
+          referenceId: payout.id,
+          description: `Admin reversed payout ${payout.id}: ${payload.reason.trim()}`,
+          postings: [
+            {
+              accountCode: `USER_WITHDRAWN:${payout.userId}:${payout.currency}`,
+              accountType: LedgerAccountType.ASSET,
+              ownerUserId: payout.userId,
+              direction: LedgerDirection.DEBIT,
+              amountMinor: payout.amountMinor,
+              currency: payout.currency,
+            },
+            {
+              accountCode: `USER_AVAILABLE:${payout.userId}:${payout.currency}`,
+              accountType: LedgerAccountType.LIABILITY,
+              ownerUserId: payout.userId,
+              direction: LedgerDirection.CREDIT,
+              amountMinor: payout.amountMinor,
+              currency: payout.currency,
+            },
+          ],
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          actorId: adminId,
+          action:
+            payload.action === 'MARK_SETTLED' ? 'PAYOUT_MARKED_SETTLED' : 'PAYOUT_REVERSED',
+          targetType: 'Payout',
+          targetId: payout.id,
+          metadata: {
+            amountMinor: payout.amountMinor.toString(),
+            currency: payout.currency,
+            reason: payload.reason.trim(),
+          },
+        },
+      });
+
+      const updated = await tx.payout.findUnique({ where: { id: payout.id } });
+      return toJsonSafe(updated);
+    });
+  }
+
+  async listRefunds() {
+    const items = await this.prisma.refund.findMany({
+      orderBy: { createdAt: 'desc' },
+      take: 60,
+      include: {
+        payment: {
+          select: {
+            id: true,
+            provider: true,
+            providerOrderId: true,
+            client: { select: { id: true, fullName: true, email: true } },
+            milestone: {
+              select: {
+                id: true,
+                title: true,
+                contract: { select: { id: true, title: true } },
+              },
+            },
+          },
+        },
+      },
+    });
+    return toJsonSafe(items);
+  }
+
+  /**
+   * Issues an administrative refund for an unsettled captured milestone payment with ledger balancing & AuditLog.
+   */
+  async issueEscrowRefund(adminId: string, paymentId: string, reason: string) {
+    const payment = await this.prisma.payment.findUnique({
+      where: { id: paymentId },
+      include: {
+        milestone: {
+          include: { contract: true },
+        },
+      },
+    });
+    if (!payment) throw new NotFoundException('Payment order not found.');
+    if (payment.status !== PaymentOrderStatus.CAPTURED) {
+      throw new BadRequestException(
+        `Payment ${payment.id} is ${payment.status}; only CAPTURED escrow payments can be refunded.`,
+      );
+    }
+
+    const milestone = payment.milestone;
+    if (
+      milestone.status === MilestoneStatus.SETTLED ||
+      milestone.status === MilestoneStatus.REFUNDED ||
+      milestone.status === MilestoneStatus.SETTLEMENT_PENDING
+    ) {
+      throw new BadRequestException(
+        `Milestone is ${milestone.status} and cannot be refunded.`,
+      );
+    }
+
+    const claim = await this.prisma.milestone.updateMany({
+      where: {
+        id: milestone.id,
+        status: {
+          notIn: [
+            MilestoneStatus.SETTLED,
+            MilestoneStatus.REFUNDED,
+            MilestoneStatus.CANCELLED,
+            MilestoneStatus.SETTLEMENT_PENDING,
+          ],
+        },
+      },
+      data: { status: MilestoneStatus.SETTLEMENT_PENDING },
+    });
+    if (claim.count !== 1) {
+      throw new ConflictException('Milestone refund or settlement is already in progress.');
+    }
+
+    const adapter = this.getProviderAdapter(payment.provider);
+    let gatewayRefund: Awaited<ReturnType<PaymentProvider['initiateRefund']>>;
+    try {
+      gatewayRefund = await adapter.initiateRefund({
+        paymentOrderId: payment.providerOrderId,
+        amountMinor: payment.amountMinor,
+        reason: reason.trim(),
+      });
+    } catch (err) {
+      await this.prisma.milestone
+        .updateMany({
+          where: { id: milestone.id, status: MilestoneStatus.SETTLEMENT_PENDING },
+          data: { status: milestone.status },
+        })
+        .catch(() => undefined);
+      throw err;
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const refund = await tx.refund.create({
+        data: {
+          paymentId: payment.id,
+          amountMinor: payment.amountMinor,
+          currency: payment.currency,
+          reason: reason.trim(),
+          providerRefundId: gatewayRefund.providerRefundId,
+          status: gatewayRefund.processed ? RefundStatus.PROCESSED : RefundStatus.INITIATED,
+        },
+      });
+
+      await tx.payment.update({
+        where: { id: payment.id },
+        data: { status: PaymentOrderStatus.REFUNDED },
+      });
+
+      await tx.milestone.update({
+        where: { id: milestone.id },
+        data: { status: MilestoneStatus.REFUNDED },
+      });
+
+      await this.ledgerService.recordBalancedTransaction(tx, {
+        idempotencyKey: `admin_refund:${payment.id}`,
+        referenceType: 'REFUND',
+        referenceId: refund.id,
+        description: `Admin refund for payment ${payment.id}: ${reason.trim()}`,
+        postings: [
+          {
+            accountCode: `ESCROW_LIABILITY:${payment.currency}`,
+            accountType: LedgerAccountType.LIABILITY,
+            direction: LedgerDirection.DEBIT,
+            amountMinor: payment.amountMinor,
+            currency: payment.currency,
+          },
+          {
+            accountCode: `REFUND_CLEARING:${payment.currency}`,
+            accountType: LedgerAccountType.EXPENSE,
+            direction: LedgerDirection.CREDIT,
+            amountMinor: payment.amountMinor,
+            currency: payment.currency,
+          },
+        ],
+      });
+
+      await tx.auditLog.create({
+        data: {
+          actorId: adminId,
+          action: 'ADMIN_REFUND_ISSUED',
+          targetType: 'Refund',
+          targetId: refund.id,
+          metadata: {
+            paymentId: payment.id,
+            amountMinor: payment.amountMinor.toString(),
+            reason: reason.trim(),
+          },
+        },
+      });
+
+      return toJsonSafe(refund);
+    });
+  }
+
+  async listWebhookEvents(state?: string) {
+    const items = await this.prisma.providerWebhookEvent.findMany({
+      where: state && state !== 'ALL' ? { processingState: state as any } : undefined,
+      orderBy: { createdAt: 'desc' },
+      take: 60,
+      select: {
+        id: true,
+        provider: true,
+        externalEventId: true,
+        eventType: true,
+        signatureVerified: true,
+        processingState: true,
+        payloadHash: true,
+        errorMessage: true,
+        processedAt: true,
+        createdAt: true,
+      },
+    });
+    return toJsonSafe(items);
+  }
+
+  async listInvoicesAndCommissions() {
+    const [invoices, platformFeeRevenueMinor, invoiceAgg] = await Promise.all([
+      this.prisma.invoice.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 60,
+        include: {
+          contract: {
+            select: {
+              id: true,
+              title: true,
+              commissionBps: true,
+              client: { select: { id: true, fullName: true, email: true } },
+              freelancer: { select: { id: true, fullName: true, email: true } },
+            },
+          },
+          payment: { select: { id: true, provider: true, providerOrderId: true } },
+        },
+      }),
+      this.ledgerService.getCreditMinusDebitBalanceMinor(
+        this.prisma,
+        'PLATFORM_FEE_REVENUE:INR',
+      ),
+      this.prisma.invoice.aggregate({
+        _sum: { subtotalMinor: true, platformFeeMinor: true, taxMinor: true, totalMinor: true },
+        _count: { id: true },
+      }),
+    ]);
+
+    return toJsonSafe({
+      summary: {
+        invoiceCount: invoiceAgg._count.id,
+        grossSettledMinor: invoiceAgg._sum.totalMinor ?? 0n,
+        platformFeeMinor: invoiceAgg._sum.platformFeeMinor ?? 0n,
+        ledgerFeeRevenueMinor: platformFeeRevenueMinor > 0n ? platformFeeRevenueMinor : 0n,
+      },
+      items: invoices,
+    });
   }
 }

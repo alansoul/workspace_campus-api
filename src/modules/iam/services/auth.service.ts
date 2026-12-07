@@ -26,6 +26,7 @@ import {
 
 const ADMIN_CAPABLE_ROLES = new Set([
   'ADMIN',
+  'CAMPUS_ADMIN',
   'SUPER_ADMIN',
   'SUPPORT_OPERATOR',
   'FINANCE_OPERATOR',
@@ -1428,7 +1429,15 @@ export class AuthService {
 
     let nextOrganizationId = user.activeOrganizationId ?? null;
     if (dto.mode === WorkspaceMode.AGENCY || dto.organizationId) {
-      const targetOrganizationId = dto.organizationId ?? user.activeOrganizationId;
+      let targetOrganizationId = dto.organizationId ?? user.activeOrganizationId;
+      if (!targetOrganizationId && typeof this.prisma.organizationMember?.findFirst === 'function') {
+        const firstMembership = await this.prisma.organizationMember.findFirst({
+          where: { userId, status: OrganizationMemberStatus.ACTIVE },
+          orderBy: { joinedAt: 'asc' },
+          select: { organizationId: true },
+        });
+        targetOrganizationId = firstMembership?.organizationId ?? null;
+      }
       if (!targetOrganizationId) {
         throw new ForbiddenException(
           'Select an active agency organization before entering Agency workspace.',

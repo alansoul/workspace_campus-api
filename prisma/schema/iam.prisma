@@ -109,6 +109,10 @@ model User {
 
   status              AccountStatus @default(ACTIVE)
   isEmailVerified     Boolean       @default(false)
+  isMarketplaceRestricted Boolean   @default(false)
+  isMessagingRestricted   Boolean   @default(false)
+  isWithdrawalFrozen      Boolean   @default(false)
+  adminNotes          String?       @db.Text
 
   // Gmail MCP Token Storage
   gmailRefreshToken   String?       @db.Text
@@ -253,6 +257,7 @@ enum Role {
   FACULTY
   CLUB_HEAD
   ADMIN
+  CAMPUS_ADMIN
   SUPER_ADMIN
   SUPPORT_OPERATOR
   FINANCE_OPERATOR
@@ -264,6 +269,8 @@ enum AccountStatus {
   ACTIVE
   SUSPENDED
   DEACTIVATED
+  BANNED
+  RESTRICTED
 
   @@schema("iam")
 }
