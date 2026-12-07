@@ -189,6 +189,28 @@ export class CloudStorageService {
     };
   }
 
+  private resolveCloudinaryResourceType(fileName: string, mimeType: string): 'image' | 'video' | 'raw' {
+    const ext = (fileName.split('.').pop() || '').toLowerCase();
+    const cleanMime = (mimeType || '').split(';')[0].trim().toLowerCase();
+
+    // PDFs & SVGs & docs must go to /raw/upload so Cloudinary never locks PDF delivery behind image restrictions
+    if (ext === 'pdf' || cleanMime === 'application/pdf') {
+      return 'raw';
+    }
+    const imageExts = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp', 'tif', 'tiff', 'ico']);
+    if (imageExts.has(ext) || (cleanMime.startsWith('image/') && ext !== 'svg')) {
+      return 'image';
+    }
+    const mediaExts = new Set([
+      'mp4', 'webm', 'mov', 'm4v', 'mkv', 'avi', 'mpeg', 'mpg', '3gp',
+      'mp3', 'wav', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'flac', 'wma', 'aiff',
+    ]);
+    if (mediaExts.has(ext) || cleanMime.startsWith('video/') || cleanMime.startsWith('audio/')) {
+      return 'video';
+    }
+    return 'raw';
+  }
+
   private async uploadToCloudinary(
     input: CloudUploadInput,
     folder: string,
@@ -196,6 +218,7 @@ export class CloudStorageService {
   ): Promise<CloudUploadResult> {
     const fileBytes = await readFile(input.localPath);
     const timestamp = Math.floor(Date.now() / 1000).toString();
+    const resourceType = this.resolveCloudinaryResourceType(input.fileName, input.mimeType);
     const signaturePayload = `folder=${folder}&timestamp=${timestamp}${cfg.apiSecret}`;
     const signature = crypto.createHash('sha1').update(signaturePayload).digest('hex');
 
@@ -208,11 +231,11 @@ export class CloudStorageService {
     form.append('signature', signature);
 
     const response = await fetch(
-      `https://api.cloudinary.com/v1_1/${encodeURIComponent(cfg.cloudName)}/auto/upload`,
+      `https://api.cloudinary.com/v1_1/${encodeURIComponent(cfg.cloudName)}/${resourceType}/upload`,
       {
         method: 'POST',
         body: form,
-        signal: AbortSignal.timeout(25000),
+        signal: AbortSignal.timeout(45000),
       },
     );
 
