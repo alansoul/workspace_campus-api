@@ -599,7 +599,18 @@ export class ServicesMarketplaceService {
   async deliverServiceOrder(
     orderId: string,
     sellerId: string,
-    body: { notes: string; files?: Array<{ name: string; url: string }> },
+    body: {
+      notes: string;
+      files?: Array<{
+        name: string;
+        url: string;
+        relativePath?: string;
+        mimeType?: string;
+        size?: number;
+        kind?: string;
+        provider?: string;
+      }>;
+    },
   ) {
     const order = await (this.prisma as any).serviceOrder.findUnique({
       where: { id: orderId },

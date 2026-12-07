@@ -68,8 +68,8 @@ export class AcceptProposalContractDto {
 export class SubmitDeliverableDto {
   @IsString()
   @IsNotEmpty()
-  @MinLength(5)
-  @MaxLength(5000)
+  @MinLength(2)
+  @MaxLength(8000)
   notes!: string;
 
   @IsOptional()

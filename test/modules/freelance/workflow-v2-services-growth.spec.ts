@@ -1,6 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
 import { ServicesMarketplaceService } from '../../../src/modules/freelance/services/services-marketplace.service.js';
 import { WorkflowGrowthService } from '../../../src/modules/freelance/services/workflow-growth.service.js';
+import {
+  classifyAttachmentKind,
+  isAllowedFreelanceUpload,
+} from '../../../src/modules/freelance/controllers/workflow-growth.controller.js';
+import { CloudStorageService } from '../../../src/common/storage/cloud-storage.service.js';
 
 describe('Northstar Workflow V2 — Services Marketplace, Orders, Change Orders, Reputation & AI', () => {
   it('orders a Fiverr-style service package + extras into the unified Contract + Milestone engine', async () => {
@@ -274,5 +279,34 @@ describe('Northstar Workflow V2 — Services Marketplace, Orders, Change Orders,
         priceMinor: 250000,
       }),
     ).rejects.toThrow('No registered user found');
+  });
+
+  it('allows daily media, audio, PDF, archive, and creative files while blocking executables', () => {
+    expect(isAllowedFreelanceUpload('voiceover-final.mp3')).toBe(true);
+    expect(isAllowedFreelanceUpload('podcast-master.wav')).toBe(true);
+    expect(isAllowedFreelanceUpload('client-brief.pdf')).toBe(true);
+    expect(isAllowedFreelanceUpload('promo-reel.mov')).toBe(true);
+    expect(isAllowedFreelanceUpload('project-assets.7z')).toBe(true);
+    expect(isAllowedFreelanceUpload('brand-kit.psd')).toBe(true);
+    expect(isAllowedFreelanceUpload('captions.srt')).toBe(true);
+    expect(isAllowedFreelanceUpload('report.docx')).toBe(true);
+
+    expect(isAllowedFreelanceUpload('malware.exe')).toBe(false);
+    expect(isAllowedFreelanceUpload('payload.bat')).toBe(false);
+    expect(isAllowedFreelanceUpload('script.ps1')).toBe(false);
+
+    expect(classifyAttachmentKind('voiceover-final.mp3', 'audio/mpeg')).toBe('audio');
+    expect(classifyAttachmentKind('client-brief.pdf', 'application/pdf')).toBe('pdf');
+    expect(classifyAttachmentKind('promo-reel.mov', 'video/quicktime')).toBe('video');
+    expect(classifyAttachmentKind('project-assets.zip', 'application/zip')).toBe('archive');
+    expect(classifyAttachmentKind('hero.webp', 'image/webp')).toBe('image');
+
+    const storage = new CloudStorageService() as unknown as {
+      resolveCloudinaryResourceType: (name: string, mime: string) => string;
+    };
+    expect(storage.resolveCloudinaryResourceType('brief.pdf', 'application/pdf')).toBe('raw');
+    expect(storage.resolveCloudinaryResourceType('bundle.zip', 'application/zip')).toBe('raw');
+    expect(storage.resolveCloudinaryResourceType('audio.mp3', 'audio/mpeg')).toBe('video');
+    expect(storage.resolveCloudinaryResourceType('shot.png', 'image/png')).toBe('image');
   });
 });

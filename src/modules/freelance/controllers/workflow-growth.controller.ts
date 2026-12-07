@@ -8,10 +8,11 @@ import {
   Param,
   Post,
   UploadedFile,
+  UploadedFiles,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
+import { FileInterceptor, FilesInterceptor } from '@nestjs/platform-express';
 import multer from 'multer';
 import { existsSync, mkdirSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
@@ -26,28 +27,126 @@ if (!existsSync(uploadDir)) {
   mkdirSync(uploadDir, { recursive: true });
 }
 
-const FREELANCE_UPLOAD_EXTS = new Set([
-  '.jpg',
-  '.jpeg',
-  '.png',
-  '.webp',
-  '.gif',
-  '.pdf',
-  '.zip',
-  '.tar',
-  '.gz',
-  '.mp4',
-  '.webm',
-  '.txt',
-  '.md',
-  '.doc',
-  '.docx',
-  '.ppt',
-  '.pptx',
-  '.xls',
-  '.xlsx',
-  '.csv',
+export const BLOCKED_EXECUTABLE_EXTS = new Set([
+  '.exe', '.msi', '.bat', '.cmd', '.com', '.scr', '.pif',
+  '.vbs', '.vbe', '.ps1', '.sh', '.dll', '.sys', '.cpl',
+  '.hta', '.jar', '.reg', '.lnk', '.dmg', '.pkg',
 ]);
+
+export const FREELANCE_UPLOAD_EXTS = new Set([
+  // Images
+  '.jpg', '.jpeg', '.png', '.webp', '.gif', '.svg', '.avif', '.heic', '.heif', '.bmp', '.tif', '.tiff', '.ico',
+  // Audio
+  '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.flac', '.wma', '.aiff', '.mid', '.midi',
+  // Video
+  '.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi', '.mpeg', '.mpg', '.3gp',
+  // Documents & PDFs
+  '.pdf', '.doc', '.docx', '.odt', '.rtf', '.txt', '.md', '.markdown', '.pages', '.epub',
+  // Spreadsheets & Data
+  '.xls', '.xlsx', '.ods', '.csv', '.tsv', '.numbers', '.json', '.xml', '.yaml', '.yml', '.sql', '.ipynb',
+  // Presentations
+  '.ppt', '.pptx', '.odp', '.key',
+  // Archives & Bundles
+  '.zip', '.rar', '.7z', '.tar', '.gz', '.tgz', '.bz2', '.xz',
+  // Design, Video Editing, 3D, Captions & Code
+  '.psd', '.psb', '.ai', '.eps', '.fig', '.sketch', '.xd', '.indd',
+  '.prproj', '.aep', '.drp', '.blend', '.obj', '.fbx', '.stl', '.glb', '.gltf',
+  '.dwg', '.dxf', '.step', '.stp', '.srt', '.vtt', '.ass', '.lrc',
+  '.html', '.css', '.scss', '.js', '.jsx', '.ts', '.tsx', '.py', '.java',
+  '.kt', '.swift', '.dart', '.go', '.rs', '.c', '.cpp', '.h', '.php', '.rb',
+  '.apk', '.ipa',
+]);
+
+export type DeliverableAttachmentKind =
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'pdf'
+  | 'document'
+  | 'archive'
+  | 'code'
+  | 'other';
+
+export function classifyAttachmentKind(
+  fileName: string,
+  mimeType?: string,
+): DeliverableAttachmentKind {
+  const ext = extname(fileName || '').toLowerCase();
+  const mime = (mimeType || '').split(';')[0].trim().toLowerCase();
+  if (ext === '.pdf' || mime === 'application/pdf') return 'pdf';
+  if (
+    ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.svg', '.avif', '.heic', '.heif', '.bmp', '.tif', '.tiff', '.ico'].includes(ext) ||
+    mime.startsWith('image/')
+  ) {
+    return 'image';
+  }
+  if (
+    ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.flac', '.wma', '.aiff', '.mid', '.midi'].includes(ext) ||
+    mime.startsWith('audio/')
+  ) {
+    return 'audio';
+  }
+  if (
+    ['.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi', '.mpeg', '.mpg', '.3gp'].includes(ext) ||
+    mime.startsWith('video/')
+  ) {
+    return 'video';
+  }
+  if (['.zip', '.rar', '.7z', '.tar', '.gz', '.tgz', '.bz2', '.xz'].includes(ext)) {
+    return 'archive';
+  }
+  if (
+    ['.doc', '.docx', '.odt', '.rtf', '.txt', '.md', '.markdown', '.pages', '.epub', '.xls', '.xlsx', '.ods', '.csv', '.tsv', '.numbers', '.ppt', '.pptx', '.odp', '.key'].includes(ext)
+  ) {
+    return 'document';
+  }
+  if (
+    ['.json', '.xml', '.yaml', '.yml', '.sql', '.ipynb', '.html', '.css', '.scss', '.js', '.jsx', '.ts', '.tsx', '.py', '.java', '.kt', '.swift', '.dart', '.go', '.rs', '.c', '.cpp', '.h', '.php', '.rb', '.srt', '.vtt', '.ass'].includes(ext)
+  ) {
+    return 'code';
+  }
+  return 'other';
+}
+
+export function isAllowedFreelanceUpload(fileName: string): boolean {
+  const ext = extname(fileName || '').toLowerCase();
+  if (!ext || BLOCKED_EXECUTABLE_EXTS.has(ext)) return false;
+  return FREELANCE_UPLOAD_EXTS.has(ext);
+}
+
+function sanitizeRelativePath(raw?: string): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const cleaned = raw
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
+    .join('/')
+    .slice(0, 240);
+  return cleaned || undefined;
+}
+
+const freelanceMulterOptions = {
+  storage: multer.diskStorage({
+    destination: uploadDir,
+    filename: (_req: unknown, file: Express.Multer.File, cb: (error: Error | null, filename: string) => void) => {
+      const unique = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+      cb(null, `fl-${unique}${extname(file.originalname).toLowerCase()}`);
+    },
+  }),
+  limits: { fileSize: 100 * 1024 * 1024 },
+  fileFilter: (_req: unknown, file: Express.Multer.File, cb: (error: Error | null, acceptFile: boolean) => void) => {
+    if (!isAllowedFreelanceUpload(file.originalname)) {
+      cb(
+        new BadRequestException(
+          `Unsupported or unsafe file type (${extname(file.originalname) || 'no extension'}).`,
+        ),
+        false,
+      );
+      return;
+    }
+    cb(null, true);
+  },
+};
 
 @Controller('freelance')
 export class WorkflowGrowthController {
@@ -56,33 +155,12 @@ export class WorkflowGrowthController {
     @Optional() private readonly cloudStorage?: CloudStorageService,
   ) {}
 
-  // P0: Authenticated Deliverable / Proposal / Portfolio File Upload (R2 / Cloudinary / Local)
-  @Post('upload')
-  @UseGuards(JwtAuthGuard)
-  @UseInterceptors(
-    FileInterceptor('file', {
-      storage: multer.diskStorage({
-        destination: uploadDir,
-        filename: (_req, file, cb) => {
-          const unique = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-          cb(null, `fl-${unique}${extname(file.originalname).toLowerCase()}`);
-        },
-      }),
-      limits: { fileSize: 50 * 1024 * 1024 },
-      fileFilter: (_req, file, cb) => {
-        const ext = extname(file.originalname).toLowerCase();
-        if (!FREELANCE_UPLOAD_EXTS.has(ext)) {
-          cb(new BadRequestException('Unsupported freelance attachment type.'), false);
-          return;
-        }
-        cb(null, true);
-      },
-    }),
-  )
-  async uploadAttachment(@UploadedFile() file: Express.Multer.File) {
-    if (!file) {
-      throw new BadRequestException('No attachment uploaded.');
-    }
+  private async persistUploadedFile(
+    file: Express.Multer.File,
+    relativePath?: string,
+  ) {
+    const safeRelPath = sanitizeRelativePath(relativePath);
+    const kind = classifyAttachmentKind(file.originalname, file.mimetype);
     const cloud = this.cloudStorage
       ? await this.cloudStorage.uploadFile({
           localPath: file.path,
@@ -96,7 +174,10 @@ export class WorkflowGrowthController {
       return {
         fileUrl: cloud.url,
         fileName: file.originalname,
+        ...(safeRelPath ? { relativePath: safeRelPath } : {}),
+        mimeType: file.mimetype || 'application/octet-stream',
         fileSize: file.size,
+        kind,
         storageProvider: cloud.provider,
       };
     }
@@ -110,9 +191,59 @@ export class WorkflowGrowthController {
     return {
       fileUrl: `${backendUrl}/api/chat/files/${file.filename}`,
       fileName: file.originalname,
+      ...(safeRelPath ? { relativePath: safeRelPath } : {}),
+      mimeType: file.mimetype || 'application/octet-stream',
       fileSize: file.size,
+      kind,
       storageProvider: 'local',
     };
+  }
+
+  // P0: Authenticated Universal Deliverable / Proposal / Portfolio File Upload (R2 / Cloudinary / Local)
+  @Post('upload')
+  @UseGuards(JwtAuthGuard)
+  @UseInterceptors(FileInterceptor('file', freelanceMulterOptions))
+  async uploadAttachment(
+    @UploadedFile() file: Express.Multer.File,
+    @Body('relativePath') relativePath?: string,
+  ) {
+    if (!file) {
+      throw new BadRequestException('No attachment uploaded.');
+    }
+    return this.persistUploadedFile(file, relativePath);
+  }
+
+  // Universal Multi-File & Folder Deliverable Upload (up to 25 files per batch, preserving folder relativePaths)
+  @Post('upload-batch')
+  @UseGuards(JwtAuthGuard)
+  @UseInterceptors(FilesInterceptor('files', 25, freelanceMulterOptions))
+  async uploadAttachmentBatch(
+    @UploadedFiles() files: Express.Multer.File[],
+    @Body('relativePaths') relativePathsRaw?: string | string[],
+  ) {
+    if (!files || files.length === 0) {
+      throw new BadRequestException('Select at least one file or folder to upload.');
+    }
+    let parsedPaths: string[] = [];
+    if (Array.isArray(relativePathsRaw)) {
+      parsedPaths = relativePathsRaw.map((p) => String(p));
+    } else if (typeof relativePathsRaw === 'string' && relativePathsRaw.trim()) {
+      try {
+        const parsed = JSON.parse(relativePathsRaw);
+        if (Array.isArray(parsed)) {
+          parsedPaths = parsed.map((p) => String(p));
+        } else {
+          parsedPaths = [relativePathsRaw];
+        }
+      } catch {
+        parsedPaths = [relativePathsRaw];
+      }
+    }
+
+    const items = await Promise.all(
+      files.map((file, idx) => this.persistUploadedFile(file, parsedPaths[idx])),
+    );
+    return { items };
   }
 
   // P0: Portfolio Showcase
