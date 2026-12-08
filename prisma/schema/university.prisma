@@ -12,6 +12,10 @@ model Note {
   branch       String
   fileUrl      String     // PDF URL in Cloudinary/S3
   downloads    Int        @default(0)
+  source       String?    @default("upload")
+  externalId   String?
+  mimeType     String?
+  fileSize     Int?
 
   authorId     String
   author       User       @relation(fields: [authorId], references: [id], onDelete: Cascade)
@@ -73,22 +77,27 @@ enum ComplaintStatus {
 // ==========================================
 
 model Notice {
-  id             String     @id @default(uuid())
-  title          String
-  category       String     @default("General")
-  summary        String     @db.Text
-  attachmentName String?
-  attachmentUrl  String?
-  isImportant    Boolean    @default(false)
-  isUnread       Boolean    @default(true)
-  dateStr        String?
+  id              String     @id @default(uuid())
+  title           String
+  category        String     @default("General")
+  summary         String     @db.Text
+  attachmentName  String?
+  attachmentUrl   String?
+  attachmentsJson Json?
+  sender          String?
+  source          String?    @default("manual")
+  externalId      String?
+  gmailUrl        String?
+  isImportant     Boolean    @default(false)
+  isUnread        Boolean    @default(true)
+  dateStr         String?
 
-  authorId       String?
-  authorName     String?
-  universityId   String
+  authorId        String?
+  authorName      String?
+  universityId    String
 
-  createdAt      DateTime   @default(now())
-  updatedAt      DateTime   @updatedAt
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
 
   @@index([universityId])
   @@schema("university")
@@ -104,6 +113,10 @@ model CampusEvent {
   venue            String
   organizer        String          @default("Campus Community")
   organizerContact String?
+  source           String?         @default("manual")
+  externalId       String?
+  attachmentName   String?
+  attachmentUrl    String?
 
   authorId         String?
   universityId     String          @default("iiitnr")
@@ -120,23 +133,26 @@ model CampusEvent {
 }
 
 model Assignment {
-  id          String     @id @default(uuid())
-  title       String
-  subject     String
-  status      String     @default("Not Started")
-  priority    String     @default("Medium")
-  description String?    @db.Text
-  faculty     String?
-  issuedDate  String?
-  dueDate     String
-  relativeDue String?
-  attachments String[]   @default([])
+  id            String     @id @default(uuid())
+  title         String
+  subject       String
+  status        String     @default("Not Started")
+  priority      String     @default("Medium")
+  description   String?    @db.Text
+  faculty       String?
+  issuedDate    String?
+  dueDate       String
+  relativeDue   String?
+  attachments   String[]   @default([])
+  attachmentUrl String?
+  source        String?    @default("manual")
+  externalId    String?
 
-  authorId     String?
-  universityId String
+  authorId      String?
+  universityId  String
 
-  createdAt   DateTime   @default(now())
-  updatedAt   DateTime   @updatedAt
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
 
   @@index([universityId])
   @@schema("university")
@@ -259,28 +275,37 @@ model FacultyMember {
 }
 
 model LostFoundItem {
-  id           String   @id @default(uuid())
-  universityId String
-  title        String
-  location     String
-  status       String   @default("Found") // "Found" | "Claimed" | "Lost"
-  reportedDate String
-  createdAt    DateTime @default(now())
+  id              String    @id @default(uuid())
+  universityId    String
+  title           String
+  location        String
+  status          String    @default("Found") // "Found" | "Claimed" | "Lost"
+  reportedDate    String
+  category        String?   @default("Other")
+  description     String?   @db.Text
+  photoUrl        String?
+  reporterId      String?
+  reporterName    String?
+  reporterContact String?
+  reporterDetails String?   @db.Text
+  claimedByName   String?
+  resolvedAt      DateTime?
+  createdAt       DateTime  @default(now())
 
   @@index([universityId])
   @@schema("university")
 }
 
 model Timetable {
-  id           String   @id @default(uuid())
-  universityId String   @default("iiitnr")
-  branch       String   // e.g. "CSE", "ECE"
-  semester     Int      // e.g. 1, 2
-  roomNo       String?
+  id            String   @id @default(uuid())
+  universityId  String   @default("iiitnr")
+  branch        String   // e.g. "CSE", "ECE"
+  semester      Int      // e.g. 1, 2
+  roomNo        String?
   effectiveDate String?
-  schedule     Json     // Stores the array of days and lecture slots
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  schedule      Json     // Stores the array of days and lecture slots
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 
   @@unique([universityId, branch, semester])
   @@index([universityId])
@@ -288,35 +313,68 @@ model Timetable {
 }
 
 model Exam {
-  id           String   @id @default(uuid())
-  universityId String
-  title        String
-  subject      String
-  type         String   @default("Theory")
-  dateStr      String
-  timeStr      String?
-  room         String?
-  syllabus     String?
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id             String   @id @default(uuid())
+  universityId   String
+  title          String
+  subject        String
+  type           String   @default("Theory")
+  dateStr        String
+  timeStr        String?
+  room           String?
+  seatInfo       String?
+  syllabus       String?
+  attachmentName String?
+  attachmentUrl  String?
+  source         String?  @default("manual")
+  externalId     String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 
   @@map("exams")
   @@schema("university")
 }
 
 model Practical {
+  id             String   @id @default(uuid())
+  universityId   String
+  title          String
+  subject        String
+  labName        String?
+  faculty        String?
+  dueInDaysText  String?
+  dueDateStr     String?
+  completed      Boolean  @default(false)
+  tags           String[] @default([])
+  attachmentName String?
+  attachmentUrl  String?
+  source         String?  @default("manual")
+  externalId     String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@map("practicals")
+  @@schema("university")
+}
+
+model SubjectCatalog {
   id            String   @id @default(uuid())
   universityId  String
-  title         String
-  subject       String
-  labName       String?
+  code          String
+  name          String
+  branch        String   @default("CSE")
+  semester      Int      @default(1)
+  credits       Int      @default(4)
   faculty       String?
-  dueInDaysText String?
-  completed     Boolean  @default(false)
-  tags          String[] @default([])
+  room          String?
+  weeklyHours   Int      @default(4)
+  syllabusTotal Int      @default(4)
+  syllabusDone  Int      @default(1)
+  source        String   @default("manual") // manual | timetable | drive | gmail
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
-  @@map("practicals")
+  @@unique([universityId, branch, semester, code])
+  @@index([universityId, branch, semester])
+  @@map("subject_catalog")
   @@schema("university")
 }

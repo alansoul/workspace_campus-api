@@ -10,8 +10,8 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Res,
-  Req,
   Query,
   UseGuards,
   Optional,
@@ -19,6 +19,7 @@ import {
 import { Throttle } from '@nestjs/throttler';
 import { UniversityService } from '../services/university.service.js';
 import { CampusEmailSyncService } from '../services/campus-email-sync.service.js';
+import { AcademicSyncProfileService } from '../services/academic-sync-profile.service.js';
 import { JwtAuthGuard } from '../../iam/guards/jwt-auth.guard.js';
 import { CurrentUser } from '../../iam/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../../iam/guards/jwt-auth.guard.js';
@@ -35,6 +36,12 @@ import {
   CreateComplaintDto,
   CreateFacultyDto,
   CreateLostFoundDto,
+  CreateSubjectDto,
+  UpdateSubjectDto,
+  WhatsAppSelectiveSyncDto,
+  UploadUniversityAssetDto,
+  UpdateStudentProfileDto,
+  SubmitStudentVerificationDto,
 } from '../dto/university.dto.js';
 import type { Response } from 'express';
 
@@ -45,27 +52,6 @@ const COOKIE_OPTIONS = {
   maxAge: 7 * 24 * 60 * 60 * 1000,
   path: '/',
 };
-
-// 🟢 ADD THESE TWO INTERFACES:
-interface EmailHeader {
-  name?: string;
-  value?: string;
-}
-
-interface SyncedCampusItem {
-  id: string;
-  title: string;
-  summary: string;
-  sender: string;
-  receivedAt: string;
-  actionType: 'NOTICE' | 'TASK' | 'EVENT' | 'TIMETABLE_UPDATE';
-  urgency: 'HIGH' | 'NORMAL';
-  isUnread: boolean;
-  extractedData?: {
-    dueDate?: string;
-    venue?: string;
-  };
-}
 
 // Helper to sanitize variables and strip accidental wrapping quotes from .env
 function getGoogleGmailCredentials() {
@@ -95,6 +81,29 @@ function getGoogleGmailCredentials() {
   return { clientId, clientSecret, redirectUri };
 }
 
+function getGoogleDriveCredentials() {
+  const clean = (val?: string) => (val ? val.replace(/^"|"$/g, '').trim() : '');
+  const clientId =
+    clean(process.env.GOOGLE_DRIVE_CLIENT_ID) ||
+    clean(process.env.GOOGLE_GMAIL_CLIENT_ID) ||
+    clean(process.env.GOOGLE_CLIENT_ID) ||
+    '';
+  const clientSecret =
+    clean(process.env.GOOGLE_DRIVE_CLIENT_SECRET) ||
+    clean(process.env.GOOGLE_GMAIL_CLIENT_SECRET) ||
+    clean(process.env.GOOGLE_CLIENT_SECRET) ||
+    '';
+  const defaultBackend =
+    clean(process.env.BACKEND_URL) ||
+    (process.env.NODE_ENV === 'production'
+      ? 'https://workspace-campus-api.onrender.com'
+      : 'http://localhost:4000');
+  const redirectUri =
+    clean(process.env.GOOGLE_DRIVE_REDIRECT_URI) ||
+    `${defaultBackend.replace(/\/+$/, '')}/api/universities/auth/google-drive/callback`;
+  return { clientId, clientSecret, redirectUri };
+}
+
 function encodeGmailOAuthState(userId: string, returnTo?: string): string {
   const target = (returnTo || 'academics').trim().toLowerCase();
   if (target === 'academics' || !target) return userId;
@@ -118,47 +127,208 @@ function decodeGmailOAuthState(rawState?: string): { userId: string; returnTo: s
   return { userId: state, returnTo: 'academics' };
 }
 
-async function refreshGoogleAccessToken(refreshToken: string): Promise<string | null> {
-  const { clientId, clientSecret } = getGoogleGmailCredentials();
-  if (!clientId || !clientSecret) return null;
-
-  try {
-    const res = await fetch('https://oauth2.googleapis.com/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        client_id: clientId,
-        client_secret: clientSecret,
-        refresh_token: refreshToken,
-        grant_type: 'refresh_token',
-      }),
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { access_token?: string };
-    return data.access_token || null;
-  } catch {
-    return null;
-  }
-}
-
 @Controller(['university', 'universities'])
 export class UniversityController {
   constructor(
     private readonly universityService: UniversityService,
     private readonly emailSyncService: CampusEmailSyncService,
     @Optional() private readonly chatGateway?: ChatGateway,
+    @Optional() private readonly academicSyncProfile?: AcademicSyncProfileService,
   ) {}
 
 
- // 1. Google Gmail Sync Status (Queried per-user from PostgreSQL)
+ // 1. Google Gmail Sync Status (Queried per-user from PostgreSQL + Domain Match Info)
   @Get('auth/google-gmail/status')
   @UseGuards(JwtAuthGuard)
   async getGmailStatus(@CurrentUser() user: AuthenticatedUser) {
     const credential = await this.universityService.getUserGmailCredential(user.sub);
+    const expected = this.academicSyncProfile
+      ? await this.academicSyncProfile.getUniversityExpectedDomains(
+          user.sub,
+          user.universityId,
+        )
+      : { domains: [] };
     return {
       connected: Boolean(credential?.accessToken || credential?.refreshToken),
       email: credential?.email || null,
+      expectedDomains: expected.domains,
     };
+  }
+
+  // 1b. Google Drive Academic Sync OAuth Status & Flow
+  @Get('auth/google-drive/status')
+  @UseGuards(JwtAuthGuard)
+  async getDriveStatus(@CurrentUser() user: AuthenticatedUser) {
+    const credential = this.academicSyncProfile
+      ? await this.academicSyncProfile.getUserDriveCredential(user.sub)
+      : null;
+    const expected = this.academicSyncProfile
+      ? await this.academicSyncProfile.getUniversityExpectedDomains(
+          user.sub,
+          user.universityId,
+        )
+      : { domains: [] };
+    return {
+      connected: Boolean(credential?.accessToken || credential?.refreshToken),
+      email: credential?.email || null,
+      expectedDomains: expected.domains,
+    };
+  }
+
+  @Get('auth/google-drive/connect-url')
+  @UseGuards(JwtAuthGuard)
+  getDriveConnectUrl(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('returnTo') returnTo?: string,
+  ) {
+    const { clientId, redirectUri } = getGoogleDriveCredentials();
+    const scopes = encodeURIComponent(
+      [
+        'https://www.googleapis.com/auth/drive.readonly',
+        'https://www.googleapis.com/auth/userinfo.email',
+      ].join(' '),
+    );
+    const loginHintParam = user.email ? `&login_hint=${encodeURIComponent(user.email)}` : '';
+    const encodedState = encodeURIComponent(encodeGmailOAuthState(user.sub, returnTo));
+
+    const url = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(
+      redirectUri,
+    )}&response_type=code&scope=${scopes}&access_type=offline&prompt=consent&state=${encodedState}${loginHintParam}`;
+    return { url };
+  }
+
+  @Delete('auth/google-drive')
+  @UseGuards(JwtAuthGuard)
+  async disconnectDrive(@CurrentUser() user: AuthenticatedUser) {
+    return this.academicSyncProfile?.disconnectDrive(user.sub) || { disconnected: true };
+  }
+
+  @Get('auth/google-drive/callback')
+  async handleDriveCallback(
+    @Query('code') code: string,
+    @Query('state') rawState: string,
+    @Res() res: Response,
+  ) {
+    const { clientId, clientSecret, redirectUri } = getGoogleDriveCredentials();
+    const { userId: stateUserId, returnTo } = decodeGmailOAuthState(rawState);
+    let oauthError = '';
+
+    try {
+      if (code && clientId && clientSecret && this.academicSyncProfile) {
+        const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            code,
+            client_id: clientId,
+            client_secret: clientSecret,
+            redirect_uri: redirectUri,
+            grant_type: 'authorization_code',
+          }),
+        });
+        const tokenData = (await tokenResponse.json()) as {
+          access_token?: string;
+          refresh_token?: string;
+          expires_in?: number;
+        };
+
+        if (tokenData.access_token && stateUserId) {
+          let userEmail: string | undefined;
+          const profileRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+            headers: { Authorization: `Bearer ${tokenData.access_token}` },
+          });
+          if (profileRes.ok) {
+            const profile = (await profileRes.json()) as { email?: string };
+            userEmail = profile.email;
+          }
+
+          await this.academicSyncProfile.saveDriveCredentials(stateUserId, {
+            email: userEmail,
+            accessToken: tokenData.access_token,
+            refreshToken: tokenData.refresh_token,
+            expiresIn: tokenData.expires_in,
+          });
+        }
+      }
+    } catch (err: unknown) {
+      oauthError = err instanceof Error ? err.message : 'Google Drive connection failed.';
+    }
+
+    if (returnTo === 'mobile' || returnTo === 'desktop') {
+      const title = oauthError
+        ? 'Institutional Domain Required'
+        : 'Google Drive Connected to Northstar';
+      const msg = oauthError
+        ? oauthError
+        : 'Your institutional Google Drive is connected. Return to the Northstar app.';
+      return res
+        .status(200)
+        .type('html')
+        .send(
+          `<!doctype html><html><body style="font-family:system-ui,sans-serif;text-align:center;padding:48px;background:#0f172a;color:#fff">` +
+            `<h2>${title}</h2><p style="color:#cbd5e1">${msg}</p>` +
+            `<p style="margin-top:20px"><a href="northstar://auth/callback?drive_connected=${oauthError ? 'false' : 'true'}" style="display:inline-block;padding:12px 20px;background:#059669;color:#fff;border-radius:10px;text-decoration:none;font-weight:700">Return to Northstar App</a></p>` +
+            `</body></html>`,
+        );
+    }
+
+    let frontendUrl = (process.env.FRONTEND_URL || 'https://workspace-campus-web.vercel.app')
+      .replace(/\/+$/, '');
+    if (!frontendUrl.startsWith('http://') && !frontendUrl.startsWith('https://')) {
+      frontendUrl = `https://${frontendUrl}`;
+    }
+
+    if (oauthError) {
+      return res.redirect(
+        `${frontendUrl}/academics?oauth_error=${encodeURIComponent(oauthError)}`,
+      );
+    }
+    return res.redirect(`${frontendUrl}/academics?drive_connected=true`);
+  }
+
+  @Post('drive-sync/run')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async runDriveSync(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body?: { branch?: string; semester?: number },
+  ) {
+    if (!this.academicSyncProfile) {
+      throw new BadRequestException('Drive sync service unavailable.');
+    }
+    const { clientId, clientSecret } = getGoogleDriveCredentials();
+    return this.academicSyncProfile.runDriveSync(
+      user.sub,
+      user.universityId,
+      body?.branch || 'CSE',
+      Number(body?.semester || 1),
+      { clientId, clientSecret },
+    );
+  }
+
+  @Get('drive/files/:fileId/download')
+  @UseGuards(JwtAuthGuard)
+  async downloadDriveFile(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('fileId') fileId: string,
+    @Res() res: Response,
+  ) {
+    if (!this.academicSyncProfile) {
+      throw new BadRequestException('Drive sync service unavailable.');
+    }
+    const { clientId, clientSecret } = getGoogleDriveCredentials();
+    const file = await this.academicSyncProfile.fetchDriveFileBytes(user.sub, fileId, {
+      clientId,
+      clientSecret,
+    });
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Content-Type', file.mimeType);
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${file.fileName.replace(/["\r\n]/g, '')}"`,
+    );
+    return res.send(file.buffer);
   }
 
   // 2. Generate Google OAuth URL (Dynamic user state, return target & hint)
@@ -193,7 +363,7 @@ export class UniversityController {
     return this.universityService.disconnectGmail(user.sub);
   }
 
-  // 3. Google OAuth Redirect Callback: Native Token Exchange & Database Persistence
+  // 3. Google OAuth Redirect Callback: Native Token Exchange + Domain Check & Database Persistence
   @Get('auth/google-gmail/callback')
   async handleGmailCallback(
     @Query('code') code: string,
@@ -202,6 +372,7 @@ export class UniversityController {
   ) {
     const { clientId, clientSecret, redirectUri } = getGoogleGmailCredentials();
     const { userId: stateUserId, returnTo } = decodeGmailOAuthState(rawState);
+    let oauthError = '';
 
     try {
       if (code && code !== 'mock_dev_code' && clientId && clientSecret) {
@@ -238,6 +409,13 @@ export class UniversityController {
             console.warn('Could not fetch user profile from Google:', e);
           }
 
+          if (this.academicSyncProfile && userEmail) {
+            await this.academicSyncProfile.assertInstitutionalDomainMatch(
+              stateUserId,
+              userEmail,
+            );
+          }
+
           // Persist credentials per-user in PostgreSQL
           await this.universityService.saveGmailCredentials(stateUserId, {
             email: userEmail,
@@ -247,19 +425,26 @@ export class UniversityController {
           });
         }
       }
-    } catch (err) {
-      console.error('OAuth code exchange failed:', err);
+    } catch (err: unknown) {
+      oauthError = err instanceof Error ? err.message : 'OAuth code exchange failed.';
+      console.error('OAuth code exchange / domain check failed:', err);
     }
 
     if (returnTo === 'mobile' || returnTo === 'desktop') {
+      const title = oauthError
+        ? 'Institutional Email Domain Required'
+        : 'Gmail Connected to Northstar';
+      const bodyMsg = oauthError
+        ? oauthError
+        : 'You can now close this browser tab and return to the Northstar app.';
       return res
         .status(200)
         .type('html')
         .send(
           `<!doctype html><html><body style="font-family:system-ui,sans-serif;text-align:center;padding:48px;background:#0f172a;color:#fff">` +
-            `<h2>Gmail Connected to Northstar</h2>` +
-            `<p style="color:#cbd5e1">You can now close this browser tab and return to the Northstar app.</p>` +
-            `<p style="margin-top:20px"><a href="northstar://auth/callback?gmail_connected=true" style="display:inline-block;padding:12px 20px;background:#059669;color:#fff;border-radius:10px;text-decoration:none;font-weight:700">Return to Northstar App</a></p>` +
+            `<h2>${title}</h2>` +
+            `<p style="color:#cbd5e1">${bodyMsg}</p>` +
+            `<p style="margin-top:20px"><a href="northstar://auth/callback?gmail_connected=${oauthError ? 'false' : 'true'}" style="display:inline-block;padding:12px 20px;background:#059669;color:#fff;border-radius:10px;text-decoration:none;font-weight:700">Return to Northstar App</a></p>` +
             `</body></html>`,
         );
     }
@@ -270,6 +455,12 @@ export class UniversityController {
     }
     frontendUrl = frontendUrl.replace(/\/+$/, '');
 
+    if (oauthError) {
+      return res.redirect(
+        `${frontendUrl}/academics?oauth_error=${encodeURIComponent(oauthError)}`,
+      );
+    }
+
     if (returnTo === 'chat' || returnTo === 'events') {
       return res.redirect(`${frontendUrl}/chat?section=events&gmail_connected=true`);
     }
@@ -277,23 +468,23 @@ export class UniversityController {
     return res.redirect(`${frontendUrl}/academics?gmail_connected=true`);
   }
 
-  // 4. Live Ingestion: Scans Past 30 Days using the authenticated user's DB credentials
+  // 4. Live Ingestion: Scans Past 30 Days using authenticated user's DB credentials + PDF Download + Extraction
   @Post('email-sync/run')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
   async syncUniversityEmail(
     @CurrentUser() user: AuthenticatedUser,
-    @Body() payload: { emails?: any[] },
+    @Body() _payload?: { emails?: any[] },
   ) {
     const credential = await this.universityService.getUserGmailCredential(user.sub);
-    let accessToken = credential?.accessToken;
+    const accessToken = credential?.accessToken;
     const refreshToken = credential?.refreshToken;
 
     if (!accessToken && !refreshToken) {
       return {
         success: false,
         error: 'AUTH_REQUIRED',
-        message: 'No Google OAuth token found. Please connect your Gmail account in MCP & Plugins.',
+        message: 'No Google OAuth token found. Please connect your university Gmail account in MCP & Plugins.',
         updates: [],
         extracted: [],
         scannedCount: 0,
@@ -301,151 +492,26 @@ export class UniversityController {
       };
     }
 
-    try {
-      const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
-      const cutoffTime = Date.now() - THIRTY_DAYS_MS;
-
-      const gmailQuery = encodeURIComponent('in:inbox newer_than:30d');
-      let listRes = await fetch(
-        `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=100&q=${gmailQuery}`,
-        {
-          headers: { Authorization: `Bearer ${accessToken}` },
-        },
-      );
-
-      // Automatic access token renewal on 401 Unauthorized
-      if (listRes.status === 401 && refreshToken) {
-        const refreshedToken = await refreshGoogleAccessToken(refreshToken);
-        if (refreshedToken) {
-          accessToken = refreshedToken;
-          await this.universityService.saveGmailCredentials(user.sub, {
-            email: credential?.email || undefined,
-            accessToken: refreshedToken,
-            refreshToken,
-          });
-
-          listRes = await fetch(
-            `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=100&q=${gmailQuery}`,
-            {
-              headers: { Authorization: `Bearer ${accessToken}` },
-            },
-          );
-        }
-      }
-
-      if (!listRes.ok) {
-        const errorBody = await listRes.text();
-        return {
-          success: false,
-          error: 'GMAIL_API_ERROR',
-          message: errorBody,
-          updates: [],
-          extracted: [],
-          scannedCount: 0,
-          unreadCount: 0,
-        };
-      }
-
-      const listData = (await listRes.json()) as { messages?: { id: string }[] };
-      const messages = listData.messages || [];
-      const updates: SyncedCampusItem[] = [];
-
-      for (const msg of messages) {
-        const detailRes = await fetch(
-          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date`,
-          {
-            headers: { Authorization: `Bearer ${accessToken}` },
-          },
-        );
-
-        if (!detailRes.ok) continue;
-
-        const detailData = (await detailRes.json()) as {
-          id: string;
-          snippet?: string;
-          internalDate?: string;
-          labelIds?: string[];
-          payload?: { headers?: EmailHeader[] };
-        };
-
-        const msgTimeMs = detailData.internalDate ? Number(detailData.internalDate) : Date.now();
-        if (msgTimeMs < cutoffTime) continue;
-
-        const headers: EmailHeader[] = detailData.payload?.headers || [];
-        const subject =
-          headers.find((h: EmailHeader) => h.name?.toLowerCase() === 'subject')?.value ||
-          'Campus Circular';
-        const fromRaw =
-          headers.find((h: EmailHeader) => h.name?.toLowerCase() === 'from')?.value ||
-          'Academic Office';
-        const snippet = detailData.snippet || '';
-
-        const cleanSender = fromRaw.replace(/<.*?>/, '').trim() || fromRaw;
-
-        let actionType: 'NOTICE' | 'TASK' | 'EVENT' | 'TIMETABLE_UPDATE' = 'NOTICE';
-        if (/(due|assignment|homework|submit|submission|lab record|problem sheet)/i.test(subject + snippet)) {
-          actionType = 'TASK';
-        } else if (/(celebration|garba|hackathon|hack-a-sol|codevita|interview|fest|league|orientation|sports|webinar|workshop|meetup|seminar|calendar|invitation|rsvp|event)/i.test(subject + snippet)) {
-          actionType = 'EVENT';
-        } else if (/(timetable|schedule|rescheduled|venue|room no|timing change)/i.test(subject + snippet)) {
-          actionType = 'TIMETABLE_UPDATE';
-        }
-
-        updates.push({
-          id: `gmail-${detailData.id}`,
-          title: subject,
-          summary: snippet || `Received from ${cleanSender}`,
-          sender: cleanSender,
-          receivedAt: new Date(msgTimeMs).toISOString(),
-          actionType,
-          urgency: /(urgent|important|due tomorrow|schedule|exam|final|compulsory|immediate)/i.test(subject + snippet)
-            ? 'HIGH'
-            : 'NORMAL',
-          isUnread: detailData.labelIds?.includes('UNREAD') ?? false,
-          extractedData: {
-            dueDate: /(tomorrow|due)/i.test(subject) ? 'Due soon' : undefined,
-            venue: /(auditorium|hall|lab|room|meet\.google\.com|zoom\.us)/i.test(snippet)
-              ? 'Campus / Online'
-              : undefined,
-          },
-        });
-      }
-
-      const eventUpdates = updates.filter((u) => u.actionType === 'EVENT');
-      const syncedEventsCount = await this.universityService.saveSyncedGmailEvents(
-        user.sub,
-        eventUpdates.map((u) => ({
-          externalId: u.id,
-          title: u.title,
-          description: u.summary,
-          venue: u.extractedData?.venue,
-          organizer: u.sender,
-          sourceUrl: `https://mail.google.com/mail/u/0/#inbox/${u.id.replace(/^gmail-/, '')}`,
-          startsAt: new Date(u.receivedAt),
-          isUnread: u.isUnread,
-        })),
-      );
-
-      return {
-        success: true,
-        scannedCount: messages.length,
-        syncedEventsCount,
-        unreadCount: updates.filter((u) => u.isUnread).length,
-        updates,
-        extracted: updates,
-      };
-    } catch (err: unknown) {
-      const errorMessage = err instanceof Error ? err.message : 'Error querying Gmail API';
-      return {
-        success: false,
-        error: 'NETWORK_EXCEPTION',
-        message: errorMessage,
-        updates: [],
-        extracted: [],
-        scannedCount: 0,
-        unreadCount: 0,
-      };
+    if (this.academicSyncProfile) {
+      const { clientId, clientSecret } = getGoogleGmailCredentials();
+      return this.academicSyncProfile.processGmailMessages30Days({
+        userId: user.sub,
+        universityId: user.universityId,
+        accessToken: accessToken || '',
+        refreshToken,
+        connectedEmail: credential?.email || null,
+        oauthCreds: { clientId, clientSecret },
+      });
     }
+
+    return {
+      success: false,
+      error: 'SYNC_SERVICE_UNAVAILABLE',
+      updates: [],
+      extracted: [],
+      scannedCount: 0,
+      unreadCount: 0,
+    };
   }
 
 
@@ -1084,7 +1150,33 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: CreateLostFoundDto,
   ) {
+    if (this.academicSyncProfile) {
+      return this.academicSyncProfile.createLostFoundEnhanced(
+        user.universityId,
+        user.sub,
+        user.fullName || 'Campus Student',
+        dto,
+      );
+    }
     return this.universityService.createLostFound(user.universityId, dto);
+  }
+
+  @Get('lost-found')
+  @UseGuards(JwtAuthGuard)
+  listLostFound(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('status') status?: string,
+    @Query('category') category?: string,
+    @Query('search') search?: string,
+  ) {
+    if (this.academicSyncProfile) {
+      return this.academicSyncProfile.listLostFound(user.universityId, {
+        status,
+        category,
+        search,
+      });
+    }
+    return this.universityService.getResources(user.universityId);
   }
 
   @Patch('lost-found/:id/status')
@@ -1092,8 +1184,16 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   updateLostFoundStatus(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
-    @Body() body: { status: 'Found' | 'Lost' | 'Claimed' },
+    @Body() body: { status: 'Found' | 'Lost' | 'Claimed'; claimedByName?: string },
   ) {
+    if (this.academicSyncProfile) {
+      return this.academicSyncProfile.updateLostFoundEnhanced(
+        id,
+        user.universityId,
+        body.status,
+        body.claimedByName,
+      );
+    }
     return this.universityService.updateLostFoundStatus(
       id,
       user.universityId,
@@ -1106,5 +1206,173 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   @UseGuards(JwtAuthGuard)
   getStudentSummary(@CurrentUser() user: AuthenticatedUser) {
     return this.universityService.getStudentSummary(user.universityId, user.sub);
+  }
+
+  // 21. Live Subjects Catalog CRUD
+  @Get('subjects')
+  @UseGuards(JwtAuthGuard)
+  getSubjects(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('branch') branch?: string,
+    @Query('semester') semester?: string,
+  ) {
+    return (
+      this.academicSyncProfile?.getSubjects(
+        user.universityId,
+        user.sub,
+        branch || 'CSE',
+        semester ? Number(semester) : 1,
+      ) || []
+    );
+  }
+
+  @Post('subjects')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.CREATED)
+  createSubject(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: CreateSubjectDto,
+  ) {
+    if (!this.academicSyncProfile) {
+      throw new BadRequestException('Subject service unavailable.');
+    }
+    return this.academicSyncProfile.createSubject(user.universityId, dto);
+  }
+
+  @Patch('subjects/:id')
+  @UseGuards(JwtAuthGuard)
+  updateSubject(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() dto: UpdateSubjectDto,
+  ) {
+    if (!this.academicSyncProfile) {
+      throw new BadRequestException('Subject service unavailable.');
+    }
+    return this.academicSyncProfile.updateSubject(id, user.universityId, dto);
+  }
+
+  @Delete('subjects/:id')
+  @UseGuards(JwtAuthGuard)
+  deleteSubject(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+  ) {
+    if (!this.academicSyncProfile) {
+      throw new BadRequestException('Subject service unavailable.');
+    }
+    return this.academicSyncProfile.deleteSubject(id, user.universityId);
+  }
+
+  // 22. Delete endpoints for Exams, Practicals, Assignments
+  @Delete('exams/:id')
+  @UseGuards(JwtAuthGuard)
+  deleteExam(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.universityService.deleteExam(id, user.universityId);
+  }
+
+  @Delete('practicals/:id')
+  @UseGuards(JwtAuthGuard)
+  deletePractical(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.universityService.deletePractical(id, user.universityId);
+  }
+
+  @Delete('assignments/:id')
+  @UseGuards(JwtAuthGuard)
+  deleteAssignment(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.universityService.deleteAssignment(id, user.universityId);
+  }
+
+  // 23. WhatsApp Selective Group Chat Sync
+  @Post('whatsapp/parse-and-sync')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  parseAndSyncWhatsApp(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: WhatsAppSelectiveSyncDto,
+  ) {
+    if (!this.academicSyncProfile) {
+      throw new BadRequestException('WhatsApp ingestion service unavailable.');
+    }
+    return this.academicSyncProfile.parseAndSyncWhatsApp(
+      user.sub,
+      user.universityId,
+      dto,
+    );
+  }
+
+  // 24. University Persistent Binary Assets (Lost & Found photos, ID cards, Resume, Banner, Portfolio)
+  @Post('assets/upload')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.CREATED)
+  uploadUniversityAsset(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: UploadUniversityAssetDto,
+  ) {
+    if (!this.academicSyncProfile) {
+      throw new BadRequestException('Asset upload service unavailable.');
+    }
+    return this.academicSyncProfile.uploadUniversityAsset(user.sub, dto);
+  }
+
+  // 25. Northstar Campus Student Identity & 10-Section Portfolio Profile
+  @Get('student-profile/me')
+  @UseGuards(JwtAuthGuard)
+  getMyStudentProfile(@CurrentUser() user: AuthenticatedUser) {
+    if (!this.academicSyncProfile) {
+      throw new BadRequestException('Student profile service unavailable.');
+    }
+    return this.academicSyncProfile.getMyStudentProfile(user.sub, user.universityId);
+  }
+
+  @Patch('student-profile/me')
+  @Put('student-profile/me')
+  @UseGuards(JwtAuthGuard)
+  upsertMyStudentProfile(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: UpdateStudentProfileDto,
+  ) {
+    if (!this.academicSyncProfile) {
+      throw new BadRequestException('Student profile service unavailable.');
+    }
+    return this.academicSyncProfile.upsertMyStudentProfile(
+      user.sub,
+      user.universityId,
+      dto,
+    );
+  }
+
+  @Post('student-profile/verification/submit')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  submitStudentVerification(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: SubmitStudentVerificationDto,
+  ) {
+    if (!this.academicSyncProfile) {
+      throw new BadRequestException('Student verification service unavailable.');
+    }
+    return this.academicSyncProfile.submitStudentVerification(
+      user.sub,
+      user.universityId,
+      dto,
+    );
+  }
+
+  @Get('student-profile/public/:userId')
+  @UseGuards(JwtAuthGuard)
+  getPublicStudentProfile(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('userId') targetUserId: string,
+  ) {
+    if (!this.academicSyncProfile) {
+      throw new BadRequestException('Student profile service unavailable.');
+    }
+    return this.academicSyncProfile.getPublicStudentProfile(
+      targetUserId,
+      user.sub,
+      user.universityId,
+      user.role,
+    );
   }
 }

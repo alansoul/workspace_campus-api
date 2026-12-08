@@ -33,6 +33,7 @@ import {
   UpdateUserGovernanceDto,
   UpsertPlatformSettingDto,
   VerifyStudentDto,
+  ReviewStudentVerificationDto,
 } from '../dto/admin-governance.dto.js';
 
 const PROTECTED_PRIVILEGED_ROLES = new Set<string>([
@@ -747,6 +748,102 @@ export class AdminGovernanceService {
 
       return { revokedCount: res.count };
     });
+  }
+
+  async listStudentVerifications(
+    actor: AuthenticatedUser,
+    status?: string,
+  ) {
+    const scopedUniId = this.assertCampusScope(actor);
+    const where: Record<string, unknown> = {};
+    if (status && status !== 'ALL') {
+      where.verificationStatus = status;
+    } else {
+      where.verificationStatus = { in: ['PENDING', 'APPROVED', 'REJECTED', 'EXPIRED'] };
+    }
+    if (scopedUniId) {
+      where.universityId = scopedUniId;
+    }
+
+    const items = await (this.prisma as any).studentProfile.findMany({
+      where,
+      orderBy: [{ verificationSubmittedAt: 'desc' }, { updatedAt: 'desc' }],
+      include: {
+        user: {
+          select: {
+            id: true,
+            fullName: true,
+            email: true,
+            isEmailVerified: true,
+            universityId: true,
+            university: { select: { name: true, shortCode: true } },
+          },
+        },
+      },
+      take: 80,
+    });
+
+    return toJsonSafe(items);
+  }
+
+  async reviewStudentVerification(
+    actor: AuthenticatedUser,
+    userId: string,
+    dto: ReviewStudentVerificationDto,
+  ) {
+    const target = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, role: true, universityId: true },
+    });
+    if (!target) throw new NotFoundException('Student account not found.');
+    this.assertCanModifyTargetUser(actor, target);
+
+    const existing = await (this.prisma as any).studentProfile.findUnique({
+      where: { userId },
+    });
+    if (!existing) {
+      throw new NotFoundException('Student verification submission not found.');
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const nextProfile = await (tx as any).studentProfile.update({
+        where: { userId },
+        data: {
+          verificationStatus: dto.status,
+          verificationReviewedAt: new Date(),
+          verificationReviewedBy: actor.sub,
+          verificationNotes: dto.notes?.trim() || null,
+          ...(dto.expiresAt
+            ? { verificationExpiresAt: new Date(dto.expiresAt) }
+            : dto.status === 'APPROVED'
+              ? {
+                  verificationExpiresAt: new Date(
+                    Date.now() + 365 * 24 * 60 * 60 * 1000,
+                  ),
+                }
+              : {}),
+        },
+      });
+
+      await tx.user.update({
+        where: { id: userId },
+        data: { isEmailVerified: dto.status === 'APPROVED' },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          actorId: actor.sub,
+          action: `STUDENT_ID_${dto.status}`,
+          targetType: 'StudentProfile',
+          targetId: userId,
+          metadata: { notes: dto.notes?.trim() || null },
+        },
+      });
+
+      return nextProfile;
+    });
+
+    return toJsonSafe(updated);
   }
 
   async assignStaffRole(

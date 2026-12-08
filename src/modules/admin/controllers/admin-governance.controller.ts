@@ -31,6 +31,7 @@ import {
   UpdateUserGovernanceDto,
   UpsertPlatformSettingDto,
   VerifyStudentDto,
+  ReviewStudentVerificationDto,
 } from '../dto/admin-governance.dto.js';
 
 @Controller('admin/control')
@@ -108,6 +109,25 @@ export class AdminGovernanceController {
     @Body() dto: VerifyStudentDto,
   ) {
     return this.governanceService.verifyStudentAccount(actor, id, dto);
+  }
+
+  @Get('student-verifications')
+  @Roles('ADMIN', 'CAMPUS_ADMIN', 'SUPER_ADMIN', 'SUPPORT_OPERATOR')
+  async listStudentVerifications(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Query('status') status?: string,
+  ) {
+    return this.governanceService.listStudentVerifications(actor, status);
+  }
+
+  @Patch('student-verifications/:userId')
+  @Roles('ADMIN', 'CAMPUS_ADMIN', 'SUPER_ADMIN', 'SUPPORT_OPERATOR')
+  async reviewStudentVerification(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Param('userId') userId: string,
+    @Body() dto: ReviewStudentVerificationDto,
+  ) {
+    return this.governanceService.reviewStudentVerification(actor, userId, dto);
   }
 
   @Post('users/:id/revoke-sessions')

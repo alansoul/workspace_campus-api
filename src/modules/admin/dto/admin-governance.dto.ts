@@ -62,6 +62,21 @@ export class VerifyStudentDto {
   reason?: string;
 }
 
+export class ReviewStudentVerificationDto {
+  @IsString()
+  @IsIn(['APPROVED', 'REJECTED', 'EXPIRED'])
+  status!: 'APPROVED' | 'REJECTED' | 'EXPIRED';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  notes?: string;
+
+  @IsOptional()
+  @IsString()
+  expiresAt?: string;
+}
+
 export class AssignStaffRoleDto {
   @IsEnum(Role)
   role!: Role;

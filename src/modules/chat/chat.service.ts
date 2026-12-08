@@ -1230,6 +1230,55 @@ export class ChatService implements OnModuleInit {
     const chatMessageRepo = (this.prisma as any).chatMessage;
     const userRepo = (this.prisma as any).user;
     const statusRepo = (this.prisma as any).circleStatusUpdate;
+    const studentProfileRepo = (this.prisma as any).studentProfile;
+
+    // Protect private university ID card documents strictly (owner + admins only)
+    if (studentProfileRepo?.findFirst) {
+      const idCardOwner = await studentProfileRepo.findFirst({
+        where: {
+          OR: [
+            { idCardFrontUrl: { endsWith: `/${safeName}` } },
+            { idCardFrontUrl: { endsWith: safeName } },
+            { idCardBackUrl: { endsWith: `/${safeName}` } },
+            { idCardBackUrl: { endsWith: safeName } },
+          ],
+        },
+        select: { userId: true },
+      });
+      if (idCardOwner) {
+        if (idCardOwner.userId === userId) return;
+        const viewer = userRepo?.findUnique
+          ? await userRepo.findUnique({ where: { id: userId }, select: { role: true } })
+          : null;
+        if (
+          viewer &&
+          ['ADMIN', 'CAMPUS_ADMIN', 'SUPER_ADMIN', 'SUPPORT_OPERATOR'].includes(viewer.role)
+        ) {
+          return;
+        }
+        throw new ForbiddenException('Student identity documents are strictly private.');
+      }
+
+      const resumeOwner = await studentProfileRepo.findFirst({
+        where: {
+          OR: [
+            { resumeUrl: { endsWith: `/${safeName}` } },
+            { resumeUrl: { endsWith: safeName } },
+          ],
+        },
+        select: { userId: true, allowResumeDownload: true, profileVisibility: true },
+      });
+      if (resumeOwner) {
+        if (resumeOwner.userId === userId) return;
+        if (
+          resumeOwner.allowResumeDownload &&
+          resumeOwner.profileVisibility !== 'PRIVATE'
+        ) {
+          return;
+        }
+        throw new ForbiddenException('This student resume is private.');
+      }
+    }
 
     // Allow authenticated campus users to view profile photos (DP) and active status media
     if (userRepo?.findFirst) {
