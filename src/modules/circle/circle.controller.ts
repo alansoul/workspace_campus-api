@@ -20,9 +20,12 @@ import {
   ForwardMessageDto,
   MarkReadDto,
   RegisterCircleDeviceDto,
+  ReverseLocationQueryDto,
   SaveMessageDto,
   SearchCircleQueryDto,
+  SearchLocationQueryDto,
   SendCircleMessageDto,
+  SendLocationShareDto,
   ToggleReactionDto,
   UpdateCirclePreferencesDto,
   UpdateCircleProfileDto,
@@ -262,5 +265,23 @@ export class CircleController {
     @Query() query: SearchCircleQueryDto,
   ) {
     return this.circleService.searchUsers(user.sub, query.q, query.limit ?? 20);
+  }
+
+  @Get('locations/search')
+  searchLocations(@Query() query: SearchLocationQueryDto) {
+    return this.circleService.searchLocations(query.q, query.limit ?? 8);
+  }
+
+  @Get('locations/reverse')
+  reverseLocation(@Query() query: ReverseLocationQueryDto) {
+    return this.circleService.reverseLocation(query.lat, query.lng);
+  }
+
+  @Post('locations/send')
+  sendLocationShare(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: SendLocationShareDto,
+  ) {
+    return this.circleService.sendLocationShare(user.sub, dto);
   }
 }
