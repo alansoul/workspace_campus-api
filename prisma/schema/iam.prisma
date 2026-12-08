@@ -167,7 +167,7 @@ model FreelancerProfile {
   userId                 String    @unique
   user                   User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   displayName            String?   @db.VarChar(100)
-  profileSlug            String?   @unique @db.VarChar(80)
+  profileSlug            String?   @db.VarChar(80)
   bannerUrl              String?
   bannerPreset           String?   @db.VarChar(60)
   bannerFocalY           Int       @default(50)
@@ -223,6 +223,7 @@ model FreelancerProfile {
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
 
+  @@index([profileSlug])
   @@index([isPublished, profileVisibility])
   @@schema("iam")
 }
