@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../../prisma.service.js';
+import { GEMINI_SAFE_MODEL_CASCADE } from '../../ai/utils/ai-time-gateway.util.js';
 import {
   cleanAcademicMessageText,
   computeIiitSubjectCredits,
@@ -2031,12 +2032,21 @@ export class AcademicSyncProfileService {
     const parts: any[] = [];
 
     for (const url of [frontUrl, backUrl].filter(Boolean) as string[]) {
+      if (url.startsWith('data:') && url.includes(';base64,')) {
+        const header = url.slice(5, url.indexOf(';base64,')).trim() || 'image/jpeg';
+        const base64Body = url.slice(url.indexOf(';base64,') + 8);
+        if (base64Body.length <= 7_000_000) {
+          parts.push({ inlineData: { mimeType: header, data: base64Body } });
+        }
+        continue;
+      }
+
       const safeName = decodeURIComponent(url.split('/').pop()?.split('?')[0] || '');
       if (!safeName) continue;
       const stored = await (this.prisma as any).storedChatFile.findUnique({
         where: { fileName: safeName },
       });
-      if (stored?.data) {
+      if (stored?.data && Buffer.byteLength(stored.data) <= 5 * 1024 * 1024) {
         parts.push({
           inlineData: {
             mimeType: stored.mimeType || 'image/jpeg',
@@ -2047,32 +2057,34 @@ export class AcademicSyncProfileService {
     }
 
     if (apiKey && parts.length > 0) {
-      const prompt = `Extract student identity fields from the university ID card image(s).
+      const prompt = `Extract student identity fields carefully from the uploaded university ID card image(s). Read the exact printed student name and roll/enrollment number visible on the card — do NOT copy any external name.
 Return ONLY raw JSON (no markdown):
 {
-  "fullName": "detected name or empty string",
-  "enrollmentNumber": "detected roll/enrollment number or empty string",
-  "universityName": "detected university/college name or empty string",
-  "branch": "detected department/branch or empty string",
-  "validThrough": "detected expiry/valid date or empty string",
+  "fullName": "exact printed student name on ID card or empty string",
+  "enrollmentNumber": "printed roll/enrollment number or empty string",
+  "universityName": "printed university/college name or empty string",
+  "branch": "printed department/branch or empty string",
+  "validThrough": "printed expiry/valid date or empty string",
   "confidence": "HIGH" | "MEDIUM" | "LOW"
 }`;
-      try {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': apiKey,
+      for (const model of GEMINI_SAFE_MODEL_CASCADE) {
+        try {
+          const res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': apiKey,
+              },
+              signal: AbortSignal.timeout(8000),
+              body: JSON.stringify({
+                contents: [{ parts: [{ text: prompt }, ...parts] }],
+                generationConfig: { responseMimeType: 'application/json' },
+              }),
             },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: prompt }, ...parts] }],
-              generationConfig: { responseMimeType: 'application/json' },
-            }),
-          },
-        );
-        if (res.ok) {
+          );
+          if (!res.ok) continue;
           const json = (await res.json()) as any;
           const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text;
           if (raw) {
@@ -2080,22 +2092,23 @@ Return ONLY raw JSON (no markdown):
             return {
               ...JSON.parse(cleaned),
               extractedAt: new Date().toISOString(),
-              engine: 'gemini-ocr',
+              engine: `gemini-ocr:${model}`,
             };
           }
+        } catch {
+          // Try next Gemini model in cascade cleanly
         }
-      } catch {
-        // Fall through cleanly to metadata OCR summary
       }
     }
 
+    // Do NOT fabricate account fullName as if OCR read it from the physical card
     return {
-      fullName: fallback?.fullName || '',
+      fullName: '',
       enrollmentNumber: fallback?.enrollmentNumber || '',
       universityName: fallback?.universityName || '',
       confidence: parts.length > 0 ? 'MEDIUM' : 'LOW',
       extractedAt: new Date().toISOString(),
-      engine: 'document-metadata-fallback',
+      engine: 'manual-admin-queue',
     };
   }
 
@@ -2114,11 +2127,30 @@ Return ONLY raw JSON (no markdown):
       );
     }
 
-    const ocrExtractedJson = await this.runIdCardOcr(frontUrl, backUrl, {
+    const ocrRaw = await this.runIdCardOcr(frontUrl, backUrl, {
       fullName: dto.fullName || existing.fullName,
       enrollmentNumber: dto.enrollmentNumber || existing.enrollmentNumber,
       universityName: existing.universityName,
     });
+
+    const detectedName = String(ocrRaw.fullName || '').trim();
+    const accountName = String(dto.fullName || existing.fullName || '').trim();
+    const nameMismatch =
+      Boolean(detectedName) &&
+      Boolean(accountName) &&
+      detectedName.toLowerCase() !== accountName.toLowerCase();
+
+    const ocrExtractedJson = {
+      ...ocrRaw,
+      accountName,
+      nameMismatch,
+    };
+
+    const verificationNotes = nameMismatch
+      ? `ID card submitted and queued for Campus Admin review. Detected name on ID ("${detectedName}") differs from your logged-in profile name ("${accountName}") — an admin can verify manually, or you can sync your profile name to match your card.`
+      : detectedName
+        ? `ID card uploaded and OCR verified ("${detectedName}"). Queued for final Campus Admin approval.`
+        : 'ID card uploaded and queued for Campus Admin review (Admin Console -> Student Verifications).';
 
     const updated = await (this.prisma as any).studentProfile.update({
       where: { userId },
@@ -2131,7 +2163,7 @@ Return ONLY raw JSON (no markdown):
         ocrExtractedJson,
         verificationStatus: 'PENDING',
         verificationSubmittedAt: new Date(),
-        verificationNotes: 'ID card uploaded and queued for university verification.',
+        verificationNotes,
       },
     });
 

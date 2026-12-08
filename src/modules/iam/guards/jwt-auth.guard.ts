@@ -36,12 +36,14 @@ export class JwtAuthGuard implements CanActivate {
       typeof request.query?.token === 'string'
         ? request.query.token
         : null;
+    const bearerHeader = request.headers.authorization?.startsWith('Bearer ')
+      ? request.headers.authorization.split(' ')[1]
+      : null;
     const token =
+      rawQueryToken ||
+      bearerHeader ||
       request.cookies?.token ||
-      (request.headers.authorization?.startsWith('Bearer ')
-        ? request.headers.authorization.split(' ')[1]
-        : null) ||
-      rawQueryToken;
+      request.cookies?.northstar_access_token;
 
     if (!token) {
       throw new UnauthorizedException('Authentication token required');

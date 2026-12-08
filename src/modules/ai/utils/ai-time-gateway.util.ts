@@ -1,8 +1,8 @@
 export const GEMINI_SAFE_MODEL_CASCADE = [
   'gemini-2.5-flash',
+  'gemini-3.8-flash',
   'gemini-2.5-flash-lite',
   'gemini-2.0-flash',
-  'gemini-2.5-pro',
 ] as const;
 
 const LEGACY_GEMINI_MAP: Record<string, string> = {
@@ -10,17 +10,18 @@ const LEGACY_GEMINI_MAP: Record<string, string> = {
   '3.5-flash-lite': 'gemini-2.5-flash-lite',
   'gemini-3.5-flash-lite': 'gemini-2.5-flash-lite',
   'gemini-3.5-flash': 'gemini-2.5-flash',
-  '3.8-flash': 'gemini-2.5-flash',
-  'gemini-3.8-flash': 'gemini-2.5-flash',
-  '3.1-pro': 'gemini-2.5-pro',
-  'gemini-3.1-pro': 'gemini-2.5-pro',
-  'gemini-3.1-pro-preview': 'gemini-2.5-pro',
+  '3.8-flash': 'gemini-3.8-flash',
+  'gemini-3.8-flash': 'gemini-3.8-flash',
+  '3.1-pro': 'gemini-3.8-flash',
+  'gemini-3.1-pro': 'gemini-3.8-flash',
+  'gemini-3.1-pro-preview': 'gemini-3.8-flash',
   '4-argon': 'gemini-2.5-flash',
   'gemini-4-argon': 'gemini-2.5-flash',
   '2.5-flash': 'gemini-2.5-flash',
   '2.5-flash-lite': 'gemini-2.5-flash-lite',
   '2.0-flash': 'gemini-2.0-flash',
-  '2.5-pro': 'gemini-2.5-pro',
+  '2.5-pro': 'gemini-3.8-flash',
+  'gemini-2.5-pro': 'gemini-3.8-flash',
 };
 
 export function resolveGeminiModelId(requested?: string | null): string {
