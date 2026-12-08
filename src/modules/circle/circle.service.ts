@@ -20,6 +20,7 @@ import {
   UpdateConversationStateDto,
 } from './dto/circle.dto.js';
 import {
+  detectLocationByIp,
   isValidCoordinatePair,
   normalizeLocationMetadata,
   reverseGeocodeLocation,
@@ -1091,6 +1092,118 @@ export class CircleService {
     });
   }
 
+  async editMessage(
+    user: { sub: string; email?: string; role?: string },
+    messageId: string,
+    content: string,
+  ) {
+    const result = await this.chatService.editMessage(messageId, content, {
+      id: user.sub,
+      sub: user.sub,
+      email: user.email,
+      role: user.role,
+    });
+    this.chatGateway?.server?.to(result.channelId).emit('message_edited', {
+      messageId,
+      channelId: result.channelId,
+      content: result.message?.content ?? content.trim(),
+      isEdited: true,
+      editedAt: result.message?.editedAt ?? new Date().toISOString(),
+      status: 'EDITED',
+    });
+    return result.message;
+  }
+
+  async deleteMessage(
+    user: { sub: string; email?: string; role?: string },
+    messageId: string,
+  ) {
+    const result = await this.chatService.deleteMessage(
+      messageId,
+      {
+        id: user.sub,
+        sub: user.sub,
+        email: user.email,
+        role: user.role,
+      },
+      'SOFT',
+    );
+    this.chatGateway?.server?.to(result.channelId).emit('message_deleted', {
+      messageId,
+      channelId: result.channelId,
+      isSoftDeleted: result.isSoftDeleted,
+      newContent: result.isSoftDeleted ? (result.message as any)?.content : undefined,
+    });
+    return result;
+  }
+
+  async listFiles(
+    userId: string,
+    channelId?: string,
+    fileType?: string,
+    limit = 60,
+  ) {
+    const safeLimit = Math.min(Math.max(limit, 1), 100);
+    let targetChannelIds: string[] = [];
+    if (channelId?.trim()) {
+      await this.chatService.assertChannelAccess(channelId.trim(), userId);
+      targetChannelIds = [channelId.trim()];
+    } else {
+      const accessible = await (this.prisma as any).channel.findMany({
+        where: {
+          isArchived: false,
+          OR: [
+            { createdById: 'system' },
+            { createdById: userId },
+            { members: { some: { userId } } },
+          ],
+        },
+        select: { id: true },
+        take: 120,
+      });
+      targetChannelIds = accessible.map((c: { id: string }) => c.id);
+    }
+
+    if (targetChannelIds.length === 0) {
+      return { files: [], total: 0 };
+    }
+
+    const normalizedType = fileType?.trim().toUpperCase();
+    const rows = await (this.prisma as any).chatMessage.findMany({
+      where: {
+        channelId: { in: targetChannelIds },
+        isDeleted: false,
+        fileUrl: { not: null },
+        ...(normalizedType && normalizedType !== 'ALL'
+          ? { fileType: normalizedType }
+          : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+      take: safeLimit,
+      include: {
+        channel: {
+          select: { id: true, name: true, isDirect: true, type: true },
+        },
+      },
+    });
+
+    const files = (rows || []).map((m: any) => ({
+      id: m.id,
+      messageId: m.id,
+      channelId: m.channelId,
+      channelName: m.channel?.isDirect ? 'Direct Message' : `#${m.channel?.name || 'channel'}`,
+      fileUrl: m.fileUrl,
+      fileName: m.fileName || m.content || 'Attachment',
+      fileType: m.fileType || m.messageType || 'DOCUMENT',
+      fileSize: m.fileSize ?? null,
+      senderId: m.senderId,
+      senderName: m.senderName,
+      createdAt: m.createdAt,
+    }));
+
+    return { files, total: files.length };
+  }
+
   async searchMessages(
     userId: string,
     query?: string,
@@ -1109,6 +1222,7 @@ export class CircleService {
     } else {
       const accessible = await (this.prisma as any).channel.findMany({
         where: {
+          isArchived: false,
           OR: [
             { createdById: 'system' },
             { createdById: userId },
@@ -1169,7 +1283,11 @@ export class CircleService {
       where: {
         channelId: { in: targetChannelIds },
         isDeleted: false,
-        content: { contains: q, mode: 'insensitive' },
+        OR: [
+          { content: { contains: q, mode: 'insensitive' } },
+          { fileName: { contains: q, mode: 'insensitive' } },
+          { senderName: { contains: q, mode: 'insensitive' } },
+        ],
       },
       orderBy: { createdAt: 'desc' },
       take: safeLimit,
@@ -1271,6 +1389,14 @@ export class CircleService {
       throw new BadRequestException('Invalid latitude or longitude coordinates.');
     }
     return reverseGeocodeLocation(lat, lng);
+  }
+
+  async detectMyLocationByIp(rawIp?: string | null) {
+    const resolved = await detectLocationByIp(rawIp);
+    return {
+      detected: Boolean(resolved),
+      location: resolved,
+    };
   }
 
   /**

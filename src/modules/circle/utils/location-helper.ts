@@ -4,7 +4,7 @@ export interface LocationSuggestionItem {
   lat: number;
   lng: number;
   category?: string;
-  source: 'coordinates' | 'nominatim' | 'landmark';
+  source: 'coordinates' | 'nominatim' | 'photon' | 'open_meteo' | 'landmark' | 'ip_geolocation';
   mapUrl: string;
 }
 
@@ -237,6 +237,7 @@ export async function searchLocationsCatalog(
   out.push(...landmarkMatches);
 
   if (out.length < safeLimit && query.length >= 2 && !parsedCoords) {
+    // Provider 1: OpenStreetMap Nominatim
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 4000);
@@ -279,7 +280,113 @@ export async function searchLocationsCatalog(
         }
       }
     } catch {
-      // Offline / upstream timeout: return coordinate & landmark matches gracefully
+      // Fall through to Photon / Open-Meteo
+    }
+
+    // Provider 2: Komoot Photon geocoder (reliable if Nominatim throttles shared cloud IPs)
+    if (out.length === 0) {
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 4000);
+        const res = await fetch(
+          `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=${safeLimit}`,
+          {
+            headers: { Accept: 'application/json' },
+            signal: controller.signal,
+          },
+        ).finally(() => clearTimeout(timeout));
+        if (res.ok) {
+          const body = (await res.json()) as {
+            features?: Array<{
+              geometry?: { coordinates?: [number, number] };
+              properties?: {
+                name?: string;
+                street?: string;
+                city?: string;
+                state?: string;
+                country?: string;
+                osm_value?: string;
+              };
+            }>;
+          };
+          for (const feat of body.features || []) {
+            const coords = feat.geometry?.coordinates;
+            if (!Array.isArray(coords) || coords.length < 2) continue;
+            const lng = Number(coords[0]);
+            const lat = Number(coords[1]);
+            if (!isValidCoordinatePair(lat, lng)) continue;
+            const props = feat.properties || {};
+            const addrParts = [
+              props.street,
+              props.city,
+              props.state,
+              props.country,
+            ].filter((v): v is string => Boolean(v && v.trim()));
+            const label =
+              (props.name || '').trim() ||
+              addrParts[0] ||
+              `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+            out.push({
+              label: label.slice(0, 140),
+              address: addrParts.join(', ').slice(0, 260) || query,
+              lat: Number(lat.toFixed(6)),
+              lng: Number(lng.toFixed(6)),
+              category: props.osm_value || 'Place',
+              source: 'photon',
+              mapUrl: buildGoogleMapsUrl(lat, lng),
+            });
+          }
+        }
+      } catch {
+        // Fall through to Open-Meteo
+      }
+    }
+
+    // Provider 3: Open-Meteo Geocoding API (zero-key reliable global city/town lookup)
+    if (out.length === 0) {
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 4000);
+        const res = await fetch(
+          `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}&count=${safeLimit}&language=en&format=json`,
+          {
+            headers: { Accept: 'application/json' },
+            signal: controller.signal,
+          },
+        ).finally(() => clearTimeout(timeout));
+        if (res.ok) {
+          const body = (await res.json()) as {
+            results?: Array<{
+              name?: string;
+              latitude?: number;
+              longitude?: number;
+              admin1?: string;
+              country?: string;
+              feature_code?: string;
+            }>;
+          };
+          for (const row of body.results || []) {
+            const lat = Number(row.latitude);
+            const lng = Number(row.longitude);
+            if (!isValidCoordinatePair(lat, lng)) continue;
+            const label = (row.name || '').trim() || query;
+            const address = [row.admin1, row.country]
+              .filter((v): v is string => Boolean(v && v.trim()))
+              .join(', ');
+            out.push({
+              label: label.slice(0, 140),
+              address: address.slice(0, 260) || label,
+              lat: Number(lat.toFixed(6)),
+              lng: Number(lng.toFixed(6)),
+              category: row.feature_code || 'City',
+              source: 'open_meteo',
+              mapUrl: buildGoogleMapsUrl(lat, lng),
+            });
+          }
+        }
+      } catch {
+        // Offline / upstream timeout: return coordinate & landmark matches gracefully
+      }
     }
   }
 
@@ -361,4 +468,66 @@ export async function reverseGeocodeLocation(
     lng: safeLng,
     mapUrl,
   };
+}
+
+export async function detectLocationByIp(
+  rawIp?: string | null,
+): Promise<LocationSuggestionItem | null> {
+  const cleanedIp = (rawIp || '').split(',')[0]?.trim().replace(/^::ffff:/, '');
+  const isPrivateIp =
+    !cleanedIp ||
+    cleanedIp === '127.0.0.1' ||
+    cleanedIp === '::1' ||
+    cleanedIp.startsWith('10.') ||
+    cleanedIp.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(cleanedIp);
+
+  const ipSegment = !isPrivateIp ? encodeURIComponent(cleanedIp) : '';
+
+  const providers = [
+    ipSegment ? `https://ipwho.is/${ipSegment}` : 'https://ipwho.is/',
+    ipSegment ? `https://ipapi.co/${ipSegment}/json/` : 'https://ipapi.co/json/',
+  ];
+
+  for (const url of providers) {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 3500);
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timeout));
+      if (!res.ok) continue;
+      const body = (await res.json()) as {
+        success?: boolean;
+        latitude?: number;
+        longitude?: number;
+        city?: string;
+        region?: string;
+        country?: string;
+        country_name?: string;
+      };
+      if (body.success === false) continue;
+      const lat = Number(body.latitude);
+      const lng = Number(body.longitude);
+      if (!isValidCoordinatePair(lat, lng)) continue;
+      const city = (body.city || '').trim();
+      const region = (body.region || '').trim();
+      const country = (body.country || body.country_name || '').trim();
+      const address = [city, region, country].filter(Boolean).join(', ');
+      return {
+        label: city ? `Near ${city}` : 'Approximate Current Location',
+        address: address || 'Detected via network location',
+        lat: Number(lat.toFixed(6)),
+        lng: Number(lng.toFixed(6)),
+        category: 'Network',
+        source: 'ip_geolocation',
+        mapUrl: buildGoogleMapsUrl(lat, lng),
+      };
+    } catch {
+      // Try next provider
+    }
+  }
+
+  return null;
 }

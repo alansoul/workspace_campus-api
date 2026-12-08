@@ -651,3 +651,18 @@ model ChatEventRsvp {
   @@schema("chat")
   @@map("chat_event_rsvps")
 }
+
+model StoredChatFile {
+  id           String   @id @default(uuid())
+  fileName     String   @unique @db.VarChar(255)
+  originalName String   @db.VarChar(255)
+  mimeType     String   @db.VarChar(160)
+  sizeBytes    Int
+  data         Bytes
+  uploadedById String?
+  createdAt    DateTime @default(now())
+
+  @@index([uploadedById, createdAt])
+  @@schema("chat")
+  @@map("stored_chat_files")
+}

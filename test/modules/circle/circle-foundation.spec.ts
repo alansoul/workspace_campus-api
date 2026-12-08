@@ -346,7 +346,7 @@ describe('Northstar Circle Phase 1 — Foundation', () => {
         },
         chatMessage: {
           findMany: vi.fn().mockImplementation(async ({ where, take }: any) => {
-            if (where?.content) {
+            if (where?.content || where?.OR) {
               return [m2];
             }
             // Simulate desc fetch returning take (= limit + 1 = 3 rows)

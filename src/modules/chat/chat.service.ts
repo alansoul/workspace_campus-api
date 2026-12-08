@@ -1082,12 +1082,20 @@ export class ChatService implements OnModuleInit {
     newContent: string,
     currentUser: { id?: string; sub?: string; email?: string; role?: string },
   ) {
+    const trimmed = typeof newContent === 'string' ? newContent.trim() : '';
+    if (!trimmed) {
+      throw new BadRequestException('Edited message content cannot be empty.');
+    }
+
     const message = await (this.prisma as any).chatMessage.findUnique({
       where: { id: messageId },
     });
 
     if (!message) {
       throw new NotFoundException('Message not found');
+    }
+    if (message.isDeleted) {
+      throw new BadRequestException('Deleted messages cannot be edited.');
     }
 
     const currentUserId = currentUser.sub || currentUser.id;
@@ -1102,12 +1110,16 @@ export class ChatService implements OnModuleInit {
       throw new ForbiddenException('You can only edit your own messages.');
     }
 
+    if (typeof this.assertChannelAccess === 'function') {
+      await this.assertChannelAccess(message.channelId, currentUserId);
+    }
+
     let updated;
     try {
       updated = await (this.prisma as any).chatMessage.update({
         where: { id: messageId },
         data: {
-          content: newContent.trim(),
+          content: trimmed,
           isEdited: true,
           editedAt: new Date(),
           status: 'EDITED',
@@ -1117,14 +1129,68 @@ export class ChatService implements OnModuleInit {
       updated = await (this.prisma as any).chatMessage.update({
         where: { id: messageId },
         data: {
-          content: newContent.trim(),
+          content: trimmed,
           isEdited: true,
         },
       });
     }
 
     this.indexMessageForSearch(updated);
+    this.invalidateConversationCache();
     return { success: true, message: updated, channelId: message.channelId };
+  }
+
+  async saveStoredChatFile(input: {
+    fileName: string;
+    originalName: string;
+    mimeType: string;
+    sizeBytes: number;
+    data: Buffer;
+    uploadedById?: string;
+  }): Promise<boolean> {
+    const repo = (this.prisma as any).storedChatFile;
+    if (!repo?.upsert || !input.data || input.data.byteLength > 25 * 1024 * 1024) {
+      return false;
+    }
+    try {
+      await repo.upsert({
+        where: { fileName: input.fileName },
+        create: {
+          fileName: input.fileName,
+          originalName: input.originalName.slice(0, 250),
+          mimeType: input.mimeType.slice(0, 150) || 'application/octet-stream',
+          sizeBytes: input.sizeBytes,
+          data: input.data,
+          uploadedById: input.uploadedById ?? null,
+        },
+        update: {
+          originalName: input.originalName.slice(0, 250),
+          mimeType: input.mimeType.slice(0, 150) || 'application/octet-stream',
+          sizeBytes: input.sizeBytes,
+          data: input.data,
+          uploadedById: input.uploadedById ?? null,
+        },
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async getStoredChatFile(fileName: string): Promise<{
+    fileName: string;
+    originalName: string;
+    mimeType: string;
+    sizeBytes: number;
+    data: Buffer | Uint8Array;
+  } | null> {
+    const repo = (this.prisma as any).storedChatFile;
+    if (!repo?.findUnique || !fileName) return null;
+    try {
+      return await repo.findUnique({ where: { fileName } });
+    } catch {
+      return null;
+    }
   }
 
   registerPendingUpload(safeName: string, userId: string): void {

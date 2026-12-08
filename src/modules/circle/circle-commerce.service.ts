@@ -498,4 +498,102 @@ export class CircleCommerceService {
 
     return viewerSummary;
   }
+
+  async listCircleEvents(userId: string) {
+    const channelRepo = (this.prisma as any).channel;
+    const chatEventRepo = (this.prisma as any).chatEventCard;
+    const campusEventRepo = (this.prisma as any).campusEvent;
+    const syncedRepo = (this.prisma as any).syncedExternalEvent;
+    const userRepo = (this.prisma as any).user;
+
+    const userRow = userRepo?.findUnique
+      ? await userRepo.findUnique({
+          where: { id: userId },
+          select: { universityId: true },
+        })
+      : null;
+
+    const accessibleChannels = channelRepo?.findMany
+      ? await channelRepo.findMany({
+          where: {
+            isArchived: false,
+            OR: [
+              { createdById: 'system' },
+              { createdById: userId },
+              { members: { some: { userId } } },
+            ],
+          },
+          select: { id: true, name: true, isDirect: true },
+          take: 100,
+        })
+      : [];
+
+    const channelMap = new Map<string, any>(
+      (accessibleChannels || []).map((c: any) => [c.id, c]),
+    );
+    const channelIds = Array.from(channelMap.keys());
+
+    const [chatEvents, campusEvents, gmailEvents] = await Promise.all([
+      chatEventRepo?.findMany && channelIds.length > 0
+        ? chatEventRepo.findMany({
+            where: { channelId: { in: channelIds } },
+            include: { rsvps: true },
+            orderBy: { startsAt: 'asc' },
+            take: 40,
+          })
+        : [],
+      campusEventRepo?.findMany
+        ? campusEventRepo.findMany({
+            where: userRow?.universityId
+              ? { universityId: userRow.universityId }
+              : {},
+            include: { interests: true },
+            orderBy: { createdAt: 'desc' },
+            take: 25,
+          })
+        : [],
+      syncedRepo?.findMany
+        ? syncedRepo.findMany({
+            where: { userId },
+            orderBy: { startsAt: 'desc' },
+            take: 30,
+          })
+        : [],
+    ]);
+
+    return {
+      chatEvents: (chatEvents || []).map((evt: any) => {
+        const ch = channelMap.get(evt.channelId);
+        return {
+          ...this.chatService.formatEventCardSummary(evt, userId),
+          channelId: evt.channelId,
+          channelName: ch?.isDirect ? 'Direct Message' : `#${ch?.name || 'channel'}`,
+        };
+      }),
+      campusEvents: (campusEvents || []).map((evt: any) => ({
+        id: evt.id,
+        title: evt.title,
+        description: evt.description || '',
+        eventDate: evt.eventDate || '',
+        organizer: evt.organizer || 'Campus Office',
+        isInterested: Array.isArray(evt.interests)
+          ? evt.interests.some((i: any) => i.userId === userId)
+          : false,
+      })),
+      gmailEvents: (gmailEvents || []).map((evt: any) => ({
+        id: evt.id,
+        externalId: evt.externalId,
+        source: evt.source || 'gmail',
+        title: evt.title,
+        description: evt.description || '',
+        venue: evt.venue || null,
+        organizer: evt.organizer || 'Gmail',
+        sourceUrl: evt.sourceUrl || null,
+        startsAt: evt.startsAt,
+        endsAt: evt.endsAt ?? null,
+        isUnread: Boolean(evt.isUnread),
+        syncedAt: evt.syncedAt,
+      })),
+    };
+  }
 }

@@ -8,8 +8,10 @@ import {
   Post,
   Put,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
+import type { Request } from 'express';
 import { CurrentUser } from '../iam/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../iam/guards/jwt-auth.guard.js';
 import { JwtAuthGuard } from '../iam/guards/jwt-auth.guard.js';
@@ -17,6 +19,8 @@ import { CircleService } from './circle.service.js';
 import {
   BlockUserDto,
   CursorMessagesQueryDto,
+  EditCircleMessageDto,
+  FilesQueryDto,
   ForwardMessageDto,
   MarkReadDto,
   RegisterCircleDeviceDto,
@@ -233,6 +237,36 @@ export class CircleController {
     return this.circleService.unsaveMessage(user.sub, messageId);
   }
 
+  @Patch('messages/:messageId')
+  editMessage(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('messageId') messageId: string,
+    @Body() body: EditCircleMessageDto,
+  ) {
+    return this.circleService.editMessage(user, messageId, body.content);
+  }
+
+  @Delete('messages/:messageId')
+  deleteMessage(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('messageId') messageId: string,
+  ) {
+    return this.circleService.deleteMessage(user, messageId);
+  }
+
+  @Get('files')
+  listFiles(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query() query: FilesQueryDto,
+  ) {
+    return this.circleService.listFiles(
+      user.sub,
+      query.channelId,
+      query.fileType,
+      query.limit ?? 60,
+    );
+  }
+
   @Post('messages/:messageId/forward')
   forwardMessage(
     @CurrentUser() user: AuthenticatedUser,
@@ -275,6 +309,17 @@ export class CircleController {
   @Get('locations/reverse')
   reverseLocation(@Query() query: ReverseLocationQueryDto) {
     return this.circleService.reverseLocation(query.lat, query.lng);
+  }
+
+  @Get('locations/me')
+  detectMyLocation(@Req() req: Request) {
+    const forwarded = req.headers['x-forwarded-for'];
+    const rawIp = Array.isArray(forwarded)
+      ? forwarded[0]
+      : typeof forwarded === 'string'
+        ? forwarded
+        : req.ip;
+    return this.circleService.detectMyLocationByIp(rawIp);
   }
 
   @Post('locations/send')

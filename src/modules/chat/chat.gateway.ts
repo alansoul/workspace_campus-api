@@ -597,23 +597,33 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('edit_message')
   async handleEditMessage(
     @ConnectedSocket() client: Socket,
-    @MessageBody() payload: { messageId: string; channelId: string; content: string },
+    @MessageBody() payload: { messageId: string; channelId?: string; content: string },
   ) {
     try {
       const user = client.data.user as AuthenticatedUser | undefined;
       if (!user?.sub) return { error: 'Unauthorized' };
+      if (!payload?.messageId || typeof payload?.content !== 'string' || !payload.content.trim()) {
+        return { error: 'Edited message content cannot be empty.' };
+      }
 
-      await this.chatService.editMessage(payload.messageId, payload.content, user);
+      const result = await this.chatService.editMessage(
+        payload.messageId,
+        payload.content,
+        user,
+      );
 
-      this.server.to(payload.channelId).emit('message_edited', {
+      this.server.to(result.channelId).emit('message_edited', {
         messageId: payload.messageId,
-        channelId: payload.channelId,
-        content: payload.content.trim(),
+        channelId: result.channelId,
+        content: result.message?.content ?? payload.content.trim(),
+        isEdited: true,
+        editedAt: result.message?.editedAt ?? new Date().toISOString(),
+        status: 'EDITED',
       });
 
-      return { success: true };
+      return { success: true, message: result.message };
     } catch (err: any) {
-      return { error: err.message };
+      return { error: err?.message || 'Unable to edit message.' };
     }
   }
 
