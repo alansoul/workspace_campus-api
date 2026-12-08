@@ -1280,6 +1280,100 @@ export class ChatService implements OnModuleInit {
       }
     }
 
+    // Allow authenticated campus users to view profile photos (DP) and cover banners
+    if (studentProfileRepo?.findFirst) {
+      const profileMediaOwner = await studentProfileRepo.findFirst({
+        where: {
+          OR: [
+            { avatarUrl: { endsWith: `/${safeName}` } },
+            { avatarUrl: { endsWith: safeName } },
+            { coverBannerUrl: { endsWith: `/${safeName}` } },
+            { coverBannerUrl: { endsWith: safeName } },
+          ],
+        },
+        select: { userId: true },
+      });
+      if (profileMediaOwner) {
+        if (profileMediaOwner.userId === userId) return;
+        if (!(await this.isBlockedBetween(userId, profileMediaOwner.userId))) {
+          return;
+        }
+        throw new ForbiddenException('You do not have access to this profile media.');
+      }
+    }
+
+    // Allow university workspace peers to open shared Notices, Exams, Practicals, Assignments, Notes, Events, and Lost & Found media
+    const universityIdPromise = userRepo?.findUnique
+      ? userRepo.findUnique({ where: { id: userId }, select: { universityId: true } })
+      : Promise.resolve(null);
+    const viewerRecord = await universityIdPromise;
+    const viewerUniversityId = viewerRecord?.universityId;
+    if (viewerUniversityId) {
+      const academicChecks = [
+        (this.prisma as any).note?.findFirst?.({
+          where: {
+            universityId: viewerUniversityId,
+            OR: [{ fileUrl: { endsWith: `/${safeName}` } }, { fileUrl: { endsWith: safeName } }],
+          },
+          select: { id: true },
+        }),
+        (this.prisma as any).notice?.findFirst?.({
+          where: {
+            universityId: viewerUniversityId,
+            OR: [
+              { attachmentUrl: { endsWith: `/${safeName}` } },
+              { attachmentUrl: { endsWith: safeName } },
+            ],
+          },
+          select: { id: true },
+        }),
+        (this.prisma as any).exam?.findFirst?.({
+          where: {
+            universityId: viewerUniversityId,
+            OR: [
+              { attachmentUrl: { endsWith: `/${safeName}` } },
+              { attachmentUrl: { endsWith: safeName } },
+            ],
+          },
+          select: { id: true },
+        }),
+        (this.prisma as any).practical?.findFirst?.({
+          where: {
+            universityId: viewerUniversityId,
+            OR: [
+              { attachmentUrl: { endsWith: `/${safeName}` } },
+              { attachmentUrl: { endsWith: safeName } },
+            ],
+          },
+          select: { id: true },
+        }),
+        (this.prisma as any).assignment?.findFirst?.({
+          where: {
+            universityId: viewerUniversityId,
+            OR: [
+              { attachmentUrl: { endsWith: `/${safeName}` } },
+              { attachmentUrl: { endsWith: safeName } },
+            ],
+          },
+          select: { id: true },
+        }),
+        (this.prisma as any).lostFoundItem?.findFirst?.({
+          where: {
+            universityId: viewerUniversityId,
+            OR: [{ photoUrl: { endsWith: `/${safeName}` } }, { photoUrl: { endsWith: safeName } }],
+          },
+          select: { id: true },
+        }),
+      ].filter(Boolean);
+
+      if (academicChecks.length > 0) {
+        const matched = await Promise.all(academicChecks);
+        if (matched.some(Boolean)) {
+          return;
+        }
+      }
+    }
+
     // Allow authenticated campus users to view profile photos (DP) and active status media
     if (userRepo?.findFirst) {
       const dpOwner = await userRepo.findFirst({

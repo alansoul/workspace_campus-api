@@ -1,6 +1,10 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service.js';
 import {
+  buildGeminiCandidateList,
+  getLiveCurrentDateContext,
+} from '../../ai/utils/ai-time-gateway.util.js';
+import {
   AgentStepResult,
   CopilotAttachmentDto,
   CopilotCitationItem,
@@ -42,20 +46,12 @@ const COPILOT_MODEL_CATALOG: CopilotModelCatalogItem[] = [
     description: 'High-precision math, algorithms, research & multi-file analysis.',
   },
   {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash-Lite',
+    id: 'gemini-2.5-flash-lite',
+    label: 'Gemini 2.5 Flash-Lite',
     provider: 'gemini',
     badge: 'Low Latency',
     supportsVision: true,
     description: 'Ultra-light high-throughput multimodal campus assistant.',
-  },
-  {
-    id: 'gemini-3.8-flash',
-    label: 'Gemini 3.8 Flash',
-    provider: 'gemini',
-    badge: 'Balanced',
-    supportsVision: true,
-    description: 'Fast multimodal assistant tuned for coursework and structured answers.',
   },
   {
     id: 'gemini-2.0-flash',
@@ -748,19 +744,22 @@ export class CopilotService {
         : 'Conversational context ready',
     });
 
+    const liveDateMeta = await getLiveCurrentDateContext();
     const clarityDirective = this.getClarityDirective(writingStyle);
     const systemPrompt = `
 You are ${companionName}, an elite university, engineering, and multimodal workspace AI assistant (personality: ${personality}).
+Current Real-World Date & Time (IST): ${liveDateMeta.istFormatted} (ISO: ${liveDateMeta.isoDate}, Weekday: ${liveDateMeta.weekday}).
 
 PRESENTATION & CLARITY CONTRACT (${writingStyle}):
 ${clarityDirective}
 
-FORMATTING RULES:
+FORMATTING & FOCUS RULES:
+- Answer ONLY what the user asked cleanly, concisely, and directly like ChatGPT or Gemini — never pad responses with unrequested extra reports, unasked attendance summaries, or irrelevant syllabus dumps.
 - Always format responses in crisp, readable GitHub-Flavored Markdown (never leave raw unclosed asterisks like *word*).
 - Use structured ## section headings when explaining multi-part topics, bold key takeaways, fenced code blocks with language tags (\`\`\`c, \`\`\`python, \`\`\`tsx), and clean Markdown tables when comparing options, schedules, or trade-offs.
 - Never invent attendance, subjects, exam dates, or institutional facts not present in Verified Context.
 - Calculate attendance accurately from attended/total classes against the 75% threshold.
-- If the user greets you casually ("hi", "hello", "hey"), respond warmly and briefly, offering 2-3 helpful ways you can assist based on their profile—do NOT dump unrequested database reports unless relevant.
+- If the user greets you casually ("hi", "hello", "hey"), respond warmly in 1–2 short sentences offering help — do NOT dump database reports unless relevant.
 - PRIVACY: Never output raw private email addresses or account credentials.
 
 DYNAMIC FOLLOW-UPS OUTPUT:
@@ -1333,18 +1332,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
     history: Array<{ role: string; content: string }> = [],
     attachments: CopilotAttachmentDto[] = [],
   ): Promise<{ text: string; modelUsed: string }> {
-    const defaultGeminiModels = [
-      'gemini-2.5-flash',
-      'gemini-3.5-flash-lite',
-      'gemini-3.8-flash',
-      'gemini-2.0-flash',
-      'gemini-2.5-pro',
-      'gemini-4-argon',
-    ];
-    const candidateModels =
-      requestedModel && requestedModel !== 'auto' && requestedModel.startsWith('gemini-')
-        ? [requestedModel, ...defaultGeminiModels.filter((m) => m !== requestedModel)]
-        : defaultGeminiModels;
+    const candidateModels = buildGeminiCandidateList(requestedModel);
 
     const inlineParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
     for (const att of attachments.slice(0, 4)) {

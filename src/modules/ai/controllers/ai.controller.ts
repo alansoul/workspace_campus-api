@@ -27,7 +27,7 @@ export class AiController {
   async chatWithCampusAi(@Body() payload: ChatRequestDto) {
     const reply = await this.aiService.chat(
       payload.messages,
-      payload.model || 'gemini-3.5-flash-lite',
+      payload.model || 'gemini-2.5-flash',
       payload.thinkingLevel || 'low',
       payload.modelName || '3.5 Flash-Lite',
       payload.userApiKey,

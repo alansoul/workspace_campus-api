@@ -10,6 +10,11 @@ import { PrismaService } from '../../../prisma.service.js';
 import { PasswordService } from '../../iam/services/password.service.js';
 import { OtpService } from '../../iam/services/otp.service.js';
 import {
+  buildBatchBranchKey,
+  cleanAcademicMessageText,
+  sanitizeTimetableDays,
+} from '../utils/academic-text.utils.js';
+import {
   ClaimUniversityDto,
   RequestUniversityOtpDto,
   CreateNoteDto,
@@ -273,10 +278,15 @@ export class UniversityService {
   // ==========================================
 
   async getNotices(universityId: string) {
-    return (this.prisma as any).notice.findMany({
+    const rows = await (this.prisma as any).notice.findMany({
       where: { universityId },
       orderBy: { createdAt: 'desc' },
     });
+    return rows.map((row: any) => ({
+      ...row,
+      title: cleanAcademicMessageText(row.title) || row.title,
+      summary: cleanAcademicMessageText(row.summary) || row.summary,
+    }));
   }
 
   async createNotice(
@@ -288,9 +298,9 @@ export class UniversityService {
       data: {
         universityId,
         authorId,
-        title: body.title,
+        title: cleanAcademicMessageText(body.title) || body.title,
         category: body.category || 'General',
-        summary: body.summary,
+        summary: cleanAcademicMessageText(body.summary) || body.summary,
         isImportant: Boolean(body.isImportant),
         isUnread: true,
         dateStr: `${new Date().toLocaleDateString([], { month: 'short', day: 'numeric' })} · Circular`,
@@ -611,10 +621,15 @@ export class UniversityService {
   // ==========================================
 
   async getAssignments(universityId: string) {
-    return (this.prisma as any).assignment.findMany({
+    const rows = await (this.prisma as any).assignment.findMany({
       where: { universityId },
       orderBy: { createdAt: 'desc' },
     });
+    return rows.map((row: any) => ({
+      ...row,
+      title: cleanAcademicMessageText(row.title) || row.title,
+      description: cleanAcademicMessageText(row.description) || row.description,
+    }));
   }
 
   async updateAssignmentStatus(
@@ -898,26 +913,53 @@ export class UniversityService {
   // UNIVERSITY TIMETABLE PERSISTENCE
   // ==========================================
 
-  async getTimetable(branch: string, semester: number, universityId?: string) {
+  async getTimetable(
+    branch: string,
+    semester: number,
+    universityId?: string,
+    batch?: string,
+  ) {
     if (!universityId || universityId === 'null' || universityId === 'undefined') {
       return { schedule: [], roomNo: '', effectiveDate: '' };
     }
 
-    const record = await (this.prisma as any).timetable.findFirst({
+    const batchKey = buildBatchBranchKey(branch, batch);
+    let record = await (this.prisma as any).timetable.findFirst({
       where: {
-        branch,
+        branch: batchKey,
         semester: Number(semester),
         universityId,
       },
       orderBy: { updatedAt: 'desc' },
     });
 
-    return record || { schedule: [], roomNo: '', effectiveDate: '' };
+    if (!record && batchKey !== branch) {
+      record = await (this.prisma as any).timetable.findFirst({
+        where: {
+          branch,
+          semester: Number(semester),
+          universityId,
+        },
+        orderBy: { updatedAt: 'desc' },
+      });
+    }
+
+    if (!record) {
+      return { schedule: [], roomNo: '', effectiveDate: '', batch: batch || 'All' };
+    }
+
+    return {
+      ...record,
+      branch: branch,
+      batch: batch || 'All',
+      schedule: sanitizeTimetableDays(record.schedule),
+    };
   }
 
   async saveTimetable(dto: {
     branch: string;
     semester: number;
+    batch?: string;
     schedule: any;
     roomNo?: string;
     effectiveDate?: string;
@@ -928,29 +970,37 @@ export class UniversityService {
     }
     const universityId = dto.universityId;
     const semester = Number(dto.semester);
+    const branchKey = buildBatchBranchKey(dto.branch, dto.batch);
+    const cleanedSchedule = sanitizeTimetableDays(dto.schedule);
 
-    return (this.prisma as any).timetable.upsert({
+    const saved = await (this.prisma as any).timetable.upsert({
       where: {
         universityId_branch_semester: {
           universityId,
-          branch: dto.branch,
+          branch: branchKey,
           semester,
         },
       },
       update: {
-        schedule: dto.schedule,
+        schedule: cleanedSchedule,
         roomNo: dto.roomNo || null,
         effectiveDate: dto.effectiveDate || null,
       },
       create: {
         universityId,
-        branch: dto.branch,
+        branch: branchKey,
         semester,
-        schedule: dto.schedule,
+        schedule: cleanedSchedule,
         roomNo: dto.roomNo || null,
         effectiveDate: dto.effectiveDate || null,
       },
     });
+    return {
+      ...saved,
+      branch: dto.branch,
+      batch: dto.batch || 'All',
+      schedule: sanitizeTimetableDays(saved.schedule),
+    };
   }
 
   // ==========================================
@@ -960,10 +1010,15 @@ export class UniversityService {
   async getExams(universityId: string) {
     if (!universityId) return [];
     try {
-      return await (this.prisma as any).exam.findMany({
+      const rows = await (this.prisma as any).exam.findMany({
         where: { universityId },
         orderBy: { createdAt: 'desc' },
       });
+      return rows.map((row: any) => ({
+        ...row,
+        title: cleanAcademicMessageText(row.title) || row.title,
+        syllabus: cleanAcademicMessageText(row.syllabus) || row.syllabus,
+      }));
     } catch {
       return [];
     }
