@@ -6,6 +6,7 @@ import type { AuthenticatedUser } from '../../iam/guards/jwt-auth.guard.js';
 import { ProfilesService } from '../services/profiles.service.js';
 import {
   ListTalentQueryDto,
+  PublishFreelancerProfileDto,
   SaveTalentDto,
   UpsertClientProfileDto,
   UpsertFreelancerProfileDto,
@@ -28,6 +29,16 @@ export class ProfilesController {
     @Body() dto: UpsertFreelancerProfileDto,
   ) {
     return this.profilesService.upsertFreelancerProfile(user.sub, dto);
+  }
+
+  @Post('profiles/freelancer/publish')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async publishFreelancerProfile(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: PublishFreelancerProfileDto,
+  ) {
+    return this.profilesService.updatePublishState(user.sub, dto);
   }
 
   @Put('profiles/client')
@@ -88,8 +99,21 @@ export class ProfilesController {
     return this.profilesService.unsaveTalent(user.sub, freelancerUserId);
   }
 
+  @Get('profile/public/:slugOrUserId')
+  @UseGuards(OptionalJwtAuthGuard)
+  async getPublicPortfolioProfile(
+    @Param('slugOrUserId') slugOrUserId: string,
+    @CurrentUser() user?: AuthenticatedUser | null,
+  ) {
+    return this.profilesService.getPublicTalentByUserId(slugOrUserId, user ?? null);
+  }
+
   @Get('talent/:userId')
-  async getPublicTalentByUserId(@Param('userId') userId: string) {
-    return this.profilesService.getPublicTalentByUserId(userId);
+  @UseGuards(OptionalJwtAuthGuard)
+  async getPublicTalentByUserId(
+    @Param('userId') userId: string,
+    @CurrentUser() user?: AuthenticatedUser | null,
+  ) {
+    return this.profilesService.getPublicTalentByUserId(userId, user ?? null);
   }
 }

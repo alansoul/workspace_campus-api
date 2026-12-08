@@ -6,7 +6,9 @@ import {
   Get,
   Optional,
   Param,
+  Patch,
   Post,
+  Put,
   UploadedFile,
   UploadedFiles,
   UseGuards,
@@ -246,6 +248,20 @@ export class WorkflowGrowthController {
     return { items };
   }
 
+  @Post('profiles/media/upload')
+  @UseGuards(JwtAuthGuard)
+  @UseInterceptors(FileInterceptor('file', freelanceMulterOptions))
+  async uploadProfileMedia(
+    @UploadedFile() file: Express.Multer.File,
+    @Body('mediaRole') mediaRole?: string,
+  ) {
+    if (!file) {
+      throw new BadRequestException('No profile image or document uploaded.');
+    }
+    const role = (mediaRole || 'media').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    return this.persistUploadedFile(file, role ? `profile/${role}/${file.originalname}` : undefined);
+  }
+
   // P0: Portfolio Showcase
   @Get('portfolio/:userId')
   async listPortfolio(@Param('userId') userId: string) {
@@ -259,6 +275,28 @@ export class WorkflowGrowthController {
     @Body() body: any,
   ) {
     return this.svc.createPortfolioProject(user.sub, body || {});
+  }
+
+  @Patch('portfolio/:id')
+  @UseGuards(JwtAuthGuard)
+  async updatePortfolio(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: any,
+  ) {
+    return this.svc.updatePortfolioProject(id, user.sub, body || {});
+  }
+
+  @Put('portfolio/reorder')
+  @UseGuards(JwtAuthGuard)
+  async reorderPortfolio(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: any,
+  ) {
+    return this.svc.reorderPortfolioProjects(
+      user.sub,
+      Array.isArray(body?.orderedIds) ? body.orderedIds.map(String) : [],
+    );
   }
 
   @Delete('portfolio/:id')

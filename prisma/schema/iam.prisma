@@ -163,27 +163,67 @@ model User {
 }
 
 model FreelancerProfile {
-  id            String    @id @default(uuid())
-  userId        String    @unique
-  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  headline      String    @default("")
-  bio           String?   @db.Text
-  hourlyRateMinor Int     @default(0)
-  currency      String    @default("INR")
-  availability  String    @default("AVAILABLE") // FULL_TIME | PART_TIME | UNAVAILABLE | AVAILABLE
-  experienceLevel String  @default("INTERMEDIATE") // ENTRY | INTERMEDIATE | EXPERT
-  languages     String[]  @default(["English"])
-  skills        String[]  @default([])
-  portfolioItems Json?
-  education     Json?
-  workHistory   Json?
-  kycStatus     KycStatus @default(UNVERIFIED)
-  completedJobs Int       @default(0)
-  averageRating Float     @default(0)
+  id                     String    @id @default(uuid())
+  userId                 String    @unique
+  user                   User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  displayName            String?   @db.VarChar(100)
+  profileSlug            String?   @unique @db.VarChar(80)
+  bannerUrl              String?
+  bannerPreset           String?   @db.VarChar(60)
+  bannerFocalY           Int       @default(50)
+  location               String?   @db.VarChar(120)
+  country                String?   @db.VarChar(80)
+  timezone               String?   @db.VarChar(80)
+  shortIntro             String?   @db.VarChar(280)
+  primaryCategory        String?   @db.VarChar(80)
+  headline               String    @default("")
+  bio                    String?   @db.Text
+  mainSpecialization     String?   @db.VarChar(120)
+  secondarySpecialization String?  @db.VarChar(120)
+  yearsExperience        Int       @default(0)
+  preferredIndustries    String[]  @default([])
+  workTypes              String[]  @default([])
+  tools                  String[]  @default([])
+  achievementsSummary    String?   @db.Text
+  differentiators        String?   @db.Text
+  servicesOfferedSummary String?   @db.Text
+  hourlyRateMinor        Int       @default(0)
+  currency               String    @default("INR")
+  availability           String    @default("AVAILABLE") // FULL_TIME | PART_TIME | UNAVAILABLE | AVAILABLE
+  experienceLevel        String    @default("INTERMEDIATE") // ENTRY | INTERMEDIATE | EXPERT
+  workPreference         String    @default("REMOTE") // REMOTE | HYBRID | ONSITE | ANY
+  employmentPref         String    @default("FREELANCE") // FREELANCE | PART_TIME | FULL_TIME | INTERNSHIP | CONTRACT
+  minBudgetMinor         Int       @default(0)
+  weeklyHours            Int       @default(20)
+  earliestStartDate      String?   @db.VarChar(40)
+  preferredDuration      String?   @db.VarChar(60)
+  preferredClientType    String?   @db.VarChar(60)
+  languages              String[]  @default(["English"])
+  skills                 String[]  @default([])
+  skillsDetailJson       Json?
+  portfolioItems         Json?
+  education              Json?
+  workHistory            Json?
+  certificationsJson     Json?
+  socialLinksJson        Json?
+  resumeUrl              String?
+  allowResumeDownload    Boolean   @default(true)
+  profileVisibility      String    @default("PUBLIC") // PUBLIC | CAMPUS_ONLY | PRIVATE
+  isPublished            Boolean   @default(true)
+  sectionVisibilityJson  Json?
+  showLocation           Boolean   @default(true)
+  showSocialLinks        Boolean   @default(true)
+  showAvailabilityBadge  Boolean   @default(true)
+  showUniversityBadge    Boolean   @default(true)
+  completenessScore      Int       @default(25)
+  kycStatus              KycStatus @default(UNVERIFIED)
+  completedJobs          Int       @default(0)
+  averageRating          Float     @default(0)
 
-  createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
 
+  @@index([isPublished, profileVisibility])
   @@schema("iam")
 }
 

@@ -1,6 +1,7 @@
 import {
   ArrayMaxSize,
   IsArray,
+  IsBoolean,
   IsEmail,
   IsEnum,
   IsIn,
@@ -10,6 +11,7 @@ import {
   IsString,
   IsUrl,
   IsUUID,
+  Matches,
   Max,
   MaxLength,
   Min,
@@ -19,6 +21,65 @@ import { Type } from 'class-transformer';
 import { OrganizationMemberStatus, OrganizationRole } from '@prisma/client';
 
 export class UpsertFreelancerProfileDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  displayName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  @Matches(/^[a-z0-9][a-z0-9-_]{1,78}$/i, {
+    message: 'Profile slug may only contain letters, numbers, hyphens, and underscores.',
+  })
+  profileSlug?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  avatarUrl?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  bannerUrl?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  bannerPreset?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(100)
+  bannerFocalY?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  location?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  country?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  timezone?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(280)
+  shortIntro?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  primaryCategory?: string;
+
   @IsString()
   @MinLength(3)
   @MaxLength(160)
@@ -26,8 +87,60 @@ export class UpsertFreelancerProfileDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(4000)
+  @MaxLength(8000)
   bio?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  mainSpecialization?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  secondarySpecialization?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(60)
+  yearsExperience?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @IsString({ each: true })
+  @MaxLength(60, { each: true })
+  preferredIndustries?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @IsString({ each: true })
+  @MaxLength(60, { each: true })
+  workTypes?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(30)
+  @IsString({ each: true })
+  @MaxLength(60, { each: true })
+  tools?: string[];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  achievementsSummary?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  differentiators?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  servicesOfferedSummary?: string;
 
   @IsInt()
   @Min(0)
@@ -50,18 +163,58 @@ export class UpsertFreelancerProfileDto {
   experienceLevel?: 'ENTRY' | 'INTERMEDIATE' | 'EXPERT';
 
   @IsOptional()
+  @IsString()
+  @IsIn(['REMOTE', 'HYBRID', 'ONSITE', 'ANY'])
+  workPreference?: 'REMOTE' | 'HYBRID' | 'ONSITE' | 'ANY';
+
+  @IsOptional()
+  @IsString()
+  @IsIn(['FREELANCE', 'PART_TIME', 'FULL_TIME', 'INTERNSHIP', 'CONTRACT'])
+  employmentPref?: 'FREELANCE' | 'PART_TIME' | 'FULL_TIME' | 'INTERNSHIP' | 'CONTRACT';
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(100000000)
+  minBudgetMinor?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(168)
+  weeklyHours?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  earliestStartDate?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  preferredDuration?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  preferredClientType?: string;
+
+  @IsOptional()
   @IsArray()
-  @ArrayMaxSize(10)
+  @ArrayMaxSize(15)
   @IsString({ each: true })
   @MaxLength(40, { each: true })
   languages?: string[];
 
   @IsOptional()
   @IsArray()
-  @ArrayMaxSize(30)
+  @ArrayMaxSize(50)
   @IsString({ each: true })
-  @MaxLength(50, { each: true })
+  @MaxLength(60, { each: true })
   skills?: string[];
+
+  @IsOptional()
+  skillsDetailJson?: unknown;
 
   @IsOptional()
   portfolioItems?: unknown;
@@ -71,6 +224,60 @@ export class UpsertFreelancerProfileDto {
 
   @IsOptional()
   workHistory?: unknown;
+
+  @IsOptional()
+  certificationsJson?: unknown;
+
+  @IsOptional()
+  socialLinksJson?: unknown;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  resumeUrl?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  allowResumeDownload?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(['PUBLIC', 'CAMPUS_ONLY', 'PRIVATE'])
+  profileVisibility?: 'PUBLIC' | 'CAMPUS_ONLY' | 'PRIVATE';
+
+  @IsOptional()
+  @IsBoolean()
+  isPublished?: boolean;
+
+  @IsOptional()
+  sectionVisibilityJson?: unknown;
+
+  @IsOptional()
+  @IsBoolean()
+  showLocation?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  showSocialLinks?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  showAvailabilityBadge?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  showUniversityBadge?: boolean;
+}
+
+export class PublishFreelancerProfileDto {
+  @IsOptional()
+  @IsBoolean()
+  isPublished?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(['PUBLIC', 'CAMPUS_ONLY', 'PRIVATE'])
+  profileVisibility?: 'PUBLIC' | 'CAMPUS_ONLY' | 'PRIVATE';
 }
 
 export class UpsertClientProfileDto {

@@ -457,25 +457,36 @@ enum EscrowStatus {
 // =============================================================================
 
 model PortfolioProject {
-  id            String   @id @default(uuid())
-  userId        String
-  title         String   @db.VarChar(160)
-  summary       String?  @db.VarChar(320)
-  description   String   @db.Text
-  category      String   @default("Development") @db.VarChar(80)
-  coverImageUrl String?
-  galleryJson   Json?
-  githubUrl     String?  @db.VarChar(300)
-  liveDemoUrl   String?  @db.VarChar(300)
-  techStack     String[] @default([])
-  durationText  String?  @db.VarChar(80)
-  isPinned      Boolean  @default(false)
-  isModerated   Boolean  @default(false)
-  moderationReason String? @db.VarChar(400)
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  id               String   @id @default(uuid())
+  userId           String
+  title            String   @db.VarChar(160)
+  summary          String?  @db.VarChar(320)
+  description      String   @db.Text
+  role             String?  @db.VarChar(100)
+  projectType      String?  @default("FREELANCE") @db.VarChar(40)
+  category         String   @default("Development") @db.VarChar(80)
+  problem          String?  @db.Text
+  solution         String?  @db.Text
+  outcome          String?  @db.Text
+  coverImageUrl    String?
+  galleryJson      Json?
+  githubUrl        String?  @db.VarChar(300)
+  liveDemoUrl      String?  @db.VarChar(300)
+  videoUrl         String?  @db.VarChar(400)
+  figmaUrl         String?  @db.VarChar(400)
+  techStack        String[] @default([])
+  durationText     String?  @db.VarChar(80)
+  startDate        String?  @db.VarChar(32)
+  endDate          String?  @db.VarChar(32)
+  sortOrder        Int      @default(0)
+  isPinned         Boolean  @default(false)
+  isVisible        Boolean  @default(true)
+  isModerated      Boolean  @default(false)
+  moderationReason String?  @db.VarChar(400)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
 
-  @@index([userId, isPinned])
+  @@index([userId, isPinned, sortOrder])
   @@schema("freelance")
   @@map("portfolio_projects")
 }

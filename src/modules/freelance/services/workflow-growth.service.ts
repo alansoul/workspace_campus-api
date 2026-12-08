@@ -8,11 +8,37 @@ import {
 import { MilestoneStatus } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service.js';
 import { ChatService } from '../../chat/chat.service.js';
+import { sanitizeSafeHttpUrl } from '../utils/profile-sanitizer.js';
 
 function toJsonSafe<T>(value: T): T {
   return JSON.parse(
     JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? Number(v) : v)),
   ) as T;
+}
+
+export interface PortfolioProjectPayload {
+  title: string;
+  summary?: string;
+  description: string;
+  role?: string;
+  projectType?: string;
+  category?: string;
+  problem?: string;
+  solution?: string;
+  outcome?: string;
+  coverImageUrl?: string;
+  galleryJson?: unknown;
+  githubUrl?: string;
+  liveDemoUrl?: string;
+  videoUrl?: string;
+  figmaUrl?: string;
+  techStack?: string[];
+  durationText?: string;
+  startDate?: string;
+  endDate?: string;
+  sortOrder?: number;
+  isPinned?: boolean;
+  isVisible?: boolean;
 }
 
 @Injectable()
@@ -23,51 +49,140 @@ export class WorkflowGrowthService {
   ) {}
 
   // ---------------------------------------------------------------------------
-  // P0: Rich Public Portfolio Projects
+  // P0: Rich Public Portfolio Projects & Case Studies
   // ---------------------------------------------------------------------------
   async listPortfolio(userId: string) {
     const items = await (this.prisma as any).portfolioProject.findMany({
       where: { userId },
-      orderBy: [{ isPinned: 'desc' }, { createdAt: 'desc' }],
+      orderBy: [{ isPinned: 'desc' }, { sortOrder: 'asc' }, { createdAt: 'desc' }],
       take: 30,
     });
     return toJsonSafe(items);
   }
 
-  async createPortfolioProject(
-    userId: string,
-    body: {
-      title: string;
-      summary?: string;
-      description: string;
-      category?: string;
-      coverImageUrl?: string;
-      githubUrl?: string;
-      liveDemoUrl?: string;
-      techStack?: string[];
-      durationText?: string;
-      isPinned?: boolean;
-    },
-  ) {
+  private buildPortfolioData(body: Partial<PortfolioProjectPayload>) {
+    const cleanGallery = Array.isArray(body.galleryJson)
+      ? body.galleryJson
+          .map((u) => sanitizeSafeHttpUrl(u))
+          .filter((u): u is string => Boolean(u))
+          .slice(0, 12)
+      : undefined;
+
+    return {
+      ...(body.title !== undefined ? { title: body.title.trim().slice(0, 160) } : {}),
+      ...(body.summary !== undefined ? { summary: body.summary?.trim().slice(0, 320) || null } : {}),
+      ...(body.description !== undefined ? { description: body.description.trim() } : {}),
+      ...(body.role !== undefined ? { role: body.role?.trim().slice(0, 100) || null } : {}),
+      ...(body.projectType !== undefined
+        ? { projectType: body.projectType?.trim().slice(0, 40) || 'FREELANCE' }
+        : {}),
+      ...(body.category !== undefined
+        ? { category: body.category?.trim().slice(0, 80) || 'Development' }
+        : {}),
+      ...(body.problem !== undefined ? { problem: body.problem?.trim() || null } : {}),
+      ...(body.solution !== undefined ? { solution: body.solution?.trim() || null } : {}),
+      ...(body.outcome !== undefined ? { outcome: body.outcome?.trim() || null } : {}),
+      ...(body.coverImageUrl !== undefined
+        ? { coverImageUrl: sanitizeSafeHttpUrl(body.coverImageUrl) }
+        : {}),
+      ...(cleanGallery !== undefined ? { galleryJson: cleanGallery } : {}),
+      ...(body.githubUrl !== undefined
+        ? { githubUrl: sanitizeSafeHttpUrl(body.githubUrl)?.slice(0, 300) || null }
+        : {}),
+      ...(body.liveDemoUrl !== undefined
+        ? { liveDemoUrl: sanitizeSafeHttpUrl(body.liveDemoUrl)?.slice(0, 300) || null }
+        : {}),
+      ...(body.videoUrl !== undefined
+        ? { videoUrl: sanitizeSafeHttpUrl(body.videoUrl)?.slice(0, 400) || null }
+        : {}),
+      ...(body.figmaUrl !== undefined
+        ? { figmaUrl: sanitizeSafeHttpUrl(body.figmaUrl)?.slice(0, 400) || null }
+        : {}),
+      ...(body.techStack !== undefined
+        ? {
+            techStack: (body.techStack || [])
+              .map((t) => String(t).trim())
+              .filter(Boolean)
+              .slice(0, 16),
+          }
+        : {}),
+      ...(body.durationText !== undefined
+        ? { durationText: body.durationText?.trim().slice(0, 80) || null }
+        : {}),
+      ...(body.startDate !== undefined
+        ? { startDate: body.startDate?.trim().slice(0, 32) || null }
+        : {}),
+      ...(body.endDate !== undefined
+        ? { endDate: body.endDate?.trim().slice(0, 32) || null }
+        : {}),
+      ...(body.sortOrder !== undefined
+        ? { sortOrder: Math.max(0, Math.round(Number(body.sortOrder) || 0)) }
+        : {}),
+      ...(body.isPinned !== undefined ? { isPinned: Boolean(body.isPinned) } : {}),
+      ...(body.isVisible !== undefined ? { isVisible: Boolean(body.isVisible) } : {}),
+    };
+  }
+
+  async createPortfolioProject(userId: string, body: PortfolioProjectPayload) {
     if (!body.title?.trim() || !body.description?.trim()) {
       throw new BadRequestException('Portfolio project title and description are required.');
     }
+    const data = this.buildPortfolioData({
+      ...body,
+      category: body.category || 'Development',
+      projectType: body.projectType || 'FREELANCE',
+      isPinned: Boolean(body.isPinned),
+      isVisible: body.isVisible ?? true,
+    });
     const created = await (this.prisma as any).portfolioProject.create({
       data: {
         userId,
-        title: body.title.trim().slice(0, 160),
-        summary: body.summary?.trim().slice(0, 320) || null,
-        description: body.description.trim(),
-        category: body.category?.trim().slice(0, 80) || 'Development',
-        coverImageUrl: body.coverImageUrl?.trim() || null,
-        githubUrl: body.githubUrl?.trim().slice(0, 300) || null,
-        liveDemoUrl: body.liveDemoUrl?.trim().slice(0, 300) || null,
-        techStack: (body.techStack || []).map((t) => t.trim()).filter(Boolean).slice(0, 12),
-        durationText: body.durationText?.trim().slice(0, 80) || null,
-        isPinned: Boolean(body.isPinned),
+        ...data,
       },
     });
     return toJsonSafe(created);
+  }
+
+  async updatePortfolioProject(
+    projectId: string,
+    userId: string,
+    body: Partial<PortfolioProjectPayload>,
+  ) {
+    const existing = await (this.prisma as any).portfolioProject.findUnique({
+      where: { id: projectId },
+    });
+    if (!existing) throw new NotFoundException('Portfolio project not found.');
+    if (existing.userId !== userId) {
+      throw new ForbiddenException('Only the owner can edit this portfolio project.');
+    }
+    if (body.title !== undefined && !body.title.trim()) {
+      throw new BadRequestException('Portfolio project title cannot be empty.');
+    }
+    const updated = await (this.prisma as any).portfolioProject.update({
+      where: { id: projectId },
+      data: this.buildPortfolioData(body),
+    });
+    return toJsonSafe(updated);
+  }
+
+  async reorderPortfolioProjects(userId: string, orderedIds: string[]) {
+    if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
+      throw new BadRequestException('Provide an ordered list of project IDs.');
+    }
+    const existing = await (this.prisma as any).portfolioProject.findMany({
+      where: { userId, id: { in: orderedIds } },
+      select: { id: true },
+    });
+    const ownedSet = new Set(existing.map((e: { id: string }) => e.id));
+    let order = 0;
+    for (const id of orderedIds) {
+      if (!ownedSet.has(id)) continue;
+      await (this.prisma as any).portfolioProject.update({
+        where: { id },
+        data: { sortOrder: order++ },
+      });
+    }
+    return this.listPortfolio(userId);
   }
 
   async deletePortfolioProject(projectId: string, userId: string) {

@@ -347,6 +347,22 @@ export class CircleCallsService {
       participant,
       networkProfile,
       adaptivePresets: ADAPTIVE_CALL_PRESETS,
+      rtcConfig: {
+        provider: 'LIVEKIT',
+        fallbackProvider: 'AGORA_ADAPTER',
+        agoraConfigured: Boolean(process.env.AGORA_APP_ID),
+        audioConstraints: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          dtx: true,
+          red: true,
+        },
+        reconnectPolicy: {
+          maxRetries: 5,
+          autoDowngradeOnPoorQuality: true,
+        },
+      },
     };
   }
 
