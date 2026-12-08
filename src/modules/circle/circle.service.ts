@@ -14,10 +14,17 @@ import { ChatMessageSearchStore } from '../chat/chat-message-search.store.js';
 import {
   RegisterCircleDeviceDto,
   SendCircleMessageDto,
+  SendLocationShareDto,
   UpdateCirclePreferencesDto,
   UpdateCircleProfileDto,
   UpdateConversationStateDto,
 } from './dto/circle.dto.js';
+import {
+  isValidCoordinatePair,
+  normalizeLocationMetadata,
+  reverseGeocodeLocation,
+  searchLocationsCatalog,
+} from './utils/location-helper.js';
 
 /** Unread badges stop counting here ("99+"), which also bounds the SQL work. */
 const UNREAD_CAP = 99;
@@ -1027,6 +1034,8 @@ export class CircleService {
       senderId: userId,
       senderName,
       content: source.content,
+      messageType: source.messageType ?? undefined,
+      metadata: (source.metadata as Record<string, unknown> | null) ?? undefined,
       forwardedFromId: source.id,
       fileUrl: source.fileUrl ?? undefined,
       fileType: source.fileType ?? undefined,
@@ -1249,5 +1258,90 @@ export class CircleService {
         customText: rawStatus === 'INVISIBLE' ? null : customText,
       };
     });
+  }
+
+  async searchLocations(query?: string, limit = 8) {
+    return {
+      results: await searchLocationsCatalog(query, limit),
+    };
+  }
+
+  async reverseLocation(lat: number, lng: number) {
+    if (!isValidCoordinatePair(lat, lng)) {
+      throw new BadRequestException('Invalid latitude or longitude coordinates.');
+    }
+    return reverseGeocodeLocation(lat, lng);
+  }
+
+  /**
+   * Sends a validated LOCATION message (current GPS or any searched/pinned place)
+   * directly to one or more conversations and/or peer users (auto-opening DMs).
+   */
+  async sendLocationShare(userId: string, dto: SendLocationShareDto) {
+    if (!isValidCoordinatePair(dto.lat, dto.lng)) {
+      throw new BadRequestException('Valid latitude (-90..90) and longitude (-180..180) are required.');
+    }
+
+    const explicitChannels = Array.from(
+      new Set(
+        [dto.channelId, ...(dto.channelIds ?? [])]
+          .map((id) => id?.trim())
+          .filter((id): id is string => Boolean(id)),
+      ),
+    );
+    const targetUsers = Array.from(
+      new Set(
+        [dto.targetUserId, ...(dto.recipientUserIds ?? [])]
+          .map((id) => id?.trim())
+          .filter((id): id is string => Boolean(id && id !== userId)),
+      ),
+    );
+
+    if (explicitChannels.length === 0 && targetUsers.length === 0) {
+      throw new BadRequestException(
+        'Provide at least one destination channelId or recipient userId.',
+      );
+    }
+
+    const metadata = normalizeLocationMetadata({
+      label: dto.label,
+      address: dto.address,
+      lat: dto.lat,
+      lng: dto.lng,
+      isLive: dto.isLive,
+      accuracyMeters: dto.accuracyMeters,
+      source: dto.source,
+    });
+
+    const destinationChannelIds = new Set<string>(explicitChannels);
+    for (const targetId of targetUsers) {
+      const dmChannel = await this.chatService.startDirectChat(userId, {
+        targetUserId: targetId,
+      });
+      if (dmChannel?.id) {
+        destinationChannelIds.add(String(dmChannel.id));
+      }
+    }
+
+    const deliveries = [];
+    for (const destChannelId of destinationChannelIds) {
+      const message = await this.sendMessage(userId, destChannelId, {
+        content: metadata.label,
+        messageType: 'LOCATION',
+        metadata: metadata as unknown as Record<string, unknown>,
+        replyToId:
+          destChannelId === dto.channelId ? dto.replyToId : undefined,
+      });
+      deliveries.push({
+        channelId: destChannelId,
+        message,
+      });
+    }
+
+    return {
+      sentCount: deliveries.length,
+      location: metadata,
+      deliveries,
+    };
   }
 }

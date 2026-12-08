@@ -880,3 +880,90 @@ export class UpdateConversationStateDto {
   @IsIn(CHAT_THEME_IDS)
   chatTheme?: (typeof CHAT_THEME_IDS)[number];
 }
+
+export class SearchLocationQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  q?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(15)
+  limit?: number;
+}
+
+export class ReverseLocationQueryDto {
+  @Type(() => Number)
+  @Min(-90)
+  @Max(90)
+  lat!: number;
+
+  @Type(() => Number)
+  @Min(-180)
+  @Max(180)
+  lng!: number;
+}
+
+export class SendLocationShareDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(140)
+  label?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  address?: string;
+
+  @Type(() => Number)
+  @Min(-90)
+  @Max(90)
+  lat!: number;
+
+  @Type(() => Number)
+  @Min(-180)
+  @Max(180)
+  lng!: number;
+
+  @IsOptional()
+  @IsBoolean()
+  isLive?: boolean;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  accuracyMeters?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  source?: string;
+
+  @IsOptional()
+  @IsString()
+  channelId?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @IsString({ each: true })
+  channelIds?: string[];
+
+  @IsOptional()
+  @IsString()
+  targetUserId?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @IsString({ each: true })
+  recipientUserIds?: string[];
+
+  @IsOptional()
+  @IsString()
+  replyToId?: string;
+}

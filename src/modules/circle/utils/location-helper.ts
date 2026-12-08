@@ -1,0 +1,364 @@
+export interface LocationSuggestionItem {
+  label: string;
+  address: string;
+  lat: number;
+  lng: number;
+  category?: string;
+  source: 'coordinates' | 'nominatim' | 'landmark';
+  mapUrl: string;
+}
+
+export interface NormalizedLocationMetadata {
+  kind: 'LOCATION';
+  label: string;
+  address: string;
+  lat: number;
+  lng: number;
+  isLive: boolean;
+  accuracyMeters?: number;
+  mapUrl: string;
+  source: string;
+}
+
+const DEFAULT_LANDMARKS: Array<{
+  label: string;
+  address: string;
+  lat: number;
+  lng: number;
+  category: string;
+}> = [
+  {
+    label: 'IIIT Naya Raipur — Academic Block A',
+    address: 'Plot No. I-7, Sector 24, Atal Nagar, Naya Raipur, Chhattisgarh',
+    lat: 21.1285,
+    lng: 81.7662,
+    category: 'Campus',
+  },
+  {
+    label: 'Central Library & Study Hall',
+    address: 'Knowledge Resource Center, Northstar Campus',
+    lat: 21.1292,
+    lng: 81.7654,
+    category: 'Campus',
+  },
+  {
+    label: 'SAC Student Activity Center',
+    address: 'Clubs, Cultural & Indoor Hall, Campus',
+    lat: 21.1278,
+    lng: 81.7671,
+    category: 'Campus',
+  },
+  {
+    label: 'Hostel Courtyard',
+    address: 'Residential Campus Block',
+    lat: 21.1269,
+    lng: 81.768,
+    category: 'Campus',
+  },
+];
+
+export function buildGoogleMapsUrl(lat: number, lng: number): string {
+  return `https://www.google.com/maps?q=${Number(lat.toFixed(6))},${Number(lng.toFixed(6))}`;
+}
+
+export function isValidCoordinatePair(lat: number, lng: number): boolean {
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180
+  );
+}
+
+/**
+ * Parses raw "lat, lng" strings as well as Google Maps, Apple Maps, and OpenStreetMap links.
+ */
+export function parseCoordinatesOrMapUrl(
+  rawInput?: string | null,
+): { lat: number; lng: number } | null {
+  const raw = (rawInput || '').trim();
+  if (!raw) return null;
+
+  const coordPairRegex =
+    /^\s*(-?\d{1,2}(?:\.\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:\.\d+)?)\s*$/;
+  const direct = raw.match(coordPairRegex);
+  if (direct) {
+    const lat = Number(direct[1]);
+    const lng = Number(direct[2]);
+    if (isValidCoordinatePair(lat, lng)) {
+      return { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) };
+    }
+  }
+
+  // Matches !3d<lat>!4d<lng> in full Google Maps place URLs
+  const bangMatch = raw.match(/!3d(-?\d{1,2}\.\d+)!4d(-?\d{1,3}\.\d+)/);
+  if (bangMatch) {
+    const lat = Number(bangMatch[1]);
+    const lng = Number(bangMatch[2]);
+    if (isValidCoordinatePair(lat, lng)) {
+      return { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) };
+    }
+  }
+
+  // Matches @lat,lng in Google Maps URLs
+  const atMatch = raw.match(/@(-?\d{1,2}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)/);
+  if (atMatch) {
+    const lat = Number(atMatch[1]);
+    const lng = Number(atMatch[2]);
+    if (isValidCoordinatePair(lat, lng)) {
+      return { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) };
+    }
+  }
+
+  // Matches ?q=lat,lng, ?ll=lat,lng, ?center=lat,lng, or #map=zoom/lat/lng
+  try {
+    const parsed = new URL(raw);
+    for (const key of ['q', 'query', 'll', 'sll', 'center']) {
+      const val = parsed.searchParams.get(key);
+      if (val) {
+        const inner = val.match(
+          /(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)/,
+        );
+        if (inner) {
+          const lat = Number(inner[1]);
+          const lng = Number(inner[2]);
+          if (isValidCoordinatePair(lat, lng)) {
+            return { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) };
+          }
+        }
+      }
+    }
+    const mlat = parsed.searchParams.get('mlat');
+    const mlon = parsed.searchParams.get('mlon');
+    if (mlat && mlon) {
+      const lat = Number(mlat);
+      const lng = Number(mlon);
+      if (isValidCoordinatePair(lat, lng)) {
+        return { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) };
+      }
+    }
+    const hashMap = parsed.hash.match(
+      /#map=\d+\/(-?\d{1,2}(?:\.\d+)?)\/(-?\d{1,3}(?:\.\d+)?)/,
+    );
+    if (hashMap) {
+      const lat = Number(hashMap[1]);
+      const lng = Number(hashMap[2]);
+      if (isValidCoordinatePair(lat, lng)) {
+        return { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) };
+      }
+    }
+  } catch {
+    // Non-URL string; ignore
+  }
+
+  return null;
+}
+
+export function normalizeLocationMetadata(input: {
+  label?: string;
+  address?: string;
+  lat: number;
+  lng: number;
+  isLive?: boolean;
+  accuracyMeters?: number;
+  source?: string;
+}): NormalizedLocationMetadata {
+  const lat = Number(Number(input.lat).toFixed(6));
+  const lng = Number(Number(input.lng).toFixed(6));
+  const cleanLabel =
+    (input.label || '').trim().slice(0, 140) ||
+    (input.isLive ? 'My Live Location' : 'Pinned Location');
+  const cleanAddress = (input.address || '').trim().slice(0, 300);
+  const acc =
+    typeof input.accuracyMeters === 'number' &&
+    Number.isFinite(input.accuracyMeters) &&
+    input.accuracyMeters >= 0
+      ? Math.round(input.accuracyMeters)
+      : undefined;
+
+  return {
+    kind: 'LOCATION',
+    label: cleanLabel,
+    address: cleanAddress,
+    lat,
+    lng,
+    isLive: Boolean(input.isLive),
+    ...(acc !== undefined ? { accuracyMeters: acc } : {}),
+    mapUrl: buildGoogleMapsUrl(lat, lng),
+    source: (input.source || (input.isLive ? 'device_gps' : 'selected_pin')).slice(
+      0,
+      40,
+    ),
+  };
+}
+
+export async function searchLocationsCatalog(
+  rawQuery?: string,
+  limit = 8,
+): Promise<LocationSuggestionItem[]> {
+  const safeLimit = Math.min(Math.max(limit, 1), 15);
+  const query = (rawQuery || '').trim();
+
+  if (!query) {
+    return DEFAULT_LANDMARKS.slice(0, safeLimit).map((item) => ({
+      ...item,
+      source: 'landmark' as const,
+      mapUrl: buildGoogleMapsUrl(item.lat, item.lng),
+    }));
+  }
+
+  const parsedCoords = parseCoordinatesOrMapUrl(query);
+  const out: LocationSuggestionItem[] = [];
+  if (parsedCoords) {
+    const rev = await reverseGeocodeLocation(parsedCoords.lat, parsedCoords.lng);
+    out.push({
+      label: rev.label,
+      address: rev.address,
+      lat: parsedCoords.lat,
+      lng: parsedCoords.lng,
+      category: 'Coordinates',
+      source: 'coordinates',
+      mapUrl: buildGoogleMapsUrl(parsedCoords.lat, parsedCoords.lng),
+    });
+  }
+
+  const qLower = query.toLowerCase();
+  const landmarkMatches = DEFAULT_LANDMARKS.filter(
+    (item) =>
+      item.label.toLowerCase().includes(qLower) ||
+      item.address.toLowerCase().includes(qLower),
+  ).map((item) => ({
+    ...item,
+    source: 'landmark' as const,
+    mapUrl: buildGoogleMapsUrl(item.lat, item.lng),
+  }));
+  out.push(...landmarkMatches);
+
+  if (out.length < safeLimit && query.length >= 2 && !parsedCoords) {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 4000);
+      const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=${safeLimit}&q=${encodeURIComponent(query)}`;
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': 'NorthstarCampusWorkspace/2.0 (location-share)',
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timeout));
+
+      if (res.ok) {
+        const rows = (await res.json()) as Array<{
+          display_name?: string;
+          name?: string;
+          lat?: string;
+          lon?: string;
+          type?: string;
+          category?: string;
+        }>;
+        for (const row of rows || []) {
+          const lat = Number(row.lat);
+          const lng = Number(row.lon);
+          if (!isValidCoordinatePair(lat, lng)) continue;
+          const display = (row.display_name || '').trim();
+          const label =
+            (row.name || '').trim() ||
+            display.split(',')[0]?.trim() ||
+            `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+          out.push({
+            label: label.slice(0, 140),
+            address: display.slice(0, 260),
+            lat: Number(lat.toFixed(6)),
+            lng: Number(lng.toFixed(6)),
+            category: row.type || row.category || 'Place',
+            source: 'nominatim',
+            mapUrl: buildGoogleMapsUrl(lat, lng),
+          });
+        }
+      }
+    } catch {
+      // Offline / upstream timeout: return coordinate & landmark matches gracefully
+    }
+  }
+
+  const seen = new Set<string>();
+  const deduped: LocationSuggestionItem[] = [];
+  for (const item of out) {
+    const key = `${item.lat.toFixed(4)}:${item.lng.toFixed(4)}:${item.label.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(item);
+    if (deduped.length >= safeLimit) break;
+  }
+  return deduped;
+}
+
+export async function reverseGeocodeLocation(
+  lat: number,
+  lng: number,
+): Promise<{ label: string; address: string; lat: number; lng: number; mapUrl: string }> {
+  const safeLat = Number(Number(lat).toFixed(6));
+  const safeLng = Number(Number(lng).toFixed(6));
+  const mapUrl = buildGoogleMapsUrl(safeLat, safeLng);
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3500);
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(safeLat)}&lon=${encodeURIComponent(safeLng)}`;
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'NorthstarCampusWorkspace/2.0 (location-reverse)',
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timeout));
+
+    if (res.ok) {
+      const data = (await res.json()) as {
+        name?: string;
+        display_name?: string;
+        address?: {
+          road?: string;
+          neighbourhood?: string;
+          suburb?: string;
+          city?: string;
+          town?: string;
+          state?: string;
+          country?: string;
+        };
+      };
+      const parts = [
+        data.name,
+        data.address?.road,
+        data.address?.neighbourhood || data.address?.suburb,
+        data.address?.city || data.address?.town,
+      ].filter((v): v is string => Boolean(v && v.trim()));
+      const label =
+        parts[0] ||
+        data.display_name?.split(',')[0]?.trim() ||
+        `Pinned Location (${safeLat.toFixed(4)}, ${safeLng.toFixed(4)})`;
+      const address =
+        data.display_name?.trim() ||
+        `${safeLat.toFixed(5)}, ${safeLng.toFixed(5)}`;
+      return {
+        label: label.slice(0, 140),
+        address: address.slice(0, 260),
+        lat: safeLat,
+        lng: safeLng,
+        mapUrl,
+      };
+    }
+  } catch {
+    // Fallback below if offline or Nominatim unreachable
+  }
+
+  return {
+    label: `Location (${safeLat.toFixed(4)}, ${safeLng.toFixed(4)})`,
+    address: `Coordinates ${safeLat.toFixed(5)}, ${safeLng.toFixed(5)}`,
+    lat: safeLat,
+    lng: safeLng,
+    mapUrl,
+  };
+}
