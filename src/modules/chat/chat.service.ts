@@ -1436,6 +1436,30 @@ export class ChatService implements OnModuleInit {
       }
     }
 
+    const storedMetaRepo = (this.prisma as any).storedChatFile;
+    if (storedMetaRepo?.findUnique) {
+      const storedMeta = await storedMetaRepo.findUnique({
+        where: { fileName: safeName },
+        select: { uploadedById: true },
+      });
+      if (storedMeta?.uploadedById) {
+        if (storedMeta.uploadedById === userId) return;
+        if (
+          viewerUniversityId &&
+          (safeName.startsWith('lostfound-') || safeName.startsWith('academic-')) &&
+          userRepo?.findUnique
+        ) {
+          const uploader = await userRepo.findUnique({
+            where: { id: storedMeta.uploadedById },
+            select: { universityId: true },
+          });
+          if (uploader?.universityId && uploader.universityId === viewerUniversityId) {
+            return;
+          }
+        }
+      }
+    }
+
     if (pendingOwner && pendingOwner !== userId) {
       throw new ForbiddenException('You do not have access to this file.');
     }

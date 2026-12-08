@@ -20,7 +20,10 @@ import { Throttle } from '@nestjs/throttler';
 import { UniversityService } from '../services/university.service.js';
 import { CampusEmailSyncService } from '../services/campus-email-sync.service.js';
 import { AcademicSyncProfileService } from '../services/academic-sync-profile.service.js';
-import { GEMINI_SAFE_MODEL_CASCADE } from '../../ai/utils/ai-time-gateway.util.js';
+import {
+  GEMINI_SAFE_MODEL_CASCADE,
+  callGroqChatCompletion,
+} from '../../ai/utils/ai-time-gateway.util.js';
 import {
   computeIiitSubjectCredits,
   sanitizeTimetableDays,
@@ -47,6 +50,21 @@ import {
   UploadUniversityAssetDto,
   UpdateStudentProfileDto,
   SubmitStudentVerificationDto,
+  RunDriveSyncDto,
+  SyncCampusEmailsDto,
+  CreateNoticeDto,
+  CreateCampusEventDto,
+  ToggleEventInterestDto,
+  UpdateAssignmentStatusDto,
+  LogAttendanceDto,
+  AdjustAttendanceDto,
+  SaveTimetableDto,
+  ParseTimetableDocumentDto,
+  AutoExtractFacultyDto,
+  TogglePracticalCompleteDto,
+  UpdateStudentTaskDto,
+  UpdateComplaintStatusDto,
+  UpdateLostFoundStatusDto,
 } from '../dto/university.dto.js';
 import type { Response } from 'express';
 
@@ -296,7 +314,7 @@ export class UniversityController {
   @HttpCode(HttpStatus.OK)
   async runDriveSync(
     @CurrentUser() user: AuthenticatedUser,
-    @Body() body?: { branch?: string; semester?: number },
+    @Body() body?: RunDriveSyncDto,
   ) {
     if (!this.academicSyncProfile) {
       throw new BadRequestException('Drive sync service unavailable.');
@@ -479,7 +497,7 @@ export class UniversityController {
   @HttpCode(HttpStatus.OK)
   async syncUniversityEmail(
     @CurrentUser() user: AuthenticatedUser,
-    @Body() _payload?: { emails?: any[] },
+    @Body() _payload?: SyncCampusEmailsDto,
   ) {
     const credential = await this.universityService.getUserGmailCredential(user.sub);
     const accessToken = credential?.accessToken;
@@ -552,7 +570,7 @@ export class UniversityController {
   @HttpCode(HttpStatus.CREATED)
   createNotice(
     @CurrentUser() user: AuthenticatedUser,
-    @Body() body: { title: string; category?: string; summary: string; isImportant?: boolean },
+    @Body() body: CreateNoticeDto,
   ) {
     return this.universityService.createNotice(user.universityId, user.sub, body);
   }
@@ -569,16 +587,7 @@ export class UniversityController {
   @HttpCode(HttpStatus.CREATED)
   createEvent(
     @CurrentUser() user: AuthenticatedUser,
-    @Body()
-    body: {
-      title: string;
-      category?: string;
-      description: string;
-      dateTimeStr: string;
-      venue: string;
-      organizer?: string;
-      organizerContact?: string;
-    },
+    @Body() body: CreateCampusEventDto,
   ) {
     return this.universityService.createEvent(user.universityId, user.sub, body);
   }
@@ -588,7 +597,7 @@ export class UniversityController {
   @HttpCode(HttpStatus.OK)
   toggleEventInterest(
     @Param('id') id: string,
-    @Body() body: { interested: boolean },
+    @Body() body: ToggleEventInterestDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.universityService.toggleEventInterest(
@@ -614,7 +623,7 @@ export class UniversityController {
   @UseGuards(JwtAuthGuard)
   updateAssignmentStatus(
     @Param('id') id: string,
-    @Body() body: { status: string },
+    @Body() body: UpdateAssignmentStatusDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.universityService.updateAssignmentStatus(id, body.status, user?.universityId);
@@ -631,7 +640,7 @@ export class UniversityController {
   @UseGuards(JwtAuthGuard)
   logAttendance(
     @CurrentUser() user: AuthenticatedUser,
-    @Body() body: { subjectName: string; attended: boolean },
+    @Body() body: LogAttendanceDto,
   ) {
     return this.universityService.logAttendance(
       user.universityId,
@@ -645,7 +654,7 @@ export class UniversityController {
   @UseGuards(JwtAuthGuard)
   adjustAttendance(
     @CurrentUser() user: AuthenticatedUser,
-    @Body() body: { subjectName: string; attended: number; total: number },
+    @Body() body: AdjustAttendanceDto,
   ) {
     return this.universityService.adjustAttendance(
       user.universityId,
@@ -725,15 +734,7 @@ export class UniversityController {
   @HttpCode(HttpStatus.OK)
   async saveTimetable(
     @CurrentUser() user: AuthenticatedUser,
-    @Body()
-    dto: {
-      branch: string;
-      semester: number;
-      batch?: string;
-      schedule: any[];
-      roomNo?: string;
-      effectiveDate?: string;
-    },
+    @Body() dto: SaveTimetableDto,
   ) {
     if (!user?.universityId) {
       throw new BadRequestException('Institutional university workspace required.');
@@ -766,16 +767,105 @@ export class UniversityController {
     return { success: true, data: saved };
   }
 
-  // Dynamic AI Timetable Parser with multi-model Gemini cascade & IIIT credit normalization
+  private extractReadableTextFromBase64Document(cleanBase64: string): string {
+    try {
+      const raw = Buffer.from(cleanBase64, 'base64').toString('latin1');
+      // Collect readable printable strings (PDF literal text or UTF-8 text chunks)
+      const chunks = raw.match(/[A-Za-z0-9][A-Za-z0-9\s.,:/()\-[\]&]{3,120}/g) || [];
+      return chunks.slice(0, 600).join('\n');
+    } catch {
+      return '';
+    }
+  }
+
+  private async tryGroqVisionOrTextExtraction(params: {
+    prompt: string;
+    cleanBase64: string;
+    mimeType: string;
+  }): Promise<{ rawText: string; modelUsed: string } | null> {
+    const groqKey = (process.env.GROQ_API_KEY || '').trim();
+    if (!groqKey) return null;
+
+    if (params.mimeType.startsWith('image/')) {
+      const visionModels = [
+        'meta-llama/llama-4-scout-17b-16e-instruct',
+        'llama-3.2-90b-vision-preview',
+      ];
+      for (const model of visionModels) {
+        try {
+          const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${groqKey}`,
+            },
+            signal: AbortSignal.timeout(18000),
+            body: JSON.stringify({
+              model,
+              temperature: 0.15,
+              max_tokens: 3200,
+              messages: [
+                {
+                  role: 'user',
+                  content: [
+                    { type: 'text', text: params.prompt },
+                    {
+                      type: 'image_url',
+                      image_url: {
+                        url: `data:${params.mimeType};base64,${params.cleanBase64}`,
+                      },
+                    },
+                  ],
+                },
+              ],
+            }),
+          });
+          if (!res.ok) continue;
+          const data = (await res.json()) as any;
+          const text = data?.choices?.[0]?.message?.content;
+          if (text) return { rawText: text, modelUsed: model };
+        } catch {
+          // try next model
+        }
+      }
+    }
+
+    const extractedText = this.extractReadableTextFromBase64Document(params.cleanBase64);
+    if (extractedText.length >= 60) {
+      try {
+        const res = await callGroqChatCompletion({
+          apiKey: groqKey,
+          messages: [
+            {
+              role: 'user',
+              content: `${params.prompt}\n\nDocument text content:\n${extractedText.slice(0, 12000)}`,
+            },
+          ],
+          temperature: 0.15,
+          maxTokens: 3200,
+        });
+        if (res?.text) {
+          return { rawText: res.text, modelUsed: res.modelUsed };
+        }
+      } catch {
+        // fall through
+      }
+    }
+    return null;
+  }
+
+  // Dynamic AI Timetable Parser with multi-model Gemini + Groq fallback & IIIT credit normalization
   @Post('timetable/parse-document')
   @UseGuards(JwtAuthGuard)
-  async parseTimetableDocument(
-    @Body() body: { fileBase64: string; mimeType: string; branch?: string; semester?: number; batch?: string },
-  ) {
+  async parseTimetableDocument(@Body() body: ParseTimetableDocumentDto) {
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+    const groqKey = (process.env.GROQ_API_KEY || '').trim();
 
-    if (!apiKey) {
-      return { success: false, error: 'GEMINI_API_KEY is missing from Render Environment Variables.' };
+    if (!apiKey && !groqKey) {
+      return {
+        success: false,
+        error: 'Both GEMINI_API_KEY and GROQ_API_KEY are missing from environment variables.',
+      };
     }
 
     const branch = body.branch || 'CSE';
@@ -838,6 +928,7 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
     const cleanBase64 = (body.fileBase64 || '')
       .replace(/^data:.*?;base64,/, '')
       .replace(/[\r\n\s]/g, '');
+    const mimeType = body.mimeType || 'application/pdf';
 
     const requestPayload = {
       contents: [
@@ -846,7 +937,7 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
             { text: prompt },
             {
               inlineData: {
-                mimeType: body.mimeType || 'application/pdf',
+                mimeType,
                 data: cleanBase64,
               },
             },
@@ -858,68 +949,90 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
       },
     };
 
-    let lastError = 'Unable to parse timetable with Google AI.';
+    const normalizeExtractedTimetable = (rawText: string, modelUsed: string) => {
+      const cleanJson = rawText
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```\s*$/, '')
+        .replace(/^[\s\S]*?(\{[\s\S]*\})[\s\S]*$/, '$1')
+        .trim();
 
-    for (const model of GEMINI_SAFE_MODEL_CASCADE) {
-      try {
-        const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': apiKey,
-            },
-            body: JSON.stringify(requestPayload),
-          },
-        );
-
-        const json = await response.json();
-
-        if (!response.ok || json.error) {
-          lastError = `Google (${model}): ${json.error?.message || json.error?.status || response.statusText}`;
-          continue;
-        }
-
-        const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (rawText) {
-          const cleanJson = rawText
-            .replace(/^```json\s*/i, '')
-            .replace(/^```\s*/i, '')
-            .replace(/```\s*$/, '')
-            .trim();
-
-          const parsed = JSON.parse(cleanJson);
-          if (Array.isArray(parsed?.timetable)) {
-            parsed.timetable = sanitizeTimetableDays(parsed.timetable);
-          }
-          if (Array.isArray(parsed?.subjects)) {
-            parsed.subjects = parsed.subjects.map((sub: any, idx: number) => ({
-              ...sub,
-              id: sub?.id || `sub-${idx + 1}`,
-              credits: computeIiitSubjectCredits(
-                String(sub?.name || ''),
-                String(sub?.code || ''),
-                Number(sub?.classesPerWeek || 4),
-              ),
-            }));
-          }
-          return {
-            success: true,
-            data: parsed,
-            modelUsed: model,
-          };
-        }
-      } catch (err: unknown) {
-        lastError = err instanceof Error ? err.message : 'Request failed';
+      const parsed = JSON.parse(cleanJson);
+      if (Array.isArray(parsed?.timetable)) {
+        parsed.timetable = sanitizeTimetableDays(parsed.timetable);
       }
+      if (Array.isArray(parsed?.subjects)) {
+        parsed.subjects = parsed.subjects.map((sub: any, idx: number) => ({
+          ...sub,
+          id: sub?.id || `sub-${idx + 1}`,
+          credits: computeIiitSubjectCredits(
+            String(sub?.name || ''),
+            String(sub?.code || ''),
+            Number(sub?.classesPerWeek || 4),
+          ),
+        }));
+      }
+      return {
+        success: true,
+        data: parsed,
+        modelUsed,
+      };
+    };
+
+    let lastError = 'Unable to parse timetable with AI.';
+
+    if (apiKey) {
+      for (const model of GEMINI_SAFE_MODEL_CASCADE) {
+        try {
+          const response = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': apiKey,
+              },
+              signal: AbortSignal.timeout(16000),
+              body: JSON.stringify(requestPayload),
+            },
+          );
+
+          const json = await response.json();
+
+          if (!response.ok || json.error) {
+            lastError = `Google (${model}): ${json.error?.message || json.error?.status || response.statusText}`;
+            continue;
+          }
+
+          const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (rawText) {
+            return normalizeExtractedTimetable(rawText, model);
+          }
+        } catch (err: unknown) {
+          lastError = err instanceof Error ? err.message : 'Request failed';
+        }
+      }
+    }
+
+    // Cross-provider fallback via Groq Vision / PDF Text
+    try {
+      const groqRes = await this.tryGroqVisionOrTextExtraction({
+        prompt,
+        cleanBase64,
+        mimeType,
+      });
+      if (groqRes?.rawText) {
+        return normalizeExtractedTimetable(groqRes.rawText, groqRes.modelUsed);
+      }
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : lastError;
     }
 
     return {
       success: false,
       error:
         lastError.toLowerCase().includes('quota') || lastError.includes('429')
-          ? 'Google AI Vision quota is temporarily busy. Please select a verified institution preset or retry in 30 seconds.'
+          ? 'AI Vision quota is temporarily busy. Please select a verified institution preset or retry in 30 seconds.'
           : lastError,
     };
   }
@@ -936,16 +1049,18 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
   @UseGuards(JwtAuthGuard)
   async autoExtractFaculty(
     @CurrentUser() user: AuthenticatedUser,
-    @Body() body: { fileBase64: string; mimeType: string },
+    @Body() body: AutoExtractFacultyDto,
   ) {
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-    if (!apiKey) {
-      return { success: false, error: 'GEMINI_API_KEY is missing from environment variables.' };
+    const groqKey = (process.env.GROQ_API_KEY || '').trim();
+    if (!apiKey && !groqKey) {
+      return { success: false, error: 'GEMINI_API_KEY and GROQ_API_KEY are missing from environment variables.' };
     }
 
     const cleanBase64 = (body.fileBase64 || '')
       .replace(/^data:.*?;base64,/, '')
       .replace(/[\r\n\s]/g, '');
+    const mimeType = body.mimeType || 'application/pdf';
 
     const prompt = `You are an academic roster parser. Extract all faculty staff, professors, and instructors from this document.
 Return ONLY a valid JSON array of objects with this structure (no markdown fences, no backticks, no comments):
@@ -966,7 +1081,7 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
             { text: prompt },
             {
               inlineData: {
-                mimeType: body.mimeType || 'application/pdf',
+                mimeType,
                 data: cleanBase64,
               },
             },
@@ -978,38 +1093,62 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
       },
     };
 
-    for (const model of GEMINI_SAFE_MODEL_CASCADE) {
-      try {
-        const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': apiKey,
-            },
-            body: JSON.stringify(requestPayload),
-          },
-        );
+    const trySaveFaculty = async (rawText: string) => {
+      const cleanJson = rawText
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```\s*$/, '')
+        .replace(/^[\s\S]*?(\[[\s\S]*\])[\s\S]*$/, '$1')
+        .trim();
 
-        const json = await response.json();
-        const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (rawText) {
-          const cleanJson = rawText
-            .replace(/^```json\s*/i, '')
-            .replace(/^```\s*/i, '')
-            .replace(/```\s*$/, '')
-            .trim();
-
-          const extractedList = JSON.parse(cleanJson);
-          if (Array.isArray(extractedList) && extractedList.length > 0) {
-            await this.universityService.saveExtractedFaculty(user.universityId, extractedList);
-            return { success: true, count: extractedList.length };
-          }
-        }
-      } catch (err: unknown) {
-        console.warn(`Faculty extraction failed on model ${model}:`, err);
+      const extractedList = JSON.parse(cleanJson);
+      if (Array.isArray(extractedList) && extractedList.length > 0) {
+        await this.universityService.saveExtractedFaculty(user.universityId, extractedList);
+        return extractedList.length;
       }
+      return 0;
+    };
+
+    if (apiKey) {
+      for (const model of GEMINI_SAFE_MODEL_CASCADE) {
+        try {
+          const response = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': apiKey,
+              },
+              signal: AbortSignal.timeout(16000),
+              body: JSON.stringify(requestPayload),
+            },
+          );
+
+          const json = await response.json();
+          const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (rawText) {
+            const count = await trySaveFaculty(rawText);
+            if (count > 0) return { success: true, count };
+          }
+        } catch (err: unknown) {
+          console.warn(`Faculty extraction failed on model ${model}:`, err);
+        }
+      }
+    }
+
+    try {
+      const groqRes = await this.tryGroqVisionOrTextExtraction({
+        prompt,
+        cleanBase64,
+        mimeType,
+      });
+      if (groqRes?.rawText) {
+        const count = await trySaveFaculty(groqRes.rawText);
+        if (count > 0) return { success: true, count };
+      }
+    } catch (err: unknown) {
+      console.warn('Faculty extraction Groq fallback failed:', err);
     }
 
     return { success: false, error: 'Failed to extract faculty from document.' };
@@ -1054,7 +1193,7 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   togglePracticalComplete(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
-    @Body() body: { completed: boolean },
+    @Body() body: TogglePracticalCompleteDto,
   ) {
     if (!user?.universityId) {
       throw new BadRequestException('Institutional university workspace required.');
@@ -1109,7 +1248,7 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   updateTask(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
-    @Body() body: { isCompleted?: boolean; title?: string; priority?: string },
+    @Body() body: UpdateStudentTaskDto,
   ) {
     return this.universityService.updateTask(id, user.sub, body);
   }
@@ -1142,7 +1281,7 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   updateComplaintStatus(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
-    @Body() body: { status: 'PENDING' | 'UNDER_REVIEW' | 'RESOLVED' },
+    @Body() body: UpdateComplaintStatusDto,
   ) {
     return this.universityService.updateComplaintStatus(
       id,
@@ -1203,7 +1342,7 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   updateLostFoundStatus(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
-    @Body() body: { status: 'Found' | 'Lost' | 'Claimed'; claimedByName?: string },
+    @Body() body: UpdateLostFoundStatusDto,
   ) {
     if (this.academicSyncProfile) {
       return this.academicSyncProfile.updateLostFoundEnhanced(

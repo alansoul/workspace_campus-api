@@ -204,12 +204,24 @@ export function sanitizeTimetableDays(schedule: unknown, timeZone = 'Asia/Kolkat
 
   return schedule.map((dayObj: any) => {
     const rawSlots = Array.isArray(dayObj?.slots) ? dayObj.slots : [];
-    const filteredSlots = rawSlots.filter((slot: any) => {
-      const subj = String(slot?.subjectName || '').trim().toLowerCase();
-      if (!subj) return false;
-      if (/\b(lunch|recess|tea break|break)\b/i.test(subj)) return false;
-      return true;
-    });
+    const seenKeys = new Set<string>();
+    const filteredSlots = rawSlots
+      .filter((slot: any) => {
+        const subj = String(slot?.subjectName || '').trim().toLowerCase();
+        if (!subj) return false;
+        if (/\b(lunch|recess|tea break|break)\b/i.test(subj)) return false;
+        const startTime = String(slot?.startTime || '').trim().toLowerCase();
+        const dedupKey = `${startTime}::${subj}`;
+        if (seenKeys.has(dedupKey)) return false;
+        seenKeys.add(dedupKey);
+        return true;
+      })
+      .sort((a: any, b: any) => {
+        const aTime = String(a?.startTime || '99:99');
+        const bTime = String(b?.startTime || '99:99');
+        return aTime.localeCompare(bTime);
+      })
+      .slice(0, 8);
     const dayName = String(dayObj?.day || '');
     const isToday = dayName.trim().toLowerCase() === normalizedToday;
     return {

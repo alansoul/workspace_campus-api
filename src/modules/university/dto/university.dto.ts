@@ -768,3 +768,223 @@ export class SubmitStudentVerificationDto {
   @MaxLength(120)
   fullName?: string;
 }
+
+export class RunDriveSyncDto {
+  @IsString()
+  @IsOptional()
+  @MaxLength(60)
+  branch?: string;
+
+  @IsInt()
+  @Min(1)
+  @Max(12)
+  @IsOptional()
+  semester?: number;
+}
+
+export class SyncCampusEmailsDto {
+  @IsArray()
+  @IsOptional()
+  emails?: unknown[];
+}
+
+export class CreateNoticeDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  title!: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(80)
+  category?: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(4000)
+  summary!: string;
+
+  @IsBoolean()
+  @IsOptional()
+  isImportant?: boolean;
+}
+
+export class CreateCampusEventDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(180)
+  title!: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(80)
+  category?: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(2000)
+  description!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  dateTimeStr!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(180)
+  venue!: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(120)
+  organizer?: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(120)
+  organizerContact?: string;
+}
+
+export class ToggleEventInterestDto {
+  @IsBoolean()
+  interested!: boolean;
+}
+
+export class UpdateAssignmentStatusDto {
+  @IsString()
+  @IsNotEmpty()
+  @IsIn(['Not Started', 'In Progress', 'Submitted', 'Overdue'])
+  status!: string;
+}
+
+export class LogAttendanceDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  subjectName!: string;
+
+  @IsBoolean()
+  attended!: boolean;
+}
+
+export class AdjustAttendanceDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  subjectName!: string;
+
+  @IsInt()
+  @Min(0)
+  attended!: number;
+
+  @IsInt()
+  @Min(0)
+  total!: number;
+}
+
+export class SaveTimetableDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(60)
+  branch!: string;
+
+  @IsInt()
+  @Min(1)
+  @Max(12)
+  semester!: number;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(60)
+  batch?: string;
+
+  @IsArray()
+  schedule!: unknown[];
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(80)
+  roomNo?: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(60)
+  effectiveDate?: string;
+}
+
+export class ParseTimetableDocumentDto {
+  @IsString()
+  @IsNotEmpty()
+  fileBase64!: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(120)
+  mimeType?: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(60)
+  branch?: string;
+
+  @IsInt()
+  @Min(1)
+  @Max(12)
+  @IsOptional()
+  semester?: number;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(60)
+  batch?: string;
+}
+
+export class AutoExtractFacultyDto {
+  @IsString()
+  @IsNotEmpty()
+  fileBase64!: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(120)
+  mimeType?: string;
+}
+
+export class TogglePracticalCompleteDto {
+  @IsBoolean()
+  completed!: boolean;
+}
+
+export class UpdateStudentTaskDto {
+  @IsBoolean()
+  @IsOptional()
+  isCompleted?: boolean;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(200)
+  title?: string;
+
+  @IsString()
+  @IsOptional()
+  @IsIn(['High', 'Medium', 'Low'])
+  priority?: string;
+}
+
+export class UpdateComplaintStatusDto {
+  @IsString()
+  @IsIn(['PENDING', 'UNDER_REVIEW', 'RESOLVED'])
+  status!: 'PENDING' | 'UNDER_REVIEW' | 'RESOLVED';
+}
+
+export class UpdateLostFoundStatusDto {
+  @IsString()
+  @IsIn(['Found', 'Lost', 'Claimed'])
+  status!: 'Found' | 'Lost' | 'Claimed';
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(120)
+  claimedByName?: string;
+}

@@ -331,6 +331,7 @@ export class ChatController {
     @Param('filename') filename: string,
     @Res() res: Response,
     @CurrentUser() user?: AuthenticatedUser,
+    @Query('download') download?: string,
   ) {
     const safeName = basename(filename);
     if (!safeName || safeName !== filename || filename.includes('..')) {
@@ -343,12 +344,37 @@ export class ChatController {
 
     const ext = extname(safeName).toLowerCase();
     const isSafeInline = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic', '.heif', '.pdf', '.mp4', '.webm', '.m4a', '.mp3', '.wav', '.ogg', '.txt'].includes(ext);
+    const forceDownload = download === '1' || download === 'true';
+
+    const extMimeMap: Record<string, string> = {
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.png': 'image/png',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.heic': 'image/heic',
+      '.heif': 'image/heif',
+      '.pdf': 'application/pdf',
+      '.mp4': 'video/mp4',
+      '.webm': 'video/webm',
+      '.m4a': 'audio/mp4',
+      '.mp3': 'audio/mpeg',
+      '.wav': 'audio/wav',
+      '.ogg': 'audio/ogg',
+      '.txt': 'text/plain; charset=utf-8',
+      '.doc': 'application/msword',
+      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      '.ppt': 'application/vnd.ms-powerpoint',
+      '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    };
 
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', 'sandbox');
+    if (!isSafeInline || forceDownload) {
+      res.setHeader('Content-Security-Policy', 'sandbox');
+    }
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Cache-Control', 'private, max-age=3600');
-    if (!isSafeInline) {
+    if (!isSafeInline || forceDownload) {
       res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
     }
 
@@ -359,18 +385,16 @@ export class ChatController {
 
     const stored = await this.chatService.getStoredChatFile(safeName);
     if (stored?.data) {
-      const mimeType = stored.mimeType || 'application/octet-stream';
-      res.setHeader('Content-Type', mimeType);
-      if (isSafeInline && stored.originalName) {
-        res.setHeader(
-          'Content-Disposition',
-          `inline; filename="${basename(stored.originalName).replace(/["\r\n]/g, '')}"`,
-        );
-      } else if (stored.originalName) {
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="${basename(stored.originalName).replace(/["\r\n]/g, '')}"`,
-        );
+      const resolvedMime =
+        stored.mimeType && stored.mimeType !== 'application/octet-stream'
+          ? stored.mimeType
+          : extMimeMap[ext] || stored.mimeType || 'application/octet-stream';
+      res.setHeader('Content-Type', resolvedMime);
+      const displayFileName = basename(stored.originalName || safeName).replace(/["\r\n]/g, '');
+      if (isSafeInline && !forceDownload) {
+        res.setHeader('Content-Disposition', `inline; filename="${displayFileName}"`);
+      } else {
+        res.setHeader('Content-Disposition', `attachment; filename="${displayFileName}"`);
       }
       return res.send(Buffer.from(stored.data));
     }

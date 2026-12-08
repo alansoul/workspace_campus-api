@@ -1,6 +1,7 @@
 import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
-import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
+import { UserAwareThrottlerGuard } from './common/guards/user-throttler.guard.js';
 import { SentryModule } from '@sentry/nestjs/setup';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
@@ -25,7 +26,7 @@ import { CacheModule } from './common/cache/cache.module.js';
     SentryModule.forRoot(),
     ThrottlerModule.forRoot([{
       ttl: 60000, // 1 minute window
-      limit: 500, // resilient global ceiling per IP across dashboard/chat/mobile bursts
+      limit: 1200, // per-session/user resilient ceiling across dashboard/chat/mobile
     }]),
     MongoModule,
     CacheModule,
@@ -46,7 +47,7 @@ import { CacheModule } from './common/cache/cache.module.js';
     PrismaService,
     {
       provide: APP_GUARD,
-      useClass: ThrottlerGuard,
+      useClass: UserAwareThrottlerGuard,
     },
   ],
   exports: [PrismaService],
