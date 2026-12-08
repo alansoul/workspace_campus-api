@@ -520,7 +520,7 @@ export class UniversityService {
     id: string,
     interested: boolean,
     user?: { id: string; fullName?: string; email?: string },
-    universityId?: string,
+    _universityId?: string,
   ) {
     try {
       const existing = await (this.prisma as any).campusEvent.findUnique({
@@ -982,9 +982,21 @@ export class UniversityService {
         dateStr: data.dateStr,
         timeStr: data.timeStr || '',
         room: data.room || '',
+        seatInfo: data.seatInfo || null,
         syllabus: data.syllabus || '',
+        attachmentName: data.attachmentName || null,
+        attachmentUrl: data.attachmentUrl || null,
+        source: data.source || 'manual',
       },
     });
+  }
+
+  async deleteExam(id: string, universityId: string) {
+    const res = await (this.prisma as any).exam.deleteMany({
+      where: { id, universityId },
+    });
+    if (!res?.count) throw new NotFoundException('Exam not found.');
+    return { deleted: true, id };
   }
 
   async getPracticals(universityId: string) {
@@ -1011,10 +1023,22 @@ export class UniversityService {
         labName: data.labName || 'Lab 1',
         faculty: data.faculty || 'Faculty In-Charge',
         dueInDaysText: data.dueInDaysText || 'Due soon',
+        dueDateStr: data.dueDateStr || null,
         tags: Array.isArray(data.tags) ? data.tags : ['Lab Manual'],
+        attachmentName: data.attachmentName || null,
+        attachmentUrl: data.attachmentUrl || null,
+        source: data.source || 'manual',
         completed: false,
       },
     });
+  }
+
+  async deletePractical(id: string, universityId: string) {
+    const res = await (this.prisma as any).practical.deleteMany({
+      where: { id, universityId },
+    });
+    if (!res?.count) throw new NotFoundException('Practical not found.');
+    return { deleted: true, id };
   }
 
   async togglePracticalComplete(id: string, completed: boolean, universityId: string) {
@@ -1047,8 +1071,17 @@ export class UniversityService {
         description: dto.description?.trim() || '',
         faculty: dto.faculty?.trim() || 'Faculty In-Charge',
         status: dto.status || 'Not Started',
+        attachmentUrl: dto.attachmentUrl || null,
       },
     });
+  }
+
+  async deleteAssignment(id: string, universityId: string) {
+    const res = await (this.prisma as any).assignment.deleteMany({
+      where: { id, universityId },
+    });
+    if (!res?.count) throw new NotFoundException('Assignment not found.');
+    return { deleted: true, id };
   }
 
   async incrementNoteDownload(id: string, universityId: string) {

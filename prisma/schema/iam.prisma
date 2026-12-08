@@ -134,6 +134,7 @@ model User {
 
   freelancerProfile   FreelancerProfile?
   clientProfile       ClientProfile?
+  studentProfile      StudentProfile?
   ownedOrganizations  Organization[]       @relation("OwnedOrganizations")
   organizationMembers OrganizationMember[]
   postedJobs          Job[]                @relation("ClientJobs")
@@ -338,5 +339,102 @@ model Session {
   createdAt        DateTime @default(now())
 
   @@index([userId])
+  @@schema("iam")
+}
+
+enum StudentVerificationStatus {
+  UNVERIFIED
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+
+  @@schema("iam")
+}
+
+model StudentProfile {
+  id                       String                    @id @default(uuid())
+  userId                   String                    @unique
+  user                     User                      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  universityId             String?
+
+  // 1. Personal Information
+  fullName                 String                    @default("")
+  avatarUrl                String?
+  coverBannerUrl           String?
+  bannerPreset             String?                   @default("aurora-indigo")
+  headline                 String?                   @db.VarChar(180)
+  bio                      String?                   @db.Text
+  phone                    String?                   @db.VarChar(40)
+  personalEmail            String?                   @db.VarChar(160)
+  address                  String?                   @db.Text
+  city                     String?                   @db.VarChar(80)
+  state                    String?                   @db.VarChar(80)
+  country                  String?                   @db.VarChar(80)
+  languages                String[]                  @default(["English"])
+
+  // 2. Academic Details
+  universityName           String?                   @db.VarChar(160)
+  department               String?                   @db.VarChar(120)
+  degree                   String?                   @db.VarChar(100)
+  branch                   String                    @default("CSE")
+  semester                 Int                       @default(1)
+  academicYear             String?                   @db.VarChar(40)
+  section                  String?                   @db.VarChar(40)
+  enrollmentNumber         String?                   @db.VarChar(80)
+  admissionYear            Int?
+  graduationYear           Int?
+  cgpa                     Float?
+  facultyMentor            String?                   @db.VarChar(120)
+
+  // 3. Student Verification (ID Card + OCR + Admin Review)
+  idCardFrontUrl           String?
+  idCardBackUrl            String?
+  ocrExtractedJson         Json?
+  verificationStatus       StudentVerificationStatus @default(UNVERIFIED)
+  verificationSubmittedAt  DateTime?
+  verificationReviewedAt   DateTime?
+  verificationReviewedBy   String?
+  verificationNotes        String?                   @db.Text
+  verificationExpiresAt    DateTime?
+
+  // 4. Skills (categorized + flat search)
+  skills                   String[]                  @default([])
+  skillsJson               Json?
+
+  // 5. Portfolio
+  portfolioJson            Json?
+
+  // 6. Experience
+  experienceJson           Json?
+
+  // 7. Achievements
+  achievementsJson         Json?
+
+  // 8. Social Links
+  socialLinksJson          Json?
+
+  // 9. Career
+  resumeUrl                String?
+  resumeFileName           String?                   @db.VarChar(180)
+  careerInterests          String[]                  @default([])
+  jobPreferencesJson       Json?
+  availability             String                    @default("OPEN_TO_OPPORTUNITIES")
+
+  // 10. Privacy & Security
+  profileVisibility        String                    @default("CAMPUS_ONLY") // PUBLIC | CAMPUS_ONLY | PRIVATE
+  showContactDetails       Boolean                   @default(false)
+  showAddress              Boolean                   @default(false)
+  showAcademicDetails      Boolean                   @default(true)
+  showCgpa                 Boolean                   @default(false)
+  allowResumeDownload      Boolean                   @default(true)
+  allowPublicPreview       Boolean                   @default(true)
+  completenessScore        Int                       @default(15)
+
+  createdAt                DateTime                  @default(now())
+  updatedAt                DateTime                  @updatedAt
+
+  @@index([universityId])
+  @@index([verificationStatus])
   @@schema("iam")
 }

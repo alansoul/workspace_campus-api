@@ -3,6 +3,7 @@ import { UniversityController } from './controllers/university.controller.js';
 import { AdminController } from './controllers/admin.controller.js';
 import { UniversityService } from './services/university.service.js';
 import { CampusEmailSyncService } from './services/campus-email-sync.service.js';
+import { AcademicSyncProfileService } from './services/academic-sync-profile.service.js';
 import { PrismaService } from '../../prisma.service.js';
 import { PasswordService } from '../iam/services/password.service.js';
 import { OtpService } from '../iam/services/otp.service.js';
@@ -17,6 +18,7 @@ import { IamModule } from '../iam/iam.module.js';
   providers: [
     UniversityService,
     CampusEmailSyncService,
+    AcademicSyncProfileService,
     PrismaService,
     PasswordService,
     OtpService,
@@ -24,6 +26,6 @@ import { IamModule } from '../iam/iam.module.js';
     JwtAuthGuard,
     RolesGuard,
   ],
-  exports: [UniversityService, CampusEmailSyncService],
+  exports: [UniversityService, CampusEmailSyncService, AcademicSyncProfileService],
 })
 export class UniversityModule {}
