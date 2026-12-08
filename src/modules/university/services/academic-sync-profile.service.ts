@@ -7,6 +7,10 @@ import {
 import * as crypto from 'crypto';
 import { PrismaService } from '../../../prisma.service.js';
 import {
+  cleanAcademicMessageText,
+  computeIiitSubjectCredits,
+} from '../utils/academic-text.utils.js';
+import {
   CreateLostFoundDto,
   CreateSubjectDto,
   SubmitStudentVerificationDto,
@@ -67,6 +71,12 @@ function sanitizeUrl(raw?: string | null): string | null | undefined {
   if (!trimmed) return null;
   if (trimmed.startsWith('/api/')) return trimmed;
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (
+    /^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(trimmed) &&
+    trimmed.length <= 450_000
+  ) {
+    return trimmed;
+  }
   throw new BadRequestException(
     `Invalid URL "${trimmed.slice(0, 60)}". Only http://, https://, or internal /api/ URLs are allowed.`,
   );
@@ -790,7 +800,10 @@ export class AcademicSyncProfileService {
         }
       }
 
-      const fullContext = `${subject}\n${snippet}\n${bodyText.slice(0, 2500)}`;
+      const cleanSubject = cleanAcademicMessageText(subject) || subject;
+      const cleanSnippet = cleanAcademicMessageText(snippet);
+      const cleanBodyText = cleanAcademicMessageText(bodyText);
+      const fullContext = `${cleanSubject}\n${cleanSnippet}\n${cleanBodyText.slice(0, 2500)}`;
       const msgDate = new Date(msgTimeMs);
       const inferredDate = extractDateStringFromText(fullContext, msgDate);
       const inferredSubject = guessSubjectFromText(fullContext);
@@ -833,7 +846,7 @@ export class AcademicSyncProfileService {
             await (this.prisma as any).exam.create({
               data: {
                 universityId: input.universityId,
-                title: subject.slice(0, 145),
+                title: cleanSubject.slice(0, 145),
                 subject: inferredSubject,
                 type: /\b(lab|practical|viva)\b/i.test(fullContext) ? 'Practical' : 'Theory',
                 dateStr: inferredDate,
@@ -842,7 +855,7 @@ export class AcademicSyncProfileService {
                 room:
                   fullContext.match(/\b(Room\s*\d+|Hall\s*[A-Z0-9-]+|Auditorium|Block\s*[A-Z])\b/i)?.[1] ||
                   'As per Datesheet',
-                syllabus: (snippet || bodyText).slice(0, 400),
+                syllabus: (cleanSnippet || cleanBodyText).slice(0, 400),
                 attachmentName: primaryAtt?.name || null,
                 attachmentUrl: primaryAtt?.url || null,
                 source: 'gmail',
@@ -889,13 +902,13 @@ export class AcademicSyncProfileService {
               data: {
                 universityId: input.universityId,
                 authorId: input.userId,
-                title: subject.slice(0, 175),
+                title: cleanSubject.slice(0, 175),
                 subject: inferredSubject,
                 dueDate: inferredDate,
                 priority: /\b(urgent|tomorrow|final|mandatory)\b/i.test(fullContext)
                   ? 'High'
                   : 'Medium',
-                description: (bodyText || snippet).slice(0, 1500),
+                description: (cleanBodyText || cleanSnippet).slice(0, 1500),
                 faculty: sender.slice(0, 95),
                 attachments: savedAttachments.map((a) => a.name),
                 attachmentUrl: primaryAtt?.url || null,
@@ -950,7 +963,7 @@ export class AcademicSyncProfileService {
               authorId: input.userId,
               authorName: sender.slice(0, 100),
               sender: sender.slice(0, 120),
-              title: subject.slice(0, 180),
+              title: cleanSubject.slice(0, 180),
               category: isExam
                 ? 'Examination'
                 : isTimetable
@@ -960,7 +973,7 @@ export class AcademicSyncProfileService {
                     : isAssignment
                       ? 'Academic'
                       : 'Circular',
-              summary: (bodyText || snippet || `Sent by ${sender}`).slice(0, 2000),
+              summary: (cleanBodyText || cleanSnippet || `Sent by ${sender}`).slice(0, 2000),
               attachmentName: primaryAtt?.name || null,
               attachmentUrl: primaryAtt?.url || null,
               attachmentsJson: savedAttachments,
@@ -1383,7 +1396,12 @@ export class AcademicSyncProfileService {
     // If SubjectCatalog is empty for this branch/sem, auto-derive dynamically from saved Timetable (never hardcoded!)
     if (catalog.length === 0) {
       const timetable = await (this.prisma as any).timetable.findFirst({
-        where: { universityId, branch: cleanBranch, semester: semNum },
+        where: {
+          universityId,
+          semester: semNum,
+          OR: [{ branch: cleanBranch }, { branch: { startsWith: `${cleanBranch}::` } }],
+        },
+        orderBy: { updatedAt: 'desc' },
       });
       const schedule = Array.isArray(timetable?.schedule) ? timetable.schedule : [];
       const derivedMap = new Map<
@@ -1433,11 +1451,20 @@ export class AcademicSyncProfileService {
               faculty: item.faculty || null,
               room: item.room || null,
               weeklyHours: item.weeklyHours,
-              credits: item.weeklyHours >= 3 ? 4 : 2,
+              credits: computeIiitSubjectCredits(
+                item.name,
+                item.code,
+                item.weeklyHours,
+              ),
               source: 'timetable',
             },
             update: {
               weeklyHours: item.weeklyHours,
+              credits: computeIiitSubjectCredits(
+                item.name,
+                item.code,
+                item.weeklyHours,
+              ),
               ...(item.faculty ? { faculty: item.faculty } : {}),
             },
           });
@@ -1471,6 +1498,14 @@ export class AcademicSyncProfileService {
 
       return {
         ...sub,
+        credits:
+          sub.source === 'manual' && typeof sub.credits === 'number'
+            ? sub.credits
+            : computeIiitSubjectCredits(
+                sub.name,
+                sub.code,
+                Number(sub.weeklyHours || 4),
+              ),
         assignmentsCount: assignments.filter((a: any) => match(a.subject)).length,
         notesCount: notes.filter((n: any) => match(n.subject)).length,
         attendancePct: matchedAtt ? matchedAtt.attendancePct : null,
@@ -1959,13 +1994,24 @@ export class AcademicSyncProfileService {
       },
     });
 
-    // Keep core User identity aligned when fullName or avatarUrl updates
-    if (dto.fullName || dto.avatarUrl) {
+    // Keep core User identity aligned when fullName, avatarUrl, branch, or semester updates
+    if (
+      dto.fullName !== undefined ||
+      dto.avatarUrl !== undefined ||
+      dto.branch !== undefined ||
+      dto.semester !== undefined
+    ) {
       await this.prisma.user.update({
         where: { id: userId },
         data: {
-          ...(dto.fullName ? { fullName: dto.fullName.trim() } : {}),
+          ...(dto.fullName !== undefined && dto.fullName.trim()
+            ? { fullName: dto.fullName.trim() }
+            : {}),
           ...(dto.avatarUrl !== undefined ? { avatarUrl: sanitizeUrl(dto.avatarUrl) } : {}),
+          ...(dto.branch !== undefined && dto.branch.trim()
+            ? { branch: dto.branch.trim() }
+            : {}),
+          ...(dto.semester !== undefined ? { semester: dto.semester } : {}),
         },
       });
     }

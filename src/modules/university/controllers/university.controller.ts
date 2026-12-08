@@ -20,6 +20,11 @@ import { Throttle } from '@nestjs/throttler';
 import { UniversityService } from '../services/university.service.js';
 import { CampusEmailSyncService } from '../services/campus-email-sync.service.js';
 import { AcademicSyncProfileService } from '../services/academic-sync-profile.service.js';
+import { GEMINI_SAFE_MODEL_CASCADE } from '../../ai/utils/ai-time-gateway.util.js';
+import {
+  computeIiitSubjectCredits,
+  sanitizeTimetableDays,
+} from '../utils/academic-text.utils.js';
 import { JwtAuthGuard } from '../../iam/guards/jwt-auth.guard.js';
 import { CurrentUser } from '../../iam/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../../iam/guards/jwt-auth.guard.js';
@@ -696,6 +701,7 @@ export class UniversityController {
     @CurrentUser() user: AuthenticatedUser,
     @Query('branch') branch?: string,
     @Query('semester') semester?: string,
+    @Query('batch') batch?: string,
   ) {
     if (!user?.universityId) {
       throw new BadRequestException('Institutional university workspace required.');
@@ -708,6 +714,7 @@ export class UniversityController {
       selectedBranch,
       selectedSem,
       user.universityId,
+      batch,
     );
 
     return timetable || { schedule: [], roomNo: '', effectiveDate: '' };
@@ -722,6 +729,7 @@ export class UniversityController {
     dto: {
       branch: string;
       semester: number;
+      batch?: string;
       schedule: any[];
       roomNo?: string;
       effectiveDate?: string;
@@ -736,6 +744,7 @@ export class UniversityController {
     const saved = await this.universityService.saveTimetable({
       branch: dto.branch || 'CSE',
       semester: Number(dto.semester) || 1,
+      batch: dto.batch,
       schedule: dto.schedule,
       roomNo: dto.roomNo,
       effectiveDate: dto.effectiveDate,
@@ -749,6 +758,7 @@ export class UniversityController {
         .emit('timetable:updated', {
           branch: dto.branch || 'CSE',
           semester: Number(dto.semester) || 1,
+          batch: dto.batch || 'All',
           universityId: targetUniversityId,
         });
     }
@@ -756,11 +766,11 @@ export class UniversityController {
     return { success: true, data: saved };
   }
 
-  // Dynamic AI Timetable Parser configured for Gemini 3.5 Flash-Lite
+  // Dynamic AI Timetable Parser with multi-model Gemini cascade & IIIT credit normalization
   @Post('timetable/parse-document')
   @UseGuards(JwtAuthGuard)
   async parseTimetableDocument(
-    @Body() body: { fileBase64: string; mimeType: string; branch?: string; semester?: number },
+    @Body() body: { fileBase64: string; mimeType: string; branch?: string; semester?: number; batch?: string },
   ) {
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
 
@@ -770,19 +780,22 @@ export class UniversityController {
 
     const branch = body.branch || 'CSE';
     const semester = body.semester || 1;
+    const batchLabel = body.batch && body.batch !== 'All' ? ` (${body.batch})` : '';
 
     const prompt = `You are an academic schedule extractor. Analyze this uploaded timetable document.
-Target: B.Tech Semester ${semester} - ${branch} (Room 138).
-1. Match slot letters in the timetable grid (Slot A, Slot Z, Slot B, Slot L, Slot F, Slot P, Slot E, ILC, Music, Yoga) with the legend table at the bottom of the page.
-2. Resolve each slot into its full Subject name and Faculty name (e.g. Slot Z is Calculas by Dr. P P Paltani, Slot B is Programming with C by Dr. Ruhul, Slot L is Digital Electronics using Verilog by Dr. Manoj, Slot F is Internet of Things by Dr. Abhishek).
-3. Include Monday through Friday.
-4. Derive unique subjects with code, faculty, and classesPerWeek.
+Target: B.Tech Semester ${semester} - ${branch}${batchLabel}.
+1. Match slot letters in the timetable grid (Slot A, Slot Z, Slot B, Slot L, Slot F, Slot P, Slot E, ILC, Music, Yoga, etc.) with the legend table at the bottom of the page.
+2. If the document specifies batch splits (e.g. Batch A / Batch B / Lab B1 / Lab B2), extract the classes belonging to ${body.batch && body.batch !== 'All' ? body.batch : 'the primary active section'} and EXCLUDE Lunch / Recess / Break periods from slots.
+3. Resolve each slot into its full Subject name, Course Code, Room, and Faculty name.
+4. Include Monday through Friday (up to 8 teaching periods/day, 9 AM to 6 PM).
+5. Derive unique subjects with code, faculty, classesPerWeek, and realistic IIIT credits (total ~22 credits/semester: core math/CS = 4, ECE/Verilog = 3, labs/IoT/workshop/ILC = 2, entrepreneurship = 1, Music/Yoga = 0).
 
 Return ONLY a strict raw JSON object with this exact structure (no markdown fences, no backticks, no comments):
 {
   "institution": "Dr. Shyama Prasad Mukherjee IIIT Naya Raipur",
   "roomNo": "Room 138",
   "effectiveDate": "24/08/2026",
+  "batch": "${body.batch || 'All'}",
   "timetable": [
     {
       "day": "Monday",
@@ -845,17 +858,9 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
       },
     };
 
-    // Models supported by your active Google AI key
-    const verifiedModels = [
-      'gemini-3.5-flash-lite',
-      'gemini-flash-lite-latest',
-      'gemini-1.5-flash-lite',
-      'gemini-3.5-flash',
-    ];
-
     let lastError = 'Unable to parse timetable with Google AI.';
 
-    for (const model of verifiedModels) {
+    for (const model of GEMINI_SAFE_MODEL_CASCADE) {
       try {
         const response = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
@@ -871,8 +876,8 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
 
         const json = await response.json();
 
-        if (json.error) {
-          lastError = `Google (${model}): ${json.error.message || json.error.status}`;
+        if (!response.ok || json.error) {
+          lastError = `Google (${model}): ${json.error?.message || json.error?.status || response.statusText}`;
           continue;
         }
 
@@ -885,9 +890,24 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
             .trim();
 
           const parsed = JSON.parse(cleanJson);
+          if (Array.isArray(parsed?.timetable)) {
+            parsed.timetable = sanitizeTimetableDays(parsed.timetable);
+          }
+          if (Array.isArray(parsed?.subjects)) {
+            parsed.subjects = parsed.subjects.map((sub: any, idx: number) => ({
+              ...sub,
+              id: sub?.id || `sub-${idx + 1}`,
+              credits: computeIiitSubjectCredits(
+                String(sub?.name || ''),
+                String(sub?.code || ''),
+                Number(sub?.classesPerWeek || 4),
+              ),
+            }));
+          }
           return {
             success: true,
             data: parsed,
+            modelUsed: model,
           };
         }
       } catch (err: unknown) {
@@ -895,7 +915,13 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
       }
     }
 
-    return { success: false, error: lastError };
+    return {
+      success: false,
+      error:
+        lastError.toLowerCase().includes('quota') || lastError.includes('429')
+          ? 'Google AI Vision quota is temporarily busy. Please select a verified institution preset or retry in 30 seconds.'
+          : lastError,
+    };
   }
 
   // 11. Faculty Directory & Lost & Found Resources
@@ -952,14 +978,7 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
       },
     };
 
-    const models = [
-      'gemini-3.5-flash-lite',
-      'gemini-flash-lite-latest',
-      'gemini-1.5-flash-lite',
-      'gemini-3.5-flash',
-    ];
-
-    for (const model of models) {
+    for (const model of GEMINI_SAFE_MODEL_CASCADE) {
       try {
         const response = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,

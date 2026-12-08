@@ -25,7 +25,7 @@ import { CacheModule } from './common/cache/cache.module.js';
     SentryModule.forRoot(),
     ThrottlerModule.forRoot([{
       ttl: 60000, // 1 minute window
-      limit: 180, // resilient global ceiling per IP across dashboard/chat/mobile bursts
+      limit: 500, // resilient global ceiling per IP across dashboard/chat/mobile bursts
     }]),
     MongoModule,
     CacheModule,

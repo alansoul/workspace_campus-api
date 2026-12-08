@@ -30,7 +30,10 @@ export class JwtAuthGuard implements CanActivate {
     // Enterprise Dual Extraction: Cookie first (web browser), Authorization header fallback (API/mobile),
     // plus signed query token specifically when opening protected chat media URLs in a browser tab.
     const rawQueryToken =
-      request.path?.startsWith('/api/chat/files/') && typeof request.query?.token === 'string'
+      (request.path?.startsWith('/api/chat/files/') ||
+        request.path?.startsWith('/api/universities/drive/files/') ||
+        request.path?.startsWith('/api/university/drive/files/')) &&
+      typeof request.query?.token === 'string'
         ? request.query.token
         : null;
     const token =
