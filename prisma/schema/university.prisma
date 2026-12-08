@@ -186,20 +186,44 @@ model EventInterest {
 
 // Stores OAuth tokens per user in PostgreSQL (Fixes the blue "+ Connect" reset on reload)
 model UniversityIntegration {
-  id           String    @id @default(uuid())
-  userId       String
-  universityId String    @default("iiitnr")
-  provider     String    @default("google_gmail")
-  email        String?
-  accessToken  String    @db.Text
-  refreshToken String?   @db.Text
-  expiresAt    DateTime?
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
+  id            String    @id @default(uuid())
+  userId        String
+  universityId  String    @default("iiitnr")
+  provider      String    @default("google_gmail")
+  email         String?
+  accountHandle String?
+  accessToken   String    @db.Text
+  refreshToken  String?   @db.Text
+  metadataJson  String?   @db.Text
+  expiresAt     DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
 
   @@unique([userId, provider])
   @@index([userId])
   @@schema("university")
+}
+
+model SyncedExternalEvent {
+  id          String    @id @default(uuid())
+  userId      String
+  source      String    @default("gmail") @db.VarChar(32) // gmail | google_calendar | github
+  externalId  String    @db.VarChar(200)
+  title       String    @db.VarChar(240)
+  description String?   @db.Text
+  venue       String?   @db.VarChar(200)
+  organizer   String?   @db.VarChar(160)
+  sourceUrl   String?   @db.Text
+  startsAt    DateTime
+  endsAt      DateTime?
+  isUnread    Boolean   @default(false)
+  syncedAt    DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([userId, source, externalId])
+  @@index([userId, startsAt])
+  @@schema("university")
+  @@map("synced_external_events")
 }
 
 // Private student tasks (Strictly individual per user)

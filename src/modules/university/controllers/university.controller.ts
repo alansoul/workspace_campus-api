@@ -81,13 +81,41 @@ function getGoogleGmailCredentials() {
     clean(process.env.GOOGLE_CLIENT_SECRET) ||
     '';
 
+  const defaultBackend =
+    clean(process.env.BACKEND_URL) ||
+    (process.env.NODE_ENV === 'production'
+      ? 'https://workspace-campus-api.onrender.com'
+      : 'http://localhost:4000');
+
   const redirectUri =
     clean(process.env.GOOGLE_GMAIL_REDIRECT_URI) ||
     clean(process.env.GOOGLE_REDIRECT_URI) ||
-    clean(process.env.GOOGLE_CALLBACK_URL) ||
-    'http://localhost:4000/api/universities/auth/google-gmail/callback';
+    `${defaultBackend.replace(/\/+$/, '')}/api/universities/auth/google-gmail/callback`;
 
   return { clientId, clientSecret, redirectUri };
+}
+
+function encodeGmailOAuthState(userId: string, returnTo?: string): string {
+  const target = (returnTo || 'academics').trim().toLowerCase();
+  if (target === 'academics' || !target) return userId;
+  return Buffer.from(JSON.stringify({ u: userId, r: target }), 'utf8').toString('base64url');
+}
+
+function decodeGmailOAuthState(rawState?: string): { userId: string; returnTo: string } {
+  const state = (rawState || '').trim();
+  if (!state) return { userId: '', returnTo: 'academics' };
+  try {
+    const decoded = Buffer.from(state, 'base64url').toString('utf8');
+    if (decoded.startsWith('{')) {
+      const parsed = JSON.parse(decoded) as { u?: string; r?: string };
+      if (parsed?.u) {
+        return { userId: parsed.u, returnTo: parsed.r || 'academics' };
+      }
+    }
+  } catch {
+    // Plain userId state from legacy callers
+  }
+  return { userId: state, returnTo: 'academics' };
 }
 
 async function refreshGoogleAccessToken(refreshToken: string): Promise<string | null> {
@@ -133,10 +161,13 @@ export class UniversityController {
     };
   }
 
-  // 2. Generate Google OAuth URL (Dynamic user state & hint)
+  // 2. Generate Google OAuth URL (Dynamic user state, return target & hint)
   @Get('auth/google-gmail/connect-url')
   @UseGuards(JwtAuthGuard)
-  getGmailConnectUrl(@CurrentUser() user: AuthenticatedUser) {
+  getGmailConnectUrl(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('returnTo') returnTo?: string,
+  ) {
     const { clientId, redirectUri } = getGoogleGmailCredentials();
 
     const scopes = encodeURIComponent(
@@ -147,22 +178,30 @@ export class UniversityController {
     );
 
     const loginHintParam = user.email ? `&login_hint=${encodeURIComponent(user.email)}` : '';
+    const encodedState = encodeURIComponent(encodeGmailOAuthState(user.sub, returnTo));
 
     const url = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(
       redirectUri,
-    )}&response_type=code&scope=${scopes}&access_type=offline&prompt=consent&state=${user.sub}${loginHintParam}`;
+    )}&response_type=code&scope=${scopes}&access_type=offline&prompt=consent&state=${encodedState}${loginHintParam}`;
 
     return { url };
+  }
+
+  @Delete('auth/google-gmail')
+  @UseGuards(JwtAuthGuard)
+  disconnectGmail(@CurrentUser() user: AuthenticatedUser) {
+    return this.universityService.disconnectGmail(user.sub);
   }
 
   // 3. Google OAuth Redirect Callback: Native Token Exchange & Database Persistence
   @Get('auth/google-gmail/callback')
   async handleGmailCallback(
     @Query('code') code: string,
-    @Query('state') stateUserId: string,
+    @Query('state') rawState: string,
     @Res() res: Response,
   ) {
     const { clientId, clientSecret, redirectUri } = getGoogleGmailCredentials();
+    const { userId: stateUserId, returnTo } = decodeGmailOAuthState(rawState);
 
     try {
       if (code && code !== 'mock_dev_code' && clientId && clientSecret) {
@@ -212,11 +251,28 @@ export class UniversityController {
       console.error('OAuth code exchange failed:', err);
     }
 
+    if (returnTo === 'mobile' || returnTo === 'desktop') {
+      return res
+        .status(200)
+        .type('html')
+        .send(
+          `<!doctype html><html><body style="font-family:system-ui,sans-serif;text-align:center;padding:48px;background:#0f172a;color:#fff">` +
+            `<h2>Gmail Connected to Northstar</h2>` +
+            `<p style="color:#cbd5e1">You can now close this browser tab and return to the Northstar app.</p>` +
+            `<p style="margin-top:20px"><a href="northstar://auth/callback?gmail_connected=true" style="display:inline-block;padding:12px 20px;background:#059669;color:#fff;border-radius:10px;text-decoration:none;font-weight:700">Return to Northstar App</a></p>` +
+            `</body></html>`,
+        );
+    }
+
     let frontendUrl = process.env.FRONTEND_URL || 'https://workspace-campus-web.vercel.app';
     if (!frontendUrl.startsWith('http://') && !frontendUrl.startsWith('https://')) {
       frontendUrl = `https://${frontendUrl}`;
     }
     frontendUrl = frontendUrl.replace(/\/+$/, '');
+
+    if (returnTo === 'chat' || returnTo === 'events') {
+      return res.redirect(`${frontendUrl}/chat?section=events&gmail_connected=true`);
+    }
 
     return res.redirect(`${frontendUrl}/academics?gmail_connected=true`);
   }
@@ -329,7 +385,7 @@ export class UniversityController {
         let actionType: 'NOTICE' | 'TASK' | 'EVENT' | 'TIMETABLE_UPDATE' = 'NOTICE';
         if (/(due|assignment|homework|submit|submission|lab record|problem sheet)/i.test(subject + snippet)) {
           actionType = 'TASK';
-        } else if (/(celebration|garba|hackathon|hack-a-sol|codevita|interview|fest|league|orientation|sports)/i.test(subject + snippet)) {
+        } else if (/(celebration|garba|hackathon|hack-a-sol|codevita|interview|fest|league|orientation|sports|webinar|workshop|meetup|seminar|calendar|invitation|rsvp|event)/i.test(subject + snippet)) {
           actionType = 'EVENT';
         } else if (/(timetable|schedule|rescheduled|venue|room no|timing change)/i.test(subject + snippet)) {
           actionType = 'TIMETABLE_UPDATE';
@@ -348,14 +404,32 @@ export class UniversityController {
           isUnread: detailData.labelIds?.includes('UNREAD') ?? false,
           extractedData: {
             dueDate: /(tomorrow|due)/i.test(subject) ? 'Due soon' : undefined,
-            venue: /(auditorium|hall|lab|room)/i.test(snippet) ? 'Campus' : undefined,
+            venue: /(auditorium|hall|lab|room|meet\.google\.com|zoom\.us)/i.test(snippet)
+              ? 'Campus / Online'
+              : undefined,
           },
         });
       }
 
+      const eventUpdates = updates.filter((u) => u.actionType === 'EVENT');
+      const syncedEventsCount = await this.universityService.saveSyncedGmailEvents(
+        user.sub,
+        eventUpdates.map((u) => ({
+          externalId: u.id,
+          title: u.title,
+          description: u.summary,
+          venue: u.extractedData?.venue,
+          organizer: u.sender,
+          sourceUrl: `https://mail.google.com/mail/u/0/#inbox/${u.id.replace(/^gmail-/, '')}`,
+          startsAt: new Date(u.receivedAt),
+          isUnread: u.isUnread,
+        })),
+      );
+
       return {
         success: true,
         scannedCount: messages.length,
+        syncedEventsCount,
         unreadCount: updates.filter((u) => u.isUnread).length,
         updates,
         extracted: updates,

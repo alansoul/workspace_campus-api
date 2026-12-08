@@ -18,7 +18,7 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import multer from 'multer';
 import { basename, extname, resolve, sep } from 'path';
-import { existsSync, mkdirSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync } from 'fs';
 import type { Response } from 'express';
 import { Throttle } from '@nestjs/throttler';
 import { AccessToken } from 'livekit-server-sdk';
@@ -290,6 +290,22 @@ export class ChatController {
       };
     }
 
+    // Persist file bytes in PostgreSQL so files remain downloadable across ephemeral container restarts.
+    let persistedInDb = false;
+    try {
+      const fileBytes = readFileSync(file.path);
+      persistedInDb = await this.chatService.saveStoredChatFile({
+        fileName: file.filename,
+        originalName: file.originalname,
+        mimeType: file.mimetype,
+        sizeBytes: file.size,
+        data: fileBytes,
+        uploadedById: user?.sub,
+      });
+    } catch {
+      persistedInDb = false;
+    }
+
     const backendUrl =
       process.env.BACKEND_URL ||
       (process.env.NODE_ENV === 'production'
@@ -301,7 +317,7 @@ export class ChatController {
       fileName: file.originalname,
       fileType,
       fileSize: file.size,
-      storageProvider: 'local',
+      storageProvider: persistedInDb ? 'postgres' : 'local',
     };
   }
 
@@ -325,13 +341,8 @@ export class ChatController {
       await this.chatService.assertFileAccess(safeName, user.sub);
     }
 
-    const filePath = resolve(uploadDir, safeName);
-    if (!filePath.startsWith(`${uploadDir}${sep}`) || !existsSync(filePath)) {
-      return res.status(404).send('File not found');
-    }
-
     const ext = extname(safeName).toLowerCase();
-    const isSafeInline = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic', '.heif', '.pdf', '.mp4', '.webm', '.m4a', '.mp3', '.wav', '.ogg'].includes(ext);
+    const isSafeInline = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic', '.heif', '.pdf', '.mp4', '.webm', '.m4a', '.mp3', '.wav', '.ogg', '.txt'].includes(ext);
 
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Security-Policy', 'sandbox');
@@ -340,6 +351,33 @@ export class ChatController {
     if (!isSafeInline) {
       res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
     }
-    return res.sendFile(filePath);
+
+    const filePath = resolve(uploadDir, safeName);
+    if (filePath.startsWith(`${uploadDir}${sep}`) && existsSync(filePath)) {
+      return res.sendFile(filePath);
+    }
+
+    const stored = await this.chatService.getStoredChatFile(safeName);
+    if (stored?.data) {
+      const mimeType = stored.mimeType || 'application/octet-stream';
+      res.setHeader('Content-Type', mimeType);
+      if (isSafeInline && stored.originalName) {
+        res.setHeader(
+          'Content-Disposition',
+          `inline; filename="${basename(stored.originalName).replace(/["\r\n]/g, '')}"`,
+        );
+      } else if (stored.originalName) {
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${basename(stored.originalName).replace(/["\r\n]/g, '')}"`,
+        );
+      }
+      return res.send(Buffer.from(stored.data));
+    }
+
+    return res.status(404).json({
+      error: 'FILE_NOT_FOUND',
+      message: 'This uploaded file is no longer available on the server. Please re-upload and resend it.',
+    });
   }
 }

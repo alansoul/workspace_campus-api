@@ -780,6 +780,49 @@ export class CreateCircleStatusDto {
   privacy?: (typeof STATUS_PRIVACY_OPTIONS)[number];
 }
 
+export class UpdateCircleStatusDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  textContent?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(24)
+  bgColor?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(STATUS_PRIVACY_OPTIONS)
+  privacy?: (typeof STATUS_PRIVACY_OPTIONS)[number];
+}
+
+export class EditCircleMessageDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(8000)
+  content!: string;
+}
+
+export class FilesQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  channelId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  fileType?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit?: number;
+}
+
 export const CHAT_THEME_IDS = ['default', 'midnight', 'emerald', 'indigo', 'sunset'] as const;
 export const EVENT_RSVP_RESPONSES = ['GOING', 'MAYBE', 'DECLINED'] as const;
 

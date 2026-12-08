@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   Param,
+  Patch,
   Post,
   UseGuards,
 } from '@nestjs/common';
@@ -11,7 +12,10 @@ import { CurrentUser } from '../iam/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../iam/guards/jwt-auth.guard.js';
 import { JwtAuthGuard } from '../iam/guards/jwt-auth.guard.js';
 import { CircleStatusService } from './circle-status.service.js';
-import { CreateCircleStatusDto } from './dto/circle.dto.js';
+import {
+  CreateCircleStatusDto,
+  UpdateCircleStatusDto,
+} from './dto/circle.dto.js';
 
 @Controller('circle/status')
 @UseGuards(JwtAuthGuard)
@@ -29,6 +33,15 @@ export class CircleStatusController {
     @Body() body: CreateCircleStatusDto,
   ) {
     return this.statusService.createStatus(user.sub, body);
+  }
+
+  @Patch(':statusId')
+  updateStatus(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('statusId') statusId: string,
+    @Body() body: UpdateCircleStatusDto,
+  ) {
+    return this.statusService.updateStatus(user.sub, statusId, body);
   }
 
   @Post(':statusId/view')

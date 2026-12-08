@@ -27,12 +27,18 @@ export class JwtAuthGuard implements CanActivate {
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest<Request>();
     
-    // Enterprise Dual Extraction: Cookie first (web browser), Authorization header fallback (API/mobile)
+    // Enterprise Dual Extraction: Cookie first (web browser), Authorization header fallback (API/mobile),
+    // plus signed query token specifically when opening protected chat media URLs in a browser tab.
+    const rawQueryToken =
+      request.path?.startsWith('/api/chat/files/') && typeof request.query?.token === 'string'
+        ? request.query.token
+        : null;
     const token =
       request.cookies?.token ||
       (request.headers.authorization?.startsWith('Bearer ')
         ? request.headers.authorization.split(' ')[1]
-        : null);
+        : null) ||
+      rawQueryToken;
 
     if (!token) {
       throw new UnauthorizedException('Authentication token required');

@@ -350,6 +350,92 @@ export class UniversityService {
     });
   }
 
+  async disconnectGmail(userId: string) {
+    const repo = (this.prisma as any).universityIntegration;
+    if (repo?.deleteMany) {
+      await repo.deleteMany({
+        where: { userId, provider: 'google_gmail' },
+      });
+    }
+    return { disconnected: true };
+  }
+
+  async saveSyncedGmailEvents(
+    userId: string,
+    events: Array<{
+      externalId: string;
+      title: string;
+      description?: string;
+      venue?: string;
+      organizer?: string;
+      sourceUrl?: string;
+      startsAt: Date;
+      endsAt?: Date | null;
+      isUnread?: boolean;
+    }>,
+  ) {
+    const repo = (this.prisma as any).syncedExternalEvent;
+    if (!repo?.upsert || !userId || events.length === 0) return 0;
+
+    let count = 0;
+    for (const evt of events) {
+      try {
+        await repo.upsert({
+          where: {
+            userId_source_externalId: {
+              userId,
+              source: 'gmail',
+              externalId: evt.externalId.slice(0, 190),
+            },
+          },
+          create: {
+            userId,
+            source: 'gmail',
+            externalId: evt.externalId.slice(0, 190),
+            title: evt.title.slice(0, 235),
+            description: evt.description ?? null,
+            venue: evt.venue ? evt.venue.slice(0, 195) : null,
+            organizer: evt.organizer ? evt.organizer.slice(0, 155) : null,
+            sourceUrl: evt.sourceUrl ?? null,
+            startsAt: evt.startsAt,
+            endsAt: evt.endsAt ?? null,
+            isUnread: Boolean(evt.isUnread),
+            syncedAt: new Date(),
+          },
+          update: {
+            title: evt.title.slice(0, 235),
+            description: evt.description ?? null,
+            venue: evt.venue ? evt.venue.slice(0, 195) : null,
+            organizer: evt.organizer ? evt.organizer.slice(0, 155) : null,
+            sourceUrl: evt.sourceUrl ?? null,
+            startsAt: evt.startsAt,
+            endsAt: evt.endsAt ?? null,
+            isUnread: Boolean(evt.isUnread),
+            syncedAt: new Date(),
+          },
+        });
+        count += 1;
+      } catch {
+        // Ignore single row errors so batch sync keeps going
+      }
+    }
+    return count;
+  }
+
+  async getSyncedGmailEvents(userId: string) {
+    const repo = (this.prisma as any).syncedExternalEvent;
+    if (!repo?.findMany || !userId) return [];
+    try {
+      return await repo.findMany({
+        where: { userId },
+        orderBy: { startsAt: 'desc' },
+        take: 40,
+      });
+    } catch {
+      return [];
+    }
+  }
+
   // ==========================================
   // CAMPUS EVENTS (MULTI-USER & RSVP PERSISTENCE)
   // ==========================================

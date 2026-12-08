@@ -1,4 +1,4 @@
-import { Body, Controller, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, UseGuards } from '@nestjs/common';
 import { CurrentUser } from '../iam/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../iam/guards/jwt-auth.guard.js';
 import { JwtAuthGuard } from '../iam/guards/jwt-auth.guard.js';
@@ -92,6 +92,11 @@ export class CircleCommerceController {
     @Param('paymentId') paymentId: string,
   ) {
     return this.commerceService.cancelPaymentRequest(user.sub, paymentId);
+  }
+
+  @Get('events')
+  listEvents(@CurrentUser() user: AuthenticatedUser) {
+    return this.commerceService.listCircleEvents(user.sub);
   }
 
   @Post('channels/:channelId/events')

@@ -16,6 +16,7 @@ import { CircleModule } from './modules/circle/circle.module.js';
 import { AiModule } from './modules/ai/ai.module.js';
 import { CopilotModule } from './modules/copilot/copilot.module.js';
 import { AdminModule } from './modules/admin/admin.module.js';
+import { McpModule } from './modules/mcp/mcp.module.js';
 import { MongoModule } from './common/mongo/mongo.module.js';
 import { CacheModule } from './common/cache/cache.module.js';
 
@@ -37,6 +38,7 @@ import { CacheModule } from './common/cache/cache.module.js';
     AiModule,
     CopilotModule,
     AdminModule,
+    McpModule,
   ],
   controllers: [AppController, HealthController],
   providers: [

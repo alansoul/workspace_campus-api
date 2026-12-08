@@ -3,15 +3,50 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service.js';
-import { CreateCircleStatusDto } from './dto/circle.dto.js';
+import { ChatGateway } from '../chat/chat.gateway.js';
+import {
+  CreateCircleStatusDto,
+  UpdateCircleStatusDto,
+} from './dto/circle.dto.js';
 
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 
 @Injectable()
 export class CircleStatusService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly chatGateway?: ChatGateway,
+  ) {}
+
+  private async getContactUserIds(userId: string): Promise<Set<string>> {
+    const contactIds = new Set<string>();
+    const channelMemberRepo = (this.prisma as any).channelMember;
+    if (channelMemberRepo?.findMany) {
+      const myChannels = await channelMemberRepo.findMany({
+        where: { userId },
+        select: { channelId: true },
+        take: 150,
+      });
+      const channelIds = (myChannels || []).map((c: { channelId: string }) => c.channelId);
+      if (channelIds.length > 0) {
+        const peerMembers = await channelMemberRepo.findMany({
+          where: {
+            channelId: { in: channelIds },
+            userId: { not: userId },
+          },
+          select: { userId: true },
+          take: 500,
+        });
+        for (const p of peerMembers || []) {
+          if (p?.userId) contactIds.add(p.userId);
+        }
+      }
+    }
+    return contactIds;
+  }
 
   private isSafeMediaUrl(url?: string | null): boolean {
     if (!url) return false;
@@ -68,10 +103,18 @@ export class CircleStatusService {
       ),
     );
 
+    const hasContactsScoped = (activeStatuses || []).some(
+      (st: any) => st.userId !== userId && st.privacy === 'CONTACTS',
+    );
+    const contactSet = hasContactsScoped
+      ? await this.getContactUserIds(userId)
+      : new Set<string>();
+
     const visibleStatuses = (activeStatuses || []).filter((st: any) => {
       if (st.userId === userId) return true;
       if (blockedSet.has(st.userId)) return false;
       if (st.privacy === 'ONLY_ME') return false;
+      if (st.privacy === 'CONTACTS' && !contactSet.has(st.userId)) return false;
       return true;
     });
 
@@ -198,7 +241,7 @@ export class CircleStatusService {
         ? dto.bgColor.trim()
         : '#008069';
 
-    return statusRepo.create({
+    const created = await statusRepo.create({
       data: {
         userId,
         mediaType,
@@ -209,6 +252,45 @@ export class CircleStatusService {
         expiresAt: new Date(Date.now() + TWENTY_FOUR_HOURS_MS),
       },
     });
+    this.chatGateway?.server?.emit('circle:status:updated', { action: 'created', userId, statusId: created.id });
+    return created;
+  }
+
+  async updateStatus(
+    userId: string,
+    statusId: string,
+    dto: UpdateCircleStatusDto,
+  ) {
+    const statusRepo = (this.prisma as any).circleStatusUpdate;
+    const status = await statusRepo.findUnique({ where: { id: statusId } });
+    if (!status) {
+      throw new NotFoundException('Status update not found.');
+    }
+    if (status.userId !== userId) {
+      throw new ForbiddenException('You can only edit your own status updates.');
+    }
+
+    const updateData: Record<string, unknown> = {};
+    if (dto.textContent !== undefined) {
+      const nextText = dto.textContent.trim();
+      if ((status.mediaType ?? 'TEXT') === 'TEXT' && !nextText) {
+        throw new BadRequestException('Text status cannot be empty.');
+      }
+      updateData.textContent = nextText || null;
+    }
+    if (dto.bgColor && /^#[0-9a-fA-F]{6}$/.test(dto.bgColor.trim())) {
+      updateData.bgColor = dto.bgColor.trim();
+    }
+    if (dto.privacy) {
+      updateData.privacy = dto.privacy;
+    }
+
+    const updated = await statusRepo.update({
+      where: { id: statusId },
+      data: updateData,
+    });
+    this.chatGateway?.server?.emit('circle:status:updated', { action: 'updated', userId, statusId });
+    return updated;
   }
 
   async markStatusViewed(viewerId: string, statusId: string) {
@@ -218,8 +300,14 @@ export class CircleStatusService {
     if (!status) {
       throw new NotFoundException('Status update not found.');
     }
+    if (status.expiresAt && new Date(status.expiresAt).getTime() <= Date.now()) {
+      throw new NotFoundException('This status update has expired.');
+    }
     if (status.userId === viewerId) {
       return { viewed: true, statusId };
+    }
+    if (status.privacy === 'ONLY_ME') {
+      throw new ForbiddenException('You do not have permission to view this status.');
     }
     if (viewRepo?.upsert) {
       await viewRepo.upsert({
@@ -241,6 +329,7 @@ export class CircleStatusService {
       throw new ForbiddenException('You can only delete your own status updates.');
     }
     await statusRepo.delete({ where: { id: statusId } });
+    this.chatGateway?.server?.emit('circle:status:updated', { action: 'deleted', userId, statusId });
     return { deleted: true, statusId };
   }
 
