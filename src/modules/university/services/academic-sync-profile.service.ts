@@ -2042,17 +2042,41 @@ export class AcademicSyncProfileService {
       }
 
       const safeName = decodeURIComponent(url.split('/').pop()?.split('?')[0] || '');
-      if (!safeName) continue;
-      const stored = await (this.prisma as any).storedChatFile.findUnique({
-        where: { fileName: safeName },
-      });
-      if (stored?.data && Buffer.byteLength(stored.data) <= 5 * 1024 * 1024) {
-        parts.push({
-          inlineData: {
-            mimeType: stored.mimeType || 'image/jpeg',
-            data: Buffer.from(stored.data).toString('base64'),
-          },
+      let loadedFromDb = false;
+      if (safeName) {
+        const stored = await (this.prisma as any).storedChatFile.findUnique({
+          where: { fileName: safeName },
         });
+        if (stored?.data && Buffer.byteLength(stored.data) <= 5 * 1024 * 1024) {
+          parts.push({
+            inlineData: {
+              mimeType: stored.mimeType || 'image/jpeg',
+              data: Buffer.from(stored.data).toString('base64'),
+            },
+          });
+          loadedFromDb = true;
+        }
+      }
+
+      if (!loadedFromDb && (url.startsWith('https://') || url.startsWith('http://'))) {
+        try {
+          const remoteRes = await fetch(url, { signal: AbortSignal.timeout(4500) });
+          if (remoteRes.ok) {
+            const buf = Buffer.from(await remoteRes.arrayBuffer());
+            if (buf.length > 0 && buf.length <= 5 * 1024 * 1024) {
+              const mime =
+                remoteRes.headers.get('content-type')?.split(';')[0]?.trim() ||
+                'image/jpeg';
+              if (mime.startsWith('image/') || mime === 'application/pdf') {
+                parts.push({
+                  inlineData: { mimeType: mime, data: buf.toString('base64') },
+                });
+              }
+            }
+          }
+        } catch {
+          // Non-fatal fallback: Admin Console can still inspect the uploaded card URL
+        }
       }
     }
 
@@ -2067,7 +2091,7 @@ Return ONLY raw JSON (no markdown):
   "validThrough": "printed expiry/valid date or empty string",
   "confidence": "HIGH" | "MEDIUM" | "LOW"
 }`;
-      for (const model of GEMINI_SAFE_MODEL_CASCADE) {
+      for (const model of GEMINI_SAFE_MODEL_CASCADE.slice(0, 2)) {
         try {
           const res = await fetch(
             `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
@@ -2077,7 +2101,7 @@ Return ONLY raw JSON (no markdown):
                 'Content-Type': 'application/json',
                 'x-goog-api-key': apiKey,
               },
-              signal: AbortSignal.timeout(8000),
+              signal: AbortSignal.timeout(6000),
               body: JSON.stringify({
                 contents: [{ parts: [{ text: prompt }, ...parts] }],
                 generationConfig: { responseMimeType: 'application/json' },
