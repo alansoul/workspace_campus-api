@@ -43,4 +43,35 @@ describe('CloudStorageService Cloudinary proxy fallback', () => {
     expect(asset!.contentType).toBe('application/pdf');
     expect(asset!.bytes.toString('utf8')).toContain('%PDF-1.4');
   });
+
+  it('retries signed Cloudinary REST download without extension when raw public_id omits extension', async () => {
+    const service = new CloudStorageService();
+    const pdfBytes = Buffer.from('%PDF-1.7 stripped-ext', 'utf8');
+
+    const fetchMock = vi.spyOn(global, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.startsWith('https://res.cloudinary.com/')) {
+        return { ok: false, status: 404 } as any;
+      }
+      if (url.includes('public_id=northstar%2Fmigrated%2Fbt4vey4rhg.pdf')) {
+        return { ok: false, status: 404 } as any;
+      }
+      expect(url).toContain('public_id=northstar%2Fmigrated%2Fbt4vey4rhg');
+      expect(url).toContain('format=pdf');
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/pdf' }),
+        arrayBuffer: async () =>
+          pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength),
+      } as any;
+    });
+
+    const asset = await service.fetchCloudinaryBytes(
+      'https://res.cloudinary.com/demo-cloud/raw/upload/v1796827977/northstar/migrated/bt4vey4rhg.pdf',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(asset).not.toBeNull();
+    expect(asset!.bytes.toString('utf8')).toContain('stripped-ext');
+  });
 });
