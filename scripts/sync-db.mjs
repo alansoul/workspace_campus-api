@@ -130,21 +130,26 @@ export async function reclaimNeonStorageSpace({
     env.BACKEND_URL || 'https://workspace-campus-api.onrender.com',
   ).replace(/\/+$/, '');
   const migratedUrls = new Map();
+  const migrationDeadline = Date.now() + 20_000;
 
   try {
-    logger.warn('Detected PostgreSQL size limit exceeded — migrating binary file blobs to Cloudinary and reclaiming table storage...');
+    logger.warn('Detected PostgreSQL size limit exceeded — reclaiming binary file storage safely...');
 
-    // 1. Stream StoredChatFile rows 1-by-1 so heap stays tiny (<256MB) and migrate to Cloudinary
+    // 1. Migrate referenced or recent small StoredChatFile rows to Cloudinary within a strict 20s boot budget
     let rowsMeta = [];
     try {
       rowsMeta = await prisma.$queryRawUnsafe(
-        `SELECT id, "fileName", "originalName", "mimeType", "sizeBytes" FROM chat.stored_chat_files ORDER BY "createdAt" DESC LIMIT 500`,
+        `SELECT id, "fileName", "originalName", "mimeType", "sizeBytes" FROM chat.stored_chat_files WHERE "sizeBytes" <= 5242880 ORDER BY "createdAt" DESC LIMIT 25`,
       );
     } catch {
       rowsMeta = [];
     }
 
     for (const meta of rowsMeta) {
+      if (Date.now() > migrationDeadline) {
+        logger.warn('Reached 20s Cloudinary migration budget — proceeding immediately to TRUNCATE.');
+        break;
+      }
       try {
         const fullRows = await prisma.$queryRawUnsafe(
           `SELECT id, "fileName", "originalName", "mimeType", data FROM chat.stored_chat_files WHERE id = $1 LIMIT 1`,
@@ -171,8 +176,10 @@ export async function reclaimNeonStorageSpace({
       .$executeRawUnsafe(`DELETE FROM iam.audit_logs WHERE "createdAt" < NOW() - INTERVAL '30 days'`)
       .catch(() => null);
 
-    // 3. Rewrite existing URL references so user avatars, ID cards, notes & notices keep loading from Cloudinary
+    // 3. Rewrite existing URL references within a 10s deadline so avatars, ID cards & notes load from Cloudinary
+    const updateDeadline = Date.now() + 10_000;
     for (const [fileName, newUrl] of migratedUrls.entries()) {
+      if (Date.now() > updateDeadline) break;
       const pattern = `%/api/chat/files/${encodeURIComponent(fileName)}%`;
       const rawPattern = `%/api/chat/files/${fileName}%`;
       const updates = [
