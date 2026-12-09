@@ -9,6 +9,9 @@ import {
   markGeminiModelResult,
 } from '../../../src/modules/ai/utils/ai-time-gateway.util.js';
 import { AiService } from '../../../src/modules/ai/services/ai.service.js';
+import { ChatRequestDto, ValidateApiKeyDto } from '../../../src/modules/ai/dto/ai.dto.js';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 
 describe('Hugging Face primary model discovery, OCR & Gemini fallback', () => {
   const originalEnv = { ...process.env };
@@ -136,5 +139,47 @@ describe('Hugging Face primary model discovery, OCR & Gemini fallback', () => {
       markGeminiModelResult(testGemKey, model, false, 404);
     }
     expect(areAllGeminiDefaultsCooling(testGemKey)).toBe(true);
+  });
+
+  it('supports BYO OpenAI sk- keys in AiService.chat and validates >15000 char pageContext and >100 char API keys', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (url: string) => {
+        if (String(url).includes('api.openai.com/v1/chat/completions')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [{ message: { content: 'Verified BYO OpenAI reply.' } }],
+            }),
+          };
+        }
+        return { ok: false, status: 503 };
+      }),
+    );
+
+    const longKey = `sk-proj-${'x'.repeat(130)}`;
+    const dto = plainToInstance(ChatRequestDto, {
+      messages: [{ role: 'user', content: 'hello' }],
+      userApiKey: longKey,
+      pageContext: 'A'.repeat(20000),
+    });
+    const chatErrors = await validate(dto);
+    expect(chatErrors.length).toBe(0);
+
+    const keyDto = plainToInstance(ValidateApiKeyDto, { apiKey: longKey });
+    const keyErrors = await validate(keyDto);
+    expect(keyErrors.length).toBe(0);
+
+    const aiService = new AiService();
+    const reply = await aiService.chat(
+      [{ role: 'user', content: 'hello' }],
+      'gemini-2.5-flash',
+      'low',
+      'Flash',
+      longKey,
+      'Context block',
+    );
+    expect(reply).toBe('Verified BYO OpenAI reply.');
   });
 });
