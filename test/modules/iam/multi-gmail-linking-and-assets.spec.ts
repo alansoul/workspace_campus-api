@@ -40,7 +40,7 @@ describe('Multi-Gmail University Email Linking & Resilient Asset Uploads', () =>
     expect(prismaMock.storedChatFile.upsert).not.toHaveBeenCalled();
   });
 
-  it('falls back cleanly from Prisma StoredChatFile error to CloudStorage for PDFs', async () => {
+  it('uploads PDFs to CloudStorage first without bloating PostgreSQL, and falls back to disk if DB throws', async () => {
     const prismaMock = {
       storedChatFile: {
         upsert: vi
@@ -49,10 +49,13 @@ describe('Multi-Gmail University Email Linking & Resilient Asset Uploads', () =>
       },
     };
     const cloudStorageMock = {
-      uploadBuffer: vi.fn().mockResolvedValue({
-        provider: 'cloudinary',
-        url: 'https://res.cloudinary.com/demo/raw/upload/v1/northstar/resume.pdf',
-      }),
+      uploadBuffer: vi
+        .fn()
+        .mockResolvedValueOnce({
+          provider: 'cloudinary',
+          url: 'https://res.cloudinary.com/demo/raw/upload/v1/northstar/resume.pdf',
+        })
+        .mockResolvedValueOnce(null),
     };
 
     const service = new AcademicSyncProfileService(
@@ -61,16 +64,26 @@ describe('Multi-Gmail University Email Linking & Resilient Asset Uploads', () =>
     );
 
     const pdfBase64 = Buffer.from('%PDF-1.4\nhello world').toString('base64');
-    const result = await service.uploadUniversityAsset('user-rohan-1', {
+    const cloudResult = await service.uploadUniversityAsset('user-rohan-1', {
       fileName: 'resume.pdf',
       mimeType: 'application/pdf',
       kind: 'student_resume',
       base64Data: pdfBase64,
     });
 
-    expect(prismaMock.storedChatFile.upsert).toHaveBeenCalledTimes(1);
     expect(cloudStorageMock.uploadBuffer).toHaveBeenCalledTimes(1);
-    expect(result.fileUrl).toContain('/api/chat/proxy-file?url=');
+    expect(prismaMock.storedChatFile.upsert).not.toHaveBeenCalled();
+    expect(cloudResult.fileUrl).toContain('/api/chat/proxy-file?url=');
+
+    const fallbackResult = await service.uploadUniversityAsset('user-rohan-1', {
+      fileName: 'resume2.pdf',
+      mimeType: 'application/pdf',
+      kind: 'student_resume',
+      base64Data: pdfBase64,
+    });
+
+    expect(prismaMock.storedChatFile.upsert).toHaveBeenCalledTimes(1);
+    expect(fallbackResult.fileUrl).toContain('/api/chat/files/');
   });
 
   it('allows the rightful owner to link a second Gmail via campus inbox OTP and blocks invalid OTPs', async () => {

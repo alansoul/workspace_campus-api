@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   buildPrismaPushArgs,
   isRetryableDbError,
+  isStorageFullError,
   syncDatabaseSchema,
 } from '../../scripts/sync-db.mjs';
 
@@ -78,5 +79,37 @@ describe('Production Prisma schema sync runner', () => {
       }),
     ).rejects.toThrow('Database schema synchronization failed');
     expect(runPush).toHaveBeenCalledTimes(1);
+  });
+
+  it('reclaims Neon binary storage once and retries when project size limit is exceeded', async () => {
+    expect(
+      isStorageFullError(
+        'Error: ERROR: could not extend file because project size limit (1024 MB) has been exceeded',
+      ),
+    ).toBe(true);
+
+    const runPush = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: 1,
+        output: 'ERROR: could not extend file because project size limit (1024 MB) has been exceeded',
+      })
+      .mockResolvedValueOnce({ status: 0, output: 'The database is now in sync.' });
+
+    const reclaimSpace = vi.fn().mockResolvedValue({ reclaimed: true, migratedCount: 12 });
+
+    const res = await syncDatabaseSchema({
+      env: {},
+      maxAttempts: 5,
+      retryDelayMs: 50,
+      runPush,
+      reclaimSpace,
+      sleep: async () => {},
+      logger: { log: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    });
+
+    expect(res).toEqual({ skipped: false, attempts: 2 });
+    expect(reclaimSpace).toHaveBeenCalledTimes(1);
+    expect(runPush).toHaveBeenCalledTimes(2);
   });
 });

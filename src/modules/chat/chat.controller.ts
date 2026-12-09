@@ -271,22 +271,13 @@ export class ChatController {
       fileType = 'PDF';
     }
 
-    // Persist file bytes in PostgreSQL before any cloud upload removes the temp file
-    let persistedInDb = false;
-    try {
-      const fileBytes = readFileSync(file.path);
-      persistedInDb = await this.chatService.saveStoredChatFile({
-        fileName: file.filename,
-        originalName: file.originalname,
-        mimeType: file.mimetype || 'application/octet-stream',
-        sizeBytes: file.size || fileBytes.length,
-        data: fileBytes,
-        uploadedById: user?.sub,
-      });
-    } catch {
-      persistedInDb = false;
-    }
+    const backendUrl =
+      process.env.BACKEND_URL ||
+      (process.env.NODE_ENV === 'production'
+        ? 'https://workspace-campus-api.onrender.com'
+        : 'http://localhost:4000');
 
+    // Upload to persistent object storage (Cloudinary / R2) FIRST so binary blobs never bloat Neon PostgreSQL
     const cloudResult = this.cloudStorage
       ? await this.cloudStorage.uploadFile({
           localPath: file.path,
@@ -296,11 +287,14 @@ export class ChatController {
         })
       : null;
 
-    // Cloudinary free/default delivery can block raw PDFs with 401; serve PDFs & docs via our authenticated backend endpoint when DB-backed
     const isPdfOrDoc = fileType === 'PDF' || fileType === 'DOCUMENT';
-    if (cloudResult && !(isPdfOrDoc && persistedInDb)) {
+    if (cloudResult) {
+      const resolvedUrl =
+        isPdfOrDoc && cloudResult.provider === 'cloudinary'
+          ? `${backendUrl}/api/chat/proxy-file?url=${encodeURIComponent(cloudResult.url)}&name=${encodeURIComponent(file.originalname || file.filename)}`
+          : cloudResult.url;
       return {
-        fileUrl: cloudResult.url,
+        fileUrl: resolvedUrl,
         fileName: file.originalname,
         fileType,
         fileSize: file.size,
@@ -308,11 +302,23 @@ export class ChatController {
       };
     }
 
-    const backendUrl =
-      process.env.BACKEND_URL ||
-      (process.env.NODE_ENV === 'production'
-        ? 'https://workspace-campus-api.onrender.com'
-        : 'http://localhost:4000');
+    // Fallback when cloud storage is unavailable: persist small files in PostgreSQL (<= 2MB) or local disk
+    let persistedInDb = false;
+    try {
+      const fileBytes = readFileSync(file.path);
+      if (fileBytes.byteLength <= 2 * 1024 * 1024) {
+        persistedInDb = await this.chatService.saveStoredChatFile({
+          fileName: file.filename,
+          originalName: file.originalname,
+          mimeType: file.mimetype || 'application/octet-stream',
+          sizeBytes: file.size || fileBytes.length,
+          data: fileBytes,
+          uploadedById: user?.sub,
+        });
+      }
+    } catch {
+      persistedInDb = false;
+    }
 
     return {
       fileUrl: `${backendUrl}/api/chat/files/${file.filename}`,
