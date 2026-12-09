@@ -8,12 +8,78 @@ import {
   buildGeminiCandidateList,
   callGroqChatCompletion,
   callHuggingFaceChatCompletion,
+  fetchLiveWebSearchContext,
   getLiveCurrentDateContext,
+  shouldUseWebSearch,
 } from '../utils/ai-time-gateway.util.js';
 
 @Injectable()
 export class AiService {
   private readonly logger = new Logger(AiService.name);
+
+  async getCapabilities() {
+    const r2Configured = Boolean(
+      (process.env.R2_ENDPOINT || process.env.S3_ENDPOINT) &&
+        (process.env.R2_BUCKET || process.env.S3_BUCKET) &&
+        (process.env.R2_ACCESS_KEY_ID || process.env.S3_ACCESS_KEY_ID) &&
+        (process.env.R2_SECRET_ACCESS_KEY || process.env.S3_SECRET_ACCESS_KEY),
+    );
+    const cloudinaryConfigured = Boolean(
+      process.env.CLOUDINARY_CLOUD_NAME &&
+        process.env.CLOUDINARY_API_KEY &&
+        process.env.CLOUDINARY_API_SECRET,
+    );
+    const gmailClientConfigured = Boolean(
+      process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET,
+    );
+    const mailConfigured = Boolean(
+      process.env.SMTP_HOST ||
+        process.env.RESEND_API_KEY ||
+        process.env.SENDGRID_API_KEY ||
+        (process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD),
+    );
+    const livekitConfigured = Boolean(
+      process.env.LIVEKIT_URL &&
+        process.env.LIVEKIT_API_KEY &&
+        process.env.LIVEKIT_API_SECRET,
+    );
+
+    return {
+      aiProviders: {
+        gemini: Boolean(process.env.GEMINI_API_KEY?.trim()),
+        groq: Boolean(process.env.GROQ_API_KEY?.trim()),
+        huggingface: Boolean(process.env.HUGGINGFACE_API_KEY?.trim()),
+        openai: Boolean(process.env.OPENAI_API_KEY?.trim()),
+      },
+      searchAndTime: {
+        googleSearchGrounding: Boolean(process.env.GEMINI_API_KEY?.trim()),
+        duckDuckGoAndWikipediaFallback: true,
+        googleClockSync: true,
+      },
+      storage: {
+        activeProvider: r2Configured
+          ? 'r2_s3'
+          : cloudinaryConfigured
+            ? 'cloudinary+postgres_pdf'
+            : 'postgres_db',
+        r2Configured,
+        cloudinaryConfigured,
+        postgresFileBackup: true,
+        authenticatedPdfProxy: true,
+      },
+      integrations: {
+        campusMailOAuth: gmailClientConfigured,
+        googleDriveSync: gmailClientConfigured,
+        outboundEmail: mailConfigured,
+        livekitAudioVideo: livekitConfigured,
+        razorpay: Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET),
+        cashfree: Boolean(process.env.CASHFREE_APP_ID && process.env.CASHFREE_SECRET_KEY),
+        turnstileCaptcha: Boolean(process.env.TURNSTILE_SECRET_KEY),
+        sentryMonitoring: Boolean(process.env.SENTRY_DSN),
+      },
+      checkedAt: new Date().toISOString(),
+    };
+  }
 
   async validateApiKey(keyToTest: string): Promise<{
     valid: boolean;
@@ -204,13 +270,31 @@ Response Style Rules:
         | 'assistant',
       content: m.content,
     }));
+    const lastUserQuery =
+      [...chatTurns].reverse().find((m) => m.role === 'user')?.content || '';
+    const enableWebSearch = shouldUseWebSearch(lastUserQuery);
+
+    let cachedSearchContext: string | null = null;
+    const getWebSystemInstruction = async () => {
+      if (!enableWebSearch) return systemInstruction;
+      if (cachedSearchContext === null) {
+        const webRes = await fetchLiveWebSearchContext(lastUserQuery);
+        cachedSearchContext = webRes.summary;
+      }
+      return cachedSearchContext
+        ? `${systemInstruction}\n\n--- LIVE WEB SEARCH RESULTS ---\n${cachedSearchContext}`
+        : systemInstruction;
+    };
 
     // 1. Direct BYO Groq or HuggingFace key if explicitly provided
     if (cleanCustomKey.startsWith('gsk_') && groqKey) {
       try {
         const res = await callGroqChatCompletion({
           apiKey: groqKey,
-          messages: [{ role: 'system', content: systemInstruction }, ...chatTurns],
+          messages: [
+            { role: 'system', content: await getWebSystemInstruction() },
+            ...chatTurns,
+          ],
         });
         return res.text;
       } catch (err) {
@@ -222,7 +306,10 @@ Response Style Rules:
       try {
         const res = await callHuggingFaceChatCompletion({
           apiKey: hfKey,
-          messages: [{ role: 'system', content: systemInstruction }, ...chatTurns],
+          messages: [
+            { role: 'system', content: await getWebSystemInstruction() },
+            ...chatTurns,
+          ],
         });
         return res.text;
       } catch (err) {
@@ -230,7 +317,7 @@ Response Style Rules:
       }
     }
 
-    // 2. Gemini candidate cascade (real models only)
+    // 2. Gemini candidate cascade (real models only, with Google Search grounding)
     if (geminiKey) {
       const candidateModels = buildGeminiCandidateList(requestedModel);
       const formattedContents = chatTurns.map((msg) => ({
@@ -247,52 +334,81 @@ Response Style Rules:
         thinkingLevel === 'high' ? 2048 : thinkingLevel === 'medium' ? 1024 : 0;
 
       for (const endpointModel of candidateModels) {
-        const payloadBody: Record<string, unknown> = {
+        const basePayload: Record<string, unknown> = {
           systemInstruction: { parts: [{ text: systemInstruction }] },
           contents: formattedContents,
           generationConfig: endpointModel.startsWith('gemini-2.5')
             ? { ...generationConfig, thinkingConfig: { thinkingBudget } }
             : generationConfig,
         };
+        const payloads = enableWebSearch
+          ? [{ ...basePayload, tools: [{ google_search: {} }] }, basePayload]
+          : [basePayload];
 
-        try {
-          const response = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${endpointModel}:generateContent?key=${geminiKey}`,
-            {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-goog-api-key': geminiKey,
+        for (const payloadBody of payloads) {
+          try {
+            const response = await fetch(
+              `https://generativelanguage.googleapis.com/v1beta/models/${endpointModel}:generateContent?key=${geminiKey}`,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'x-goog-api-key': geminiKey,
+                },
+                signal: AbortSignal.timeout(16000),
+                body: JSON.stringify(payloadBody),
               },
-              body: JSON.stringify(payloadBody),
-            },
-          );
-          const data = (await response.json().catch(() => ({}))) as any;
-          if (!response.ok || data.error) {
-            this.logger.warn(
-              `Gemini [${modelName}/${endpointModel}] returned ${response.status}: ${data?.error?.message || response.statusText}`,
             );
-            continue;
+            const data = (await response.json().catch(() => ({}))) as any;
+            if (!response.ok || data.error) {
+              const errMsg = data?.error?.message || response.statusText;
+              this.logger.warn(
+                `Gemini [${modelName}/${endpointModel}] returned ${response.status}: ${errMsg}`,
+              );
+              if ('tools' in payloadBody && response.status === 400) {
+                continue;
+              }
+              break;
+            }
+            const replyText = data.candidates?.[0]?.content?.parts
+              ?.map((p: any) => p.text)
+              .filter(Boolean)
+              .join('');
+            if (replyText) {
+              const chunks =
+                data.candidates?.[0]?.groundingMetadata?.groundingChunks;
+              const webLinks = Array.isArray(chunks)
+                ? chunks
+                    .map((c: any) =>
+                      c?.web?.uri
+                        ? `[${c.web.title || 'Source'}](${c.web.uri})`
+                        : null,
+                    )
+                    .filter(Boolean)
+                    .slice(0, 3)
+                : [];
+              if (webLinks.length > 0 && !replyText.includes('http')) {
+                return `${replyText}\n\n**Sources:** ${webLinks.join(' · ')}`;
+              }
+              return replyText;
+            }
+          } catch (err) {
+            this.logger.warn(`Gemini fetch failed (${endpointModel}): ${String(err)}`);
+            break;
           }
-          const replyText = data.candidates?.[0]?.content?.parts
-            ?.map((p: any) => p.text)
-            .filter(Boolean)
-            .join('');
-          if (replyText) {
-            return replyText;
-          }
-        } catch (err) {
-          this.logger.warn(`Gemini fetch failed (${endpointModel}): ${String(err)}`);
         }
       }
     }
 
-    // 3. Automatic server-side Groq fallback when Gemini quota is saturated
+    // 3. Automatic server-side Groq fallback with live web search context
     if (groqKey) {
       try {
         const res = await callGroqChatCompletion({
           apiKey: groqKey,
-          messages: [{ role: 'system', content: systemInstruction }, ...chatTurns],
+          messages: [
+            { role: 'system', content: await getWebSystemInstruction() },
+            ...chatTurns,
+          ],
         });
         return res.text;
       } catch (err) {
@@ -300,12 +416,15 @@ Response Style Rules:
       }
     }
 
-    // 4. Automatic server-side HuggingFace fallback
+    // 4. Automatic server-side HuggingFace fallback with live web search context
     if (hfKey) {
       try {
         const res = await callHuggingFaceChatCompletion({
           apiKey: hfKey,
-          messages: [{ role: 'system', content: systemInstruction }, ...chatTurns],
+          messages: [
+            { role: 'system', content: await getWebSystemInstruction() },
+            ...chatTurns,
+          ],
         });
         return res.text;
       } catch (err) {

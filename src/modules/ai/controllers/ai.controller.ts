@@ -2,6 +2,7 @@
 import {
   Body,
   Controller,
+  Get,
   HttpCode,
   HttpStatus,
   Post,
@@ -51,5 +52,14 @@ export class AiController {
   @HttpCode(HttpStatus.OK)
   async validateKey(@Body() dto: ValidateApiKeyDto) {
     return this.aiService.validateApiKey(dto.apiKey);
+  }
+
+  /**
+   * Non-secret live audit of server AI, Google Search grounding, storage, and email APIs.
+   */
+  @Get('capabilities')
+  @UseGuards(JwtAuthGuard)
+  getCapabilities() {
+    return this.aiService.getCapabilities();
   }
 }

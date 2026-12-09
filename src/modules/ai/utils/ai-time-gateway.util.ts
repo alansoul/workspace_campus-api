@@ -159,6 +159,122 @@ export async function callGroqChatCompletion(params: {
   throw lastErr || new Error('No working Groq models available.');
 }
 
+export interface WebSearchSnippet {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+export function shouldUseWebSearch(query: string): boolean {
+  const q = (query || '').trim().toLowerCase();
+  if (!q || q.length < 4) return false;
+  if (/^(hi|hello|hey|yo|sup|good morning|good evening|good afternoon|thanks|thank you|ok|okay)[!. ]*$/i.test(q)) {
+    return false;
+  }
+  return true;
+}
+
+function stripHtmlTags(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Fetches concise live web snippets (DuckDuckGo Instant Answer + Wikipedia Search)
+ * within a strict 2.8s budget so Groq/HuggingFace and fallback paths can ground answers.
+ */
+export async function fetchLiveWebSearchContext(query: string): Promise<{
+  summary: string;
+  sources: WebSearchSnippet[];
+}> {
+  const cleanQuery = (query || '').trim().slice(0, 260);
+  if (!cleanQuery || !shouldUseWebSearch(cleanQuery)) {
+    return { summary: '', sources: [] };
+  }
+
+  const sources: WebSearchSnippet[] = [];
+
+  const ddgPromise = (async () => {
+    try {
+      const res = await fetch(
+        `https://api.duckduckgo.com/?q=${encodeURIComponent(cleanQuery)}&format=json&no_html=1&skip_disambig=1`,
+        { signal: AbortSignal.timeout(2600) },
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as any;
+      if (data?.AbstractText) {
+        sources.push({
+          title: data.Heading || 'Web Reference',
+          url: data.AbstractURL || 'https://duckduckgo.com',
+          snippet: String(data.AbstractText).slice(0, 420),
+        });
+      }
+      if (Array.isArray(data?.RelatedTopics)) {
+        for (const item of data.RelatedTopics.slice(0, 3)) {
+          if (item?.Text && item?.FirstURL) {
+            sources.push({
+              title: String(item.Text).split(' - ')[0].slice(0, 80),
+              url: String(item.FirstURL),
+              snippet: String(item.Text).slice(0, 280),
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore upstream search timeout
+    }
+  })();
+
+  const wikiPromise = (async () => {
+    try {
+      const res = await fetch(
+        `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(cleanQuery)}&srlimit=3&utf8=&format=json`,
+        { signal: AbortSignal.timeout(2600) },
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as any;
+      const hits = data?.query?.search;
+      if (Array.isArray(hits)) {
+        for (const hit of hits.slice(0, 3)) {
+          const title = String(hit?.title || '').trim();
+          const snippet = stripHtmlTags(String(hit?.snippet || '')).slice(0, 280);
+          if (title && snippet) {
+            sources.push({
+              title: `Wikipedia: ${title}`,
+              url: `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/\s+/g, '_'))}`,
+              snippet,
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore Wikipedia timeout
+    }
+  })();
+
+  await Promise.allSettled([ddgPromise, wikiPromise]);
+
+  const deduped = sources.filter(
+    (item, idx, arr) => arr.findIndex((x) => x.url === item.url) === idx,
+  );
+  const top = deduped.slice(0, 4);
+  if (top.length === 0) {
+    return { summary: '', sources: [] };
+  }
+
+  const summary = top
+    .map((s, idx) => `${idx + 1}. **${s.title}** (${s.url}): ${s.snippet}`)
+    .join('\n');
+  return { summary, sources: top };
+}
+
 export async function callHuggingFaceChatCompletion(params: {
   apiKey: string;
   messages: ChatTurnMessage[];

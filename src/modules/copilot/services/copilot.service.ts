@@ -2,7 +2,9 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service.js';
 import {
   buildGeminiCandidateList,
+  fetchLiveWebSearchContext,
   getLiveCurrentDateContext,
+  shouldUseWebSearch,
 } from '../../ai/utils/ai-time-gateway.util.js';
 import {
   AgentStepResult,
@@ -772,6 +774,8 @@ ${dbContext}
 
     let rawCompletion = '';
     let activeModelUsed = requestedModel || 'auto';
+    const enableGoogleSearch =
+      domain !== 'GREETING' && shouldUseWebSearch(userPrompt);
     try {
       const requestedProvider =
         provider === 'huggingface' ||
@@ -805,14 +809,54 @@ ${dbContext}
         userPrompt,
         history,
         attachments,
+        enableGoogleSearch,
       });
       rawCompletion = llmResult.text;
       activeModelUsed = llmResult.modelUsed;
+      if (llmResult.webCitations?.length && citationsEnabled) {
+        for (const [idx, src] of llmResult.webCitations.slice(0, 3).entries()) {
+          citationDetails.push({
+            id: `cit-web-${idx + 1}`,
+            title: src.title,
+            sourceType: 'web',
+            summary: src.url,
+            route: src.url,
+          });
+        }
+      }
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : String(err);
       this.logger.error(`AI execution failed: ${errMsg}`);
-      rawCompletion = `I encountered an issue reaching the AI provider (${errMsg}).\n\nHere is your verified workspace summary:\n\n${dbContext}`;
-      activeModelUsed = 'workspace-fallback';
+      const isDateQuery = /\b(today'?s date|current date|what date|what day|today is|time now)\b/i.test(
+        userPrompt,
+      );
+      if (isDateQuery) {
+        rawCompletion = `Today is **${liveDateMeta.istFormatted}** (IST).`;
+        activeModelUsed = 'google-clock-sync';
+      } else {
+        const webFallback = enableGoogleSearch
+          ? await fetchLiveWebSearchContext(userPrompt).catch(() => ({
+              summary: '',
+              sources: [],
+            }))
+          : { summary: '', sources: [] };
+        if (webFallback.summary) {
+          rawCompletion = `Here is what live web search found for your query (**${liveDateMeta.isoDate}**):\n\n${webFallback.summary}`;
+          activeModelUsed = 'live-web-fallback';
+          for (const [idx, src] of webFallback.sources.slice(0, 3).entries()) {
+            citationDetails.push({
+              id: `cit-web-fb-${idx + 1}`,
+              title: src.title,
+              sourceType: 'web',
+              summary: src.snippet,
+              route: src.url,
+            });
+          }
+        } else {
+          rawCompletion = `Live AI providers are temporarily busy. Here is what is currently in your workspace (${liveDateMeta.istFormatted}):\n\n${dbContext}`;
+          activeModelUsed = 'workspace-fallback';
+        }
+      }
     }
 
     const { cleanContent, followUps } = this.extractFollowUps(
@@ -1081,7 +1125,12 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
     userPrompt: string;
     history?: CopilotHistoryMessageDto[];
     attachments?: CopilotAttachmentDto[];
-  }): Promise<{ text: string; modelUsed: string }> {
+    enableGoogleSearch?: boolean;
+  }): Promise<{
+    text: string;
+    modelUsed: string;
+    webCitations?: Array<{ title: string; url: string }>;
+  }> {
     const key = opts.apiKey?.trim();
     const hasBinaryMedia = (opts.attachments || []).some(
       (a) =>
@@ -1099,6 +1148,26 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
         role: m.role === 'model' || m.role === 'assistant' ? 'assistant' : 'user',
         content: m.content.trim(),
       }));
+
+    let cachedSearchContext: { summary: string; citations: Array<{ title: string; url: string }> } | null = null;
+    const getWebSystemPrompt = async () => {
+      if (!opts.enableGoogleSearch) {
+        return { prompt: opts.systemPrompt, citations: [] as Array<{ title: string; url: string }> };
+      }
+      if (!cachedSearchContext) {
+        const res = await fetchLiveWebSearchContext(opts.userPrompt);
+        cachedSearchContext = {
+          summary: res.summary,
+          citations: res.sources.map((s) => ({ title: s.title, url: s.url })),
+        };
+      }
+      return {
+        prompt: cachedSearchContext.summary
+          ? `${opts.systemPrompt}\n\nLive Web Search Results:\n${cachedSearchContext.summary}`
+          : opts.systemPrompt,
+        citations: cachedSearchContext.citations,
+      };
+    };
 
     // 1. OpenAI
     if (opts.provider === 'openai' || key?.startsWith('sk-')) {
@@ -1123,6 +1192,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
         imageParts.length > 0
           ? [{ type: 'text', text: opts.userPrompt }, ...imageParts]
           : opts.userPrompt;
+      const webGrounded = await getWebSystemPrompt();
 
       const res = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
@@ -1133,7 +1203,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
         body: JSON.stringify({
           model,
           messages: [
-            { role: 'system', content: opts.systemPrompt },
+            { role: 'system', content: webGrounded.prompt },
             ...historyMessages,
             { role: 'user', content: userContent },
           ],
@@ -1151,6 +1221,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
       return {
         text: data.choices?.[0]?.message?.content || 'No response generated.',
         modelUsed: model,
+        webCitations: webGrounded.citations,
       };
     }
 
@@ -1167,6 +1238,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
         opts.requestedModel,
         historyMessages,
         opts.attachments,
+        Boolean(opts.enableGoogleSearch),
       );
     }
 
@@ -1186,6 +1258,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
           ? [opts.requestedModel, ...defaults.filter((m) => m !== opts.requestedModel)]
           : defaults;
 
+      const webGrounded = await getWebSystemPrompt();
       let lastGroqError: Error | null = null;
       for (const model of candidateModels) {
         try {
@@ -1198,7 +1271,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
             body: JSON.stringify({
               model,
               messages: [
-                { role: 'system', content: opts.systemPrompt },
+                { role: 'system', content: webGrounded.prompt },
                 ...historyMessages,
                 { role: 'user', content: opts.userPrompt },
               ],
@@ -1215,7 +1288,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
 
           const data = await res.json();
           const text = data.choices?.[0]?.message?.content;
-          if (text) return { text, modelUsed: model };
+          if (text) return { text, modelUsed: model, webCitations: webGrounded.citations };
         } catch (err: unknown) {
           lastGroqError = err instanceof Error ? err : new Error(String(err));
           if (
@@ -1239,6 +1312,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
           opts.requestedModel,
           historyMessages,
           opts.attachments,
+          Boolean(opts.enableGoogleSearch),
         );
       }
 
@@ -1257,6 +1331,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
           ? [opts.requestedModel, ...defaults.filter((m) => m !== opts.requestedModel)]
           : defaults;
 
+      const webGrounded = await getWebSystemPrompt();
       let lastHfErr: Error | null = null;
       for (const model of hfModels) {
         try {
@@ -1269,7 +1344,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
             body: JSON.stringify({
               model,
               messages: [
-                { role: 'system', content: opts.systemPrompt },
+                { role: 'system', content: webGrounded.prompt },
                 ...historyMessages,
                 { role: 'user', content: opts.userPrompt },
               ],
@@ -1288,7 +1363,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
 
           const data = await res.json();
           const generated = data.choices?.[0]?.message?.content;
-          if (generated) return { text: generated, modelUsed: model };
+          if (generated) return { text: generated, modelUsed: model, webCitations: webGrounded.citations };
         } catch (err: unknown) {
           lastHfErr = err instanceof Error ? err : new Error(String(err));
         }
@@ -1302,6 +1377,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
           opts.requestedModel,
           historyMessages,
           opts.attachments,
+          Boolean(opts.enableGoogleSearch),
         );
       }
 
@@ -1318,6 +1394,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
         opts.requestedModel,
         historyMessages,
         opts.attachments,
+        Boolean(opts.enableGoogleSearch),
       );
     }
 
@@ -1331,7 +1408,12 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
     requestedModel?: string,
     history: Array<{ role: string; content: string }> = [],
     attachments: CopilotAttachmentDto[] = [],
-  ): Promise<{ text: string; modelUsed: string }> {
+    enableGoogleSearch = true,
+  ): Promise<{
+    text: string;
+    modelUsed: string;
+    webCitations?: Array<{ title: string; url: string }>;
+  }> {
     const candidateModels = buildGeminiCandidateList(requestedModel);
 
     const inlineParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
@@ -1382,53 +1464,76 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
     let lastError: Error | null = null;
 
     for (const model of candidateModels) {
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-        const generationConfig: Record<string, number> = {
+      const baseBody: Record<string, unknown> = {
+        contents: geminiContents,
+        generationConfig: {
           maxOutputTokens: 1600,
-        };
-        if (model !== 'gemini-4-argon') {
-          generationConfig.temperature = 0.25;
-        }
+          ...(model !== 'gemini-4-argon' ? { temperature: 0.25 } : {}),
+        },
+      };
+      const payloads = enableGoogleSearch
+        ? [{ ...baseBody, tools: [{ google_search: {} }] }, baseBody]
+        : [baseBody];
 
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: geminiContents,
-            generationConfig,
-          }),
-        });
+      for (const bodyPayload of payloads) {
+        try {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+          const response = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(16000),
+            body: JSON.stringify(bodyPayload),
+          });
 
-        if (!response.ok) {
-          const errorData = await response.json().catch(() => null);
-          const errorMessage = errorData?.error?.message || response.statusText;
-          lastError = new Error(`Gemini (${model}): ${errorMessage}`);
-          if (response.status === 401 || response.status === 403) {
-            throw lastError;
+          if (!response.ok) {
+            const errorData = await response.json().catch(() => null);
+            const errorMessage = errorData?.error?.message || response.statusText;
+            lastError = new Error(`Gemini (${model}): ${errorMessage}`);
+            if (response.status === 401 || response.status === 403) {
+              throw lastError;
+            }
+            this.logger.warn(lastError.message);
+            if ('tools' in bodyPayload && response.status === 400) {
+              continue;
+            }
+            break;
           }
-          this.logger.warn(lastError.message);
-          continue;
-        }
 
-        const data = await response.json();
-        const generatedText = data.candidates?.[0]?.content?.parts
-          ?.map((part: { text?: string }) => part.text || '')
-          .join('')
-          .trim();
+          const data = await response.json();
+          const generatedText = data.candidates?.[0]?.content?.parts
+            ?.map((part: { text?: string }) => part.text || '')
+            .join('')
+            .trim();
 
-        if (generatedText) {
-          this.logger.log(`Gemini response generated using ${model}`);
-          return { text: generatedText, modelUsed: model };
-        }
-
-        lastError = new Error(`Gemini (${model}) returned an empty response.`);
-      } catch (error) {
-        if (error instanceof Error) {
-          lastError = error;
-          if (error.message.includes('401') || error.message.includes('403')) {
-            throw error;
+          if (generatedText) {
+            const rawChunks =
+              data.candidates?.[0]?.groundingMetadata?.groundingChunks;
+            const webCitations = Array.isArray(rawChunks)
+              ? rawChunks
+                  .map((c: any) =>
+                    c?.web?.uri
+                      ? {
+                          title: String(c.web.title || 'Web Source').slice(0, 80),
+                          url: String(c.web.uri),
+                        }
+                      : null,
+                  )
+                  .filter((item): item is { title: string; url: string } => Boolean(item))
+                  .slice(0, 4)
+              : undefined;
+            this.logger.log(`Gemini response generated using ${model}`);
+            return { text: generatedText, modelUsed: model, webCitations };
           }
+
+          lastError = new Error(`Gemini (${model}) returned an empty response.`);
+        } catch (error) {
+          if (error instanceof Error) {
+            lastError = error;
+            if (error.message.includes('401') || error.message.includes('403')) {
+              throw error;
+            }
+          }
+          break;
         }
       }
     }

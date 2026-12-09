@@ -271,6 +271,22 @@ export class ChatController {
       fileType = 'PDF';
     }
 
+    // Persist file bytes in PostgreSQL before any cloud upload removes the temp file
+    let persistedInDb = false;
+    try {
+      const fileBytes = readFileSync(file.path);
+      persistedInDb = await this.chatService.saveStoredChatFile({
+        fileName: file.filename,
+        originalName: file.originalname,
+        mimeType: file.mimetype || 'application/octet-stream',
+        sizeBytes: file.size || fileBytes.length,
+        data: fileBytes,
+        uploadedById: user?.sub,
+      });
+    } catch {
+      persistedInDb = false;
+    }
+
     const cloudResult = this.cloudStorage
       ? await this.cloudStorage.uploadFile({
           localPath: file.path,
@@ -280,7 +296,9 @@ export class ChatController {
         })
       : null;
 
-    if (cloudResult) {
+    // Cloudinary free/default delivery can block raw PDFs with 401; serve PDFs & docs via our authenticated backend endpoint when DB-backed
+    const isPdfOrDoc = fileType === 'PDF' || fileType === 'DOCUMENT';
+    if (cloudResult && !(isPdfOrDoc && persistedInDb)) {
       return {
         fileUrl: cloudResult.url,
         fileName: file.originalname,
@@ -288,22 +306,6 @@ export class ChatController {
         fileSize: file.size,
         storageProvider: cloudResult.provider,
       };
-    }
-
-    // Persist file bytes in PostgreSQL so files remain downloadable across ephemeral container restarts.
-    let persistedInDb = false;
-    try {
-      const fileBytes = readFileSync(file.path);
-      persistedInDb = await this.chatService.saveStoredChatFile({
-        fileName: file.filename,
-        originalName: file.originalname,
-        mimeType: file.mimetype,
-        sizeBytes: file.size,
-        data: fileBytes,
-        uploadedById: user?.sub,
-      });
-    } catch {
-      persistedInDb = false;
     }
 
     const backendUrl =
@@ -403,5 +405,182 @@ export class ChatController {
       error: 'FILE_NOT_FOUND',
       message: 'This uploaded file is no longer available on the server. Please re-upload and resend it.',
     });
+  }
+
+  /**
+   * 🔄 AUTHENTICATED FILE PROXY (Handles Cloudinary raw PDFs, Google Drive links, & cross-origin downloads)
+   */
+  @Get('proxy-file')
+  @Throttle({ default: { limit: 120, ttl: 60000 } })
+  @UseGuards(JwtAuthGuard)
+  async proxyExternalFile(
+    @Res() res: Response,
+    @Query('url') rawUrl?: string,
+    @Query('name') requestedName?: string,
+    @Query('download') download?: string,
+  ) {
+    const trimmed = (rawUrl || '').trim();
+    if (!trimmed) {
+      throw new BadRequestException('url query parameter is required');
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new BadRequestException('Invalid url parameter');
+    }
+
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new BadRequestException('Unsupported URL protocol');
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    const isPrivateOrLocal =
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host);
+    if (isPrivateOrLocal) {
+      throw new BadRequestException('Private network URLs are not allowed');
+    }
+
+    const backendHost = (() => {
+      try {
+        return process.env.BACKEND_URL
+          ? new URL(process.env.BACKEND_URL).hostname.toLowerCase()
+          : '';
+      } catch {
+        return '';
+      }
+    })();
+
+    const isAllowedHost =
+      host.endsWith('.cloudinary.com') ||
+      host === 'cloudinary.com' ||
+      host.endsWith('.r2.cloudflarestorage.com') ||
+      host === 'drive.google.com' ||
+      host === 'docs.google.com' ||
+      host.endsWith('.googleusercontent.com') ||
+      host === 'storage.googleapis.com' ||
+      host.endsWith('.amazonaws.com') ||
+      (backendHost && host === backendHost);
+
+    if (!isAllowedHost) {
+      throw new BadRequestException('External host is not in the campus file allowlist');
+    }
+
+    let targetUrl = parsed.toString();
+    if (host === 'drive.google.com' || host === 'docs.google.com') {
+      const fileMatch = parsed.pathname.match(/\/(?:file\/d|document\/d)\/([a-zA-Z0-9_-]+)/);
+      const idParam = parsed.searchParams.get('id');
+      const driveId = fileMatch?.[1] || idParam;
+      if (driveId) {
+        targetUrl = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(driveId)}`;
+      }
+    }
+
+    const forceDownload = download === '1' || download === 'true';
+    const rawName = basename(requestedName || basename(parsed.pathname) || 'document');
+    const safeDisplayName = rawName.replace(/["\r\n]/g, '') || 'document';
+    const ext = extname(safeDisplayName).toLowerCase();
+    const extMimeMap: Record<string, string> = {
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.png': 'image/png',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.pdf': 'application/pdf',
+      '.mp4': 'video/mp4',
+      '.webm': 'video/webm',
+      '.m4a': 'audio/mp4',
+      '.mp3': 'audio/mpeg',
+      '.txt': 'text/plain; charset=utf-8',
+      '.doc': 'application/msword',
+      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      '.ppt': 'application/vnd.ms-powerpoint',
+      '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      '.xls': 'application/vnd.ms-excel',
+      '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    };
+
+    let bytes: Buffer | null = null;
+    let contentType = extMimeMap[ext] || 'application/octet-stream';
+
+    if (host.endsWith('.cloudinary.com') || host === 'cloudinary.com') {
+      const cloudAsset = await this.cloudStorage?.fetchCloudinaryBytes(targetUrl);
+      if (cloudAsset?.bytes?.length) {
+        bytes = cloudAsset.bytes;
+        if (
+          cloudAsset.contentType &&
+          cloudAsset.contentType !== 'application/octet-stream'
+        ) {
+          contentType = cloudAsset.contentType;
+        }
+      }
+    }
+
+    if (!bytes) {
+      const storedFallback = await this.chatService.getStoredChatFile(
+        basename(parsed.pathname),
+      );
+      if (storedFallback?.data) {
+        bytes = Buffer.from(storedFallback.data);
+        if (
+          storedFallback.mimeType &&
+          storedFallback.mimeType !== 'application/octet-stream'
+        ) {
+          contentType = storedFallback.mimeType;
+        }
+      }
+    }
+
+    if (!bytes) {
+      try {
+        const upstream = await fetch(targetUrl, {
+          signal: AbortSignal.timeout(20000),
+          redirect: 'follow',
+        });
+        if (upstream.ok) {
+          const ab = await upstream.arrayBuffer();
+          const buf = Buffer.from(ab);
+          if (buf.length > 0) {
+            bytes = buf;
+            const hdr = upstream.headers.get('content-type');
+            if (hdr && !hdr.includes('application/octet-stream')) {
+              contentType = hdr;
+            }
+          }
+        }
+      } catch {
+        bytes = null;
+      }
+    }
+
+    if (!bytes) {
+      return res.status(404).json({
+        error: 'FILE_NOT_FOUND',
+        message: 'Unable to fetch this file from external storage. Please re-upload it.',
+      });
+    }
+
+    if (ext === '.pdf' && contentType.includes('application/octet-stream')) {
+      contentType = 'application/pdf';
+    }
+
+    const isSafeInline = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.pdf', '.mp4', '.webm', '.m4a', '.mp3', '.txt'].includes(ext);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'private, max-age=1800');
+    res.setHeader('Content-Type', contentType);
+    if (!isSafeInline || forceDownload) {
+      res.setHeader('Content-Disposition', `attachment; filename="${safeDisplayName}"`);
+    } else {
+      res.setHeader('Content-Disposition', `inline; filename="${safeDisplayName}"`);
+    }
+    return res.send(bytes);
   }
 }

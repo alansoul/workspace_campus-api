@@ -143,7 +143,7 @@ export interface AgentStepResult {
 export interface CopilotCitationItem {
   id: string;
   title: string;
-  sourceType: 'attendance' | 'timetable' | 'assignments' | 'exams' | 'notices' | 'freelance' | 'attachment' | 'workspace';
+  sourceType: 'attendance' | 'timetable' | 'assignments' | 'exams' | 'notices' | 'freelance' | 'attachment' | 'workspace' | 'web';
   summary: string;
   route?: string;
 }
