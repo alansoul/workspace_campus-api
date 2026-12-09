@@ -1,9 +1,12 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service.js';
 import {
-  buildGeminiCandidateList,
+  fetchAvailableGeminiModels,
+  fetchAvailableGroqModels,
   fetchLiveWebSearchContext,
+  getCachedOrDefaultGeminiModels,
   getLiveCurrentDateContext,
+  markGeminiModelResult,
   shouldUseWebSearch,
 } from '../../ai/utils/ai-time-gateway.util.js';
 import {
@@ -1247,16 +1250,10 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
       opts.provider === 'groq' ||
       (opts.provider === 'system' && key?.startsWith('gsk_'))
     ) {
-      const defaults = [
-        'llama-3.3-70b-versatile',
-        'llama-3.1-8b-instant',
-        'deepseek-r1-distill-llama-70b',
-        'openai/gpt-oss-120b',
-      ];
-      const candidateModels =
-        opts.requestedModel && opts.requestedModel !== 'auto' && !opts.requestedModel.startsWith('gemini-')
-          ? [opts.requestedModel, ...defaults.filter((m) => m !== opts.requestedModel)]
-          : defaults;
+      const candidateModels = await fetchAvailableGroqModels(key, {
+        visionOnly: false,
+        requestedModel: opts.requestedModel,
+      });
 
       const webGrounded = await getWebSystemPrompt();
       let lastGroqError: Error | null = null;
@@ -1414,7 +1411,8 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
     modelUsed: string;
     webCitations?: Array<{ title: string; url: string }>;
   }> {
-    const candidateModels = buildGeminiCandidateList(requestedModel);
+    const candidateModels = getCachedOrDefaultGeminiModels(apiKey, requestedModel);
+    const triedModels = new Set<string>();
 
     const inlineParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
     for (const att of attachments.slice(0, 4)) {
@@ -1463,7 +1461,10 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
 
     let lastError: Error | null = null;
 
-    for (const model of candidateModels) {
+    for (let i = 0; i < candidateModels.length; i += 1) {
+      const model = candidateModels[i];
+      if (triedModels.has(model)) continue;
+      triedModels.add(model);
       const baseBody: Record<string, unknown> = {
         contents: geminiContents,
         generationConfig: {
@@ -1496,6 +1497,13 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
             if ('tools' in bodyPayload && response.status === 400) {
               continue;
             }
+            markGeminiModelResult(apiKey, model, false, response.status);
+            if (triedModels.size === 1) {
+              const discovered = await fetchAvailableGeminiModels(apiKey).catch(() => []);
+              for (const extra of discovered) {
+                if (!candidateModels.includes(extra)) candidateModels.push(extra);
+              }
+            }
             break;
           }
 
@@ -1506,6 +1514,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
             .trim();
 
           if (generatedText) {
+            markGeminiModelResult(apiKey, model, true, response.status);
             const rawChunks =
               data.candidates?.[0]?.groundingMetadata?.groundingChunks;
             const webCitations = Array.isArray(rawChunks)

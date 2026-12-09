@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildGeminiCandidateList,
   fetchLiveWebSearchContext,
+  probeAndSelectGeminiModels,
   resolveGeminiModelId,
   shouldUseWebSearch,
 } from './ai-time-gateway.util.js';
@@ -58,5 +59,41 @@ describe('ai-time-gateway.util', () => {
     expect(result.sources).toHaveLength(2);
     expect(result.summary).toContain('IIIT Naya Raipur');
     expect(result.summary).not.toContain('<span>');
+  });
+
+  it('discovers available Gemini models, probes for the first responsive one, and prioritizes it', async () => {
+    const fetchMock = vi.spyOn(global, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/v1beta/models?key=')) {
+        return {
+          ok: true,
+          json: async () => ({
+            models: [
+              { name: 'models/embedding-001', supportedGenerationMethods: ['embedContent'] },
+              { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+            ],
+          }),
+        } as any;
+      }
+      if (url.includes('gemini-3.8-flash:generateContent')) {
+        return { ok: false, status: 429 } as any;
+      }
+      return { ok: true, status: 200 } as any;
+    });
+
+    const firstOrder = await probeAndSelectGeminiModels('AIzaTestProbeKey_1234', {
+      probeIfUncached: true,
+    });
+    expect(firstOrder[0]).toBe('gemini-2.5-flash');
+    expect(firstOrder).not.toContain('embedding-001');
+
+    // Second call uses cached responsive model without re-probing
+    const callsAfterFirst = fetchMock.mock.calls.length;
+    const cachedOrder = await probeAndSelectGeminiModels('AIzaTestProbeKey_1234', {
+      probeIfUncached: true,
+    });
+    expect(cachedOrder[0]).toBe('gemini-2.5-flash');
+    expect(fetchMock.mock.calls.length).toBe(callsAfterFirst);
   });
 });

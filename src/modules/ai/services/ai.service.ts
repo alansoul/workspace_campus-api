@@ -5,11 +5,14 @@ import {
 } from '@nestjs/common';
 import { ChatMessageItemDto } from '../dto/ai.dto.js';
 import {
-  buildGeminiCandidateList,
   callGroqChatCompletion,
   callHuggingFaceChatCompletion,
+  fetchAvailableGeminiModels,
+  fetchAvailableGroqModels,
   fetchLiveWebSearchContext,
+  getCachedOrDefaultGeminiModels,
   getLiveCurrentDateContext,
+  markGeminiModelResult,
   shouldUseWebSearch,
 } from '../utils/ai-time-gateway.util.js';
 
@@ -44,15 +47,26 @@ export class AiService {
         process.env.LIVEKIT_API_SECRET,
     );
 
+    const geminiServerKey = process.env.GEMINI_API_KEY?.trim() || '';
+    const groqServerKey = process.env.GROQ_API_KEY?.trim() || '';
+    const [geminiModelsRes, groqModelsRes] = await Promise.allSettled([
+      geminiServerKey ? fetchAvailableGeminiModels(geminiServerKey) : Promise.resolve([]),
+      groqServerKey ? fetchAvailableGroqModels(groqServerKey) : Promise.resolve([]),
+    ]);
+
     return {
       aiProviders: {
-        gemini: Boolean(process.env.GEMINI_API_KEY?.trim()),
-        groq: Boolean(process.env.GROQ_API_KEY?.trim()),
+        gemini: Boolean(geminiServerKey),
+        groq: Boolean(groqServerKey),
         huggingface: Boolean(process.env.HUGGINGFACE_API_KEY?.trim()),
         openai: Boolean(process.env.OPENAI_API_KEY?.trim()),
       },
+      liveModels: {
+        gemini: geminiModelsRes.status === 'fulfilled' ? geminiModelsRes.value : [],
+        groq: groqModelsRes.status === 'fulfilled' ? groqModelsRes.value : [],
+      },
       searchAndTime: {
-        googleSearchGrounding: Boolean(process.env.GEMINI_API_KEY?.trim()),
+        googleSearchGrounding: Boolean(geminiServerKey),
         duckDuckGoAndWikipediaFallback: true,
         googleClockSync: true,
       },
@@ -143,12 +157,8 @@ export class AiService {
         };
       }
 
-      // Google Gemini key test — probe active v1beta models (never deprecated preview names)
-      const modelsToProbe = [
-        'gemini-2.5-flash',
-        'gemini-2.0-flash',
-        'gemini-2.5-flash-lite',
-      ];
+      // Google Gemini key test — query live /v1beta/models first, then probe responsive models
+      const modelsToProbe = await fetchAvailableGeminiModels(cleanKey);
       let lastStatus = 400;
       let lastMessage = 'Invalid Google AI Studio key.';
 
@@ -317,9 +327,10 @@ Response Style Rules:
       }
     }
 
-    // 2. Gemini candidate cascade (real models only, with Google Search grounding)
+    // 2. Gemini candidate cascade (prioritizes cached responsive model, then dynamically discovers live models on failure)
     if (geminiKey) {
-      const candidateModels = buildGeminiCandidateList(requestedModel);
+      const candidateModels = getCachedOrDefaultGeminiModels(geminiKey, requestedModel);
+      const triedModels = new Set<string>();
       const formattedContents = chatTurns.map((msg) => ({
         role: msg.role === 'assistant' ? 'model' : 'user',
         parts: [{ text: msg.content }],
@@ -333,7 +344,10 @@ Response Style Rules:
       const thinkingBudget =
         thinkingLevel === 'high' ? 2048 : thinkingLevel === 'medium' ? 1024 : 0;
 
-      for (const endpointModel of candidateModels) {
+      for (let i = 0; i < candidateModels.length; i += 1) {
+        const endpointModel = candidateModels[i];
+        if (triedModels.has(endpointModel)) continue;
+        triedModels.add(endpointModel);
         const basePayload: Record<string, unknown> = {
           systemInstruction: { parts: [{ text: systemInstruction }] },
           contents: formattedContents,
@@ -368,6 +382,13 @@ Response Style Rules:
               if ('tools' in payloadBody && response.status === 400) {
                 continue;
               }
+              markGeminiModelResult(geminiKey, endpointModel, false, response.status);
+              if (triedModels.size === 1) {
+                const liveExtras = await fetchAvailableGeminiModels(geminiKey).catch(() => []);
+                for (const extra of liveExtras) {
+                  if (!candidateModels.includes(extra)) candidateModels.push(extra);
+                }
+              }
               break;
             }
             const replyText = data.candidates?.[0]?.content?.parts
@@ -375,6 +396,7 @@ Response Style Rules:
               .filter(Boolean)
               .join('');
             if (replyText) {
+              markGeminiModelResult(geminiKey, endpointModel, true, response.status);
               const chunks =
                 data.candidates?.[0]?.groundingMetadata?.groundingChunks;
               const webLinks = Array.isArray(chunks)

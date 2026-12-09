@@ -1,8 +1,9 @@
+import * as crypto from 'node:crypto';
+
 export const GEMINI_SAFE_MODEL_CASCADE = [
   'gemini-2.5-flash',
   'gemini-3.8-flash',
   'gemini-2.5-flash-lite',
-  'gemini-2.0-flash',
 ] as const;
 
 const LEGACY_GEMINI_MAP: Record<string, string> = {
@@ -19,10 +20,334 @@ const LEGACY_GEMINI_MAP: Record<string, string> = {
   'gemini-4-argon': 'gemini-2.5-flash',
   '2.5-flash': 'gemini-2.5-flash',
   '2.5-flash-lite': 'gemini-2.5-flash-lite',
-  '2.0-flash': 'gemini-2.0-flash',
+  '2.0-flash': 'gemini-3.8-flash',
+  'gemini-2.0-flash': 'gemini-3.8-flash',
   '2.5-pro': 'gemini-3.8-flash',
   'gemini-2.5-pro': 'gemini-3.8-flash',
 };
+
+const MODEL_CACHE_TTL_MS = 10 * 60 * 1000;
+const MODEL_UNAVAILABLE_COOLDOWN_MS = 10 * 60 * 1000;
+const MAX_KEY_CACHE_ENTRIES = 16;
+
+interface CachedModelList {
+  models: string[];
+  expiresAt: number;
+}
+
+interface CachedWorkingModel {
+  model: string;
+  expiresAt: number;
+}
+
+const geminiListCache = new Map<string, CachedModelList>();
+const geminiWorkingCache = new Map<string, CachedWorkingModel>();
+const geminiCooldownCache = new Map<string, number>();
+const groqListCache = new Map<string, CachedModelList>();
+
+function hashKey(apiKey: string): string {
+  return crypto.createHash('sha256').update(apiKey.trim()).digest('hex').slice(0, 12);
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, val: V): void {
+  if (map.has(key)) map.delete(key);
+  while (map.size >= MAX_KEY_CACHE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, val);
+}
+
+function rankGeminiModel(modelId: string): number {
+  const m = modelId.toLowerCase();
+  if (m === 'gemini-3.8-flash') return 1;
+  if (m === 'gemini-2.5-flash') return 2;
+  if (m.startsWith('gemini-3.') && m.includes('flash')) return 3;
+  if (m.startsWith('gemini-2.5-flash-lite')) return 4;
+  if (m.startsWith('gemini-2.5-pro')) return 5;
+  if (m.includes('flash') && !m.includes('image')) return 6;
+  if (m.includes('pro') && !m.includes('image')) return 7;
+  return 10;
+}
+
+function isUsableGeminiTextOrVisionModel(rawName: string, methods?: unknown): boolean {
+  if (Array.isArray(methods) && !methods.includes('generateContent')) {
+    return false;
+  }
+  const id = rawName.replace(/^models\//i, '').toLowerCase();
+  if (!id.startsWith('gemini-')) return false;
+  if (
+    /embedding|aqa|imagen|veo|tts|robotics|computer-use|native-audio|live|bisect|gemini-1\.0|gemini-1\.5|gemini-2\.0-flash-exp/.test(
+      id,
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function markGeminiModelResult(
+  apiKey: string,
+  model: string,
+  ok: boolean,
+  status?: number,
+): void {
+  const kh = hashKey(apiKey);
+  if (ok) {
+    setBounded(geminiWorkingCache, kh, {
+      model,
+      expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
+    });
+    geminiCooldownCache.delete(`${kh}:${model}`);
+    return;
+  }
+  if (status === 404 || status === 400 || status === 429) {
+    setBounded(
+      geminiCooldownCache,
+      `${kh}:${model}`,
+      Date.now() + (status === 429 ? 90 * 1000 : MODEL_UNAVAILABLE_COOLDOWN_MS),
+    );
+    const cached = geminiWorkingCache.get(kh);
+    if (cached?.model === model) {
+      geminiWorkingCache.delete(kh);
+    }
+  }
+}
+
+export async function fetchAvailableGeminiModels(apiKey: string): Promise<string[]> {
+  const cleanKey = (apiKey || '').trim();
+  if (!cleanKey) return [...GEMINI_SAFE_MODEL_CASCADE];
+  const kh = hashKey(cleanKey);
+  const cached = geminiListCache.get(kh);
+  if (cached && cached.expiresAt > Date.now() && cached.models.length > 0) {
+    return cached.models;
+  }
+
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`,
+      { signal: AbortSignal.timeout(4500) },
+    );
+    if (res.ok) {
+      const json = (await res.json()) as {
+        models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+      };
+      const discovered = (json.models || [])
+        .filter((m) =>
+          m?.name ? isUsableGeminiTextOrVisionModel(m.name, m.supportedGenerationMethods) : false,
+        )
+        .map((m) => String(m.name).replace(/^models\//i, '').trim())
+        .filter(Boolean);
+
+      const deduped = Array.from(new Set(discovered)).sort(
+        (a, b) => rankGeminiModel(a) - rankGeminiModel(b),
+      );
+      if (deduped.length > 0) {
+        const capped = deduped.slice(0, 10);
+        setBounded(geminiListCache, kh, {
+          models: capped,
+          expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
+        });
+        return capped;
+      }
+    }
+  } catch {
+    // Fall back to safe defaults if /v1beta/models endpoint times out
+  }
+
+  return [...GEMINI_SAFE_MODEL_CASCADE];
+}
+
+export function getCachedOrDefaultGeminiModels(
+  apiKey: string,
+  requestedModel?: string | null,
+): string[] {
+  const cleanKey = (apiKey || '').trim();
+  const base = buildGeminiCandidateList(requestedModel);
+  if (!cleanKey) return base;
+  const kh = hashKey(cleanKey);
+  const now = Date.now();
+  const cachedWorking = geminiWorkingCache.get(kh);
+  const validWorking =
+    cachedWorking && cachedWorking.expiresAt > now ? cachedWorking.model : null;
+  const cachedList = geminiListCache.get(kh);
+  const pool =
+    cachedList && cachedList.expiresAt > now && cachedList.models.length > 0
+      ? [
+          ...base,
+          ...cachedList.models.filter((m) => !base.includes(m)),
+        ]
+      : base;
+
+  const filtered = pool.filter((m) => {
+    const until = geminiCooldownCache.get(`${kh}:${m}`);
+    if (!until || until <= now) {
+      geminiCooldownCache.delete(`${kh}:${m}`);
+      return true;
+    }
+    return false;
+  });
+
+  const active = filtered.length > 0 ? filtered : pool;
+  return [
+    ...(validWorking ? [validWorking] : []),
+    ...active.filter((m) => m !== validWorking),
+  ].slice(0, 6);
+}
+
+/**
+ * Discovers live Gemini models on the API key, skips models on cooldown,
+ * optionally probes candidates with a 1-token check when no working model is cached,
+ * and puts the proven responsive model first.
+ */
+export async function probeAndSelectGeminiModels(
+  apiKey: string,
+  opts?: { requestedModel?: string | null; probeIfUncached?: boolean },
+): Promise<string[]> {
+  const cleanKey = (apiKey || '').trim();
+  if (!cleanKey) return [...GEMINI_SAFE_MODEL_CASCADE];
+  const kh = hashKey(cleanKey);
+  const liveModels = await fetchAvailableGeminiModels(cleanKey);
+
+  const now = Date.now();
+  const notCooling = liveModels.filter((m) => {
+    const until = geminiCooldownCache.get(`${kh}:${m}`);
+    if (!until || until <= now) {
+      geminiCooldownCache.delete(`${kh}:${m}`);
+      return true;
+    }
+    return false;
+  });
+  const pool = notCooling.length > 0 ? notCooling : liveModels;
+
+  const preferred = opts?.requestedModel ? resolveGeminiModelId(opts.requestedModel) : null;
+  const cachedWorking = geminiWorkingCache.get(kh);
+  const validWorking =
+    cachedWorking && cachedWorking.expiresAt > now && pool.includes(cachedWorking.model)
+      ? cachedWorking.model
+      : null;
+
+  const ordered = [
+    ...(validWorking ? [validWorking] : []),
+    ...(preferred && pool.includes(preferred) ? [preferred] : []),
+    ...pool,
+  ].filter((m, idx, arr) => arr.indexOf(m) === idx);
+
+  if (validWorking || !opts?.probeIfUncached) {
+    return ordered.slice(0, 6);
+  }
+
+  for (const model of ordered.slice(0, 4)) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${cleanKey}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': cleanKey,
+          },
+          signal: AbortSignal.timeout(3500),
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: 'OK' }] }],
+            generationConfig: { maxOutputTokens: 4 },
+          }),
+        },
+      );
+      if (res.ok) {
+        markGeminiModelResult(cleanKey, model, true, res.status);
+        return [model, ...ordered.filter((m) => m !== model)].slice(0, 6);
+      }
+      markGeminiModelResult(cleanKey, model, false, res.status);
+    } catch {
+      // Probe next model cleanly
+    }
+  }
+
+  return ordered.slice(0, 6);
+}
+
+export async function fetchAvailableGroqModels(
+  apiKey: string,
+  opts?: { visionOnly?: boolean; requestedModel?: string | null },
+): Promise<string[]> {
+  const cleanKey = (apiKey || '').trim();
+  const visionDefaults = [
+    'meta-llama/llama-4-scout-17b-16e-instruct',
+    'meta-llama/llama-4-maverick-17b-128e-instruct',
+  ];
+  const textDefaults = [
+    'llama-3.3-70b-versatile',
+    'llama-3.1-8b-instant',
+    'openai/gpt-oss-120b',
+  ];
+  if (!cleanKey) {
+    return opts?.visionOnly ? visionDefaults : textDefaults;
+  }
+
+  const kh = hashKey(cleanKey);
+  const cached = groqListCache.get(kh);
+  let liveIds: string[] =
+    cached && cached.expiresAt > Date.now() ? cached.models : [];
+
+  if (liveIds.length === 0) {
+    try {
+      const res = await fetch('https://api.groq.com/openai/v1/models', {
+        headers: { Authorization: `Bearer ${cleanKey}` },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as { data?: Array<{ id?: string }> };
+        liveIds = (json.data || [])
+          .map((m) => String(m?.id || '').trim())
+          .filter(
+            (id) =>
+              Boolean(id) &&
+              !/whisper|guard|safeguard|tts|orpheus|playai/i.test(id),
+          );
+        if (liveIds.length > 0) {
+          setBounded(groqListCache, kh, {
+            models: liveIds,
+            expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
+          });
+        }
+      }
+    } catch {
+      // Fall back below
+    }
+  }
+
+  if (liveIds.length === 0) {
+    return opts?.visionOnly ? visionDefaults : textDefaults;
+  }
+
+  if (opts?.visionOnly) {
+    const liveVision = liveIds.filter((id) =>
+      /llama-4|vision|maverick|scout/i.test(id),
+    );
+    const rankedVision = [
+      ...visionDefaults.filter((d) => liveVision.includes(d)),
+      ...liveVision.filter((id) => !visionDefaults.includes(id)),
+    ];
+    return rankedVision.length > 0 ? rankedVision : visionDefaults;
+  }
+
+  const liveText = liveIds.filter((id) => !/vision/i.test(id));
+  const preferred =
+    opts?.requestedModel &&
+    opts.requestedModel !== 'auto' &&
+    !opts.requestedModel.startsWith('gemini-') &&
+    liveText.includes(opts.requestedModel)
+      ? [opts.requestedModel]
+      : [];
+  const rankedText = [
+    ...preferred,
+    ...textDefaults.filter((d) => liveText.includes(d)),
+    ...liveText.filter((id) => !textDefaults.includes(id) && !preferred.includes(id)),
+  ];
+  return rankedText.length > 0 ? rankedText.slice(0, 5) : textDefaults;
+}
 
 export function resolveGeminiModelId(requested?: string | null): string {
   const raw = (requested || '').trim();
@@ -113,21 +438,10 @@ export async function callGroqChatCompletion(params: {
   temperature?: number;
   maxTokens?: number;
 }): Promise<{ text: string; modelUsed: string }> {
-  const defaults = [
-    'llama-3.3-70b-versatile',
-    'llama-3.1-8b-instant',
-    'openai/gpt-oss-120b',
-  ];
-  const candidateModels =
-    params.requestedModel &&
-    params.requestedModel !== 'auto' &&
-    !params.requestedModel.startsWith('gemini-') &&
-    !params.requestedModel.includes('/')
-      ? [
-          params.requestedModel,
-          ...defaults.filter((m) => m !== params.requestedModel),
-        ]
-      : defaults;
+  const candidateModels = await fetchAvailableGroqModels(params.apiKey, {
+    visionOnly: false,
+    requestedModel: params.requestedModel,
+  });
 
   let lastErr: Error | null = null;
   for (const model of candidateModels) {
