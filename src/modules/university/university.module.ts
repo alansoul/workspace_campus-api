@@ -11,6 +11,7 @@ import { MailService } from '../iam/services/mail.service.js';
 import { JwtAuthGuard } from '../iam/guards/jwt-auth.guard.js';
 import { RolesGuard } from '../iam/guards/roles.guard.js';
 import { IamModule } from '../iam/iam.module.js';
+import { CloudStorageService } from '../../common/storage/cloud-storage.service.js';
 
 @Module({
   imports: [IamModule],
@@ -19,6 +20,7 @@ import { IamModule } from '../iam/iam.module.js';
     UniversityService,
     CampusEmailSyncService,
     AcademicSyncProfileService,
+    CloudStorageService,
     PrismaService,
     PasswordService,
     OtpService,

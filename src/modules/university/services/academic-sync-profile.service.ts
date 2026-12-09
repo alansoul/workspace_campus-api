@@ -2,10 +2,15 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import * as crypto from 'crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { basename, resolve } from 'node:path';
 import { PrismaService } from '../../../prisma.service.js';
+import { CloudStorageService } from '../../../common/storage/cloud-storage.service.js';
 import {
   callHuggingFaceVisionOrText,
   markGeminiModelResult,
@@ -233,7 +238,12 @@ function extractDateStringFromText(text: string, fallbackDate: Date): string {
 
 @Injectable()
 export class AcademicSyncProfileService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly logger = new Logger(AcademicSyncProfileService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly cloudStorage?: CloudStorageService,
+  ) {}
 
   // ==========================================================
   // 1. INSTITUTIONAL DOMAIN VALIDATION (STRICT CAMPUS MATCH)
@@ -628,31 +638,84 @@ export class AcademicSyncProfileService {
     mimeType: string;
     data: Buffer;
     uploadedById: string;
+    folder?: string;
+    preferCloud?: boolean;
   }): Promise<string> {
     if (input.data.byteLength > 20 * 1024 * 1024) {
       throw new BadRequestException('Attachment exceeds maximum 20MB limit.');
     }
 
-    await (this.prisma as any).storedChatFile.upsert({
-      where: { fileName: input.fileName },
-      create: {
-        fileName: input.fileName,
-        originalName: input.originalName.slice(0, 250),
-        mimeType: input.mimeType.slice(0, 150) || 'application/octet-stream',
-        sizeBytes: input.data.byteLength,
-        data: input.data,
-        uploadedById: input.uploadedById,
-      },
-      update: {
-        originalName: input.originalName.slice(0, 250),
-        mimeType: input.mimeType.slice(0, 150) || 'application/octet-stream',
-        sizeBytes: input.data.byteLength,
-        data: input.data,
-        uploadedById: input.uploadedById,
-      },
-    });
+    const cleanMime = input.mimeType.slice(0, 150) || 'application/octet-stream';
+    const isPdf =
+      cleanMime === 'application/pdf' || input.fileName.toLowerCase().endsWith('.pdf');
 
-    return `${getBackendBaseUrl()}/api/chat/files/${encodeURIComponent(input.fileName)}`;
+    // 1. Upload directly to persistent object storage (Cloudinary / R2) when preferred or for binary media
+    if (input.preferCloud && this.cloudStorage) {
+      const cloudRes = await this.cloudStorage.uploadBuffer({
+        buffer: input.data,
+        fileName: input.fileName,
+        mimeType: cleanMime,
+        folder: input.folder || 'northstar/university',
+      });
+      if (cloudRes?.url) {
+        return isPdf
+          ? `${getBackendBaseUrl()}/api/chat/proxy-file?url=${encodeURIComponent(cloudRes.url)}&name=${encodeURIComponent(input.originalName || input.fileName)}`
+          : cloudRes.url;
+      }
+    }
+
+    // 2. Persist in PostgreSQL StoredChatFile safely (guarded so DB/pooler bytea limits never throw 500)
+    const storedRepo = (this.prisma as any).storedChatFile;
+    if (storedRepo?.upsert && input.data.byteLength <= 6 * 1024 * 1024) {
+      try {
+        await storedRepo.upsert({
+          where: { fileName: input.fileName },
+          create: {
+            fileName: input.fileName,
+            originalName: input.originalName.slice(0, 250),
+            mimeType: cleanMime,
+            sizeBytes: input.data.byteLength,
+            data: input.data,
+            uploadedById: input.uploadedById,
+          },
+          update: {
+            originalName: input.originalName.slice(0, 250),
+            mimeType: cleanMime,
+            sizeBytes: input.data.byteLength,
+            data: input.data,
+            uploadedById: input.uploadedById,
+          },
+        });
+        return `${getBackendBaseUrl()}/api/chat/files/${encodeURIComponent(input.fileName)}`;
+      } catch (err) {
+        this.logger.warn(
+          `StoredChatFile DB upsert failed for ${input.fileName}, falling back to cloud/disk: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    // 3. Fallback to persistent CloudStorage even if not originally preferred
+    if (this.cloudStorage) {
+      const cloudRes = await this.cloudStorage.uploadBuffer({
+        buffer: input.data,
+        fileName: input.fileName,
+        mimeType: cleanMime,
+        folder: input.folder || 'northstar/university',
+      });
+      if (cloudRes?.url) {
+        return isPdf
+          ? `${getBackendBaseUrl()}/api/chat/proxy-file?url=${encodeURIComponent(cloudRes.url)}&name=${encodeURIComponent(input.originalName || input.fileName)}`
+          : cloudRes.url;
+      }
+    }
+
+    // 4. Local disk fallback matching ChatController's /api/chat/files/:name route
+    const safeDiskName = basename(input.fileName).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const uploadDir = resolve(process.cwd(), 'uploads', 'chat');
+    await mkdir(uploadDir, { recursive: true });
+    await writeFile(resolve(uploadDir, safeDiskName), input.data);
+
+    return `${getBackendBaseUrl()}/api/chat/files/${encodeURIComponent(safeDiskName)}`;
   }
 
   async processGmailMessages30Days(input: {
@@ -1742,6 +1805,8 @@ export class AcademicSyncProfileService {
       mimeType: mime || (isPdf ? 'application/pdf' : 'image/png'),
       data: buf,
       uploadedById: userId,
+      folder: `northstar/university/${dto.kind}`,
+      preferCloud: !isPdf,
     });
 
     return {
@@ -2049,17 +2114,21 @@ export class AcademicSyncProfileService {
       const safeName = decodeURIComponent(url.split('/').pop()?.split('?')[0] || '');
       let loadedFromDb = false;
       if (safeName) {
-        const stored = await (this.prisma as any).storedChatFile.findUnique({
-          where: { fileName: safeName },
-        });
-        if (stored?.data && Buffer.byteLength(stored.data) <= 5 * 1024 * 1024) {
-          parts.push({
-            inlineData: {
-              mimeType: stored.mimeType || 'image/jpeg',
-              data: Buffer.from(stored.data).toString('base64'),
-            },
+        try {
+          const stored = await (this.prisma as any).storedChatFile?.findUnique?.({
+            where: { fileName: safeName },
           });
-          loadedFromDb = true;
+          if (stored?.data && Buffer.byteLength(stored.data) <= 5 * 1024 * 1024) {
+            parts.push({
+              inlineData: {
+                mimeType: stored.mimeType || 'image/jpeg',
+                data: Buffer.from(stored.data).toString('base64'),
+              },
+            });
+            loadedFromDb = true;
+          }
+        } catch {
+          loadedFromDb = false;
         }
       }
 

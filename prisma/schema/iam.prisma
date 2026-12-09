@@ -154,6 +154,7 @@ model User {
   payouts             Payout[]
   ledgerAccounts      LedgerAccount[]
   auditLogs           AuditLog[]
+  linkedEmails        UserLinkedEmail[]
 
   createdAt           DateTime      @default(now())
   updatedAt           DateTime      @updatedAt
@@ -292,6 +293,20 @@ model OrganizationMember {
   @@unique([organizationId, userId])
   @@index([userId])
   @@schema("iam")
+}
+
+model UserLinkedEmail {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  email     String   @unique
+  kind      String   @default("GMAIL")
+  verified  Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@schema("iam")
+  @@map("user_linked_emails")
 }
 
 enum Role {

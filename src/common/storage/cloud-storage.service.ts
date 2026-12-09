@@ -11,6 +11,13 @@ export interface CloudUploadInput {
   folder?: string;
 }
 
+export interface CloudBufferUploadInput {
+  buffer: Buffer;
+  fileName: string;
+  mimeType: string;
+  folder?: string;
+}
+
 export interface CloudUploadResult {
   provider: StorageProviderKind;
   url: string;
@@ -72,6 +79,53 @@ export class CloudStorageService {
   }
 
   /**
+   * Attempts persistent upload of an in-memory Buffer to R2/S3 or Cloudinary;
+   * returns null if unconfigured or if upload fails.
+   */
+  async uploadBuffer(input: CloudBufferUploadInput): Promise<CloudUploadResult | null> {
+    const folder = (input.folder || 'northstar/uploads').replace(/^\/+|\/+$/g, '');
+    const r2 = this.getR2Config();
+    if (r2.configured) {
+      try {
+        return await this.uploadToS3Compatible(
+          {
+            fileName: input.fileName,
+            mimeType: input.mimeType,
+            body: input.buffer,
+          },
+          folder,
+          r2,
+        );
+      } catch (err) {
+        this.logger.warn(
+          `R2/S3 buffer upload failed, falling back: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const cloudinary = this.getCloudinaryConfig();
+    if (cloudinary.configured) {
+      try {
+        return await this.uploadToCloudinary(
+          {
+            fileName: input.fileName,
+            mimeType: input.mimeType,
+            body: input.buffer,
+          },
+          folder,
+          cloudinary,
+        );
+      } catch (err) {
+        this.logger.warn(
+          `Cloudinary buffer upload failed, falling back: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    return null;
+  }
+
+  /**
    * Attempts persistent upload to R2/S3 or Cloudinary; returns null if unconfigured
    * or if upload fails (caller cleanly falls back to local /api/chat/files/:name).
    */
@@ -80,7 +134,12 @@ export class CloudStorageService {
     const r2 = this.getR2Config();
     if (r2.configured) {
       try {
-        const res = await this.uploadToS3Compatible(input, folder, r2);
+        const body = await readFile(input.localPath);
+        const res = await this.uploadToS3Compatible(
+          { fileName: input.fileName, mimeType: input.mimeType, body },
+          folder,
+          r2,
+        );
         await unlink(input.localPath).catch(() => null);
         return res;
       } catch (err) {
@@ -93,7 +152,12 @@ export class CloudStorageService {
     const cloudinary = this.getCloudinaryConfig();
     if (cloudinary.configured) {
       try {
-        const res = await this.uploadToCloudinary(input, folder, cloudinary);
+        const body = await readFile(input.localPath);
+        const res = await this.uploadToCloudinary(
+          { fileName: input.fileName, mimeType: input.mimeType, body },
+          folder,
+          cloudinary,
+        );
         await unlink(input.localPath).catch(() => null);
         return res;
       } catch (err) {
@@ -107,11 +171,11 @@ export class CloudStorageService {
   }
 
   private async uploadToS3Compatible(
-    input: CloudUploadInput,
+    input: { fileName: string; mimeType: string; body: Buffer },
     folder: string,
     cfg: ReturnType<CloudStorageService['getR2Config']>,
   ): Promise<CloudUploadResult> {
-    const body = await readFile(input.localPath);
+    const { body } = input;
     const objectKey = `${folder}/${input.fileName}`;
     const encodedKey = objectKey
       .split('/')
@@ -173,7 +237,7 @@ export class CloudStorageService {
         'x-amz-date': amzDate,
         Authorization: authorization,
       },
-      body,
+      body: new Uint8Array(body),
       signal: AbortSignal.timeout(25000),
     });
 
@@ -212,11 +276,11 @@ export class CloudStorageService {
   }
 
   private async uploadToCloudinary(
-    input: CloudUploadInput,
+    input: { fileName: string; mimeType: string; body: Buffer },
     folder: string,
     cfg: ReturnType<CloudStorageService['getCloudinaryConfig']>,
   ): Promise<CloudUploadResult> {
-    const fileBytes = await readFile(input.localPath);
+    const fileBytes = input.body;
     const timestamp = Math.floor(Date.now() / 1000).toString();
     const resourceType = this.resolveCloudinaryResourceType(input.fileName, input.mimeType);
     const signaturePayload = `folder=${folder}&timestamp=${timestamp}${cfg.apiSecret}`;
@@ -224,7 +288,7 @@ export class CloudStorageService {
 
     const cleanMime = (input.mimeType || 'application/octet-stream').split(';')[0].trim();
     const form = new FormData();
-    form.append('file', new Blob([fileBytes], { type: cleanMime }), input.fileName);
+    form.append('file', new Blob([new Uint8Array(fileBytes)], { type: cleanMime }), input.fileName);
     form.append('api_key', cfg.apiKey);
     form.append('timestamp', timestamp);
     form.append('folder', folder);

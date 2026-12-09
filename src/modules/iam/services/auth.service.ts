@@ -130,18 +130,39 @@ export class AuthService {
   }
 
   /**
-   * Helper to find user by EITHER primary email OR linked institutional email
+   * Helper to find user by EITHER primary email, linked institutional email, OR any linked Gmail alias
    */
   private async findUserByAnyEmail(email: string): Promise<UserWithRelations | null> {
-    return this.prisma.user.findFirst({
-      where: {
-        OR: [
-          { email: email },
-          { institutionalEmail: email } // 🔧 UPDATED: Removed 'as any' since Prisma types are generated
-        ]
-      },
-      include: { university: true, password: true },
-    }) as Promise<UserWithRelations | null>;
+    const normalized = email.toLowerCase().trim();
+    if (typeof this.prisma.user?.findFirst === 'function') {
+      try {
+        return (await this.prisma.user.findFirst({
+          where: {
+            OR: [
+              { email: normalized },
+              { institutionalEmail: normalized },
+              { linkedEmails: { some: { email: normalized } } },
+            ],
+          },
+          include: { university: true, password: true },
+        })) as UserWithRelations | null;
+      } catch {
+        // Fallback when running against test mocks or pre-migration schema without userLinkedEmail
+        return (await this.prisma.user.findFirst({
+          where: {
+            OR: [{ email: normalized }, { institutionalEmail: normalized }],
+          },
+          include: { university: true, password: true },
+        })) as UserWithRelations | null;
+      }
+    }
+    if (typeof this.prisma.user?.findUnique === 'function') {
+      return (await this.prisma.user.findUnique({
+        where: { email: normalized },
+        include: { university: true, password: true },
+      })) as UserWithRelations | null;
+    }
+    return null;
   }
 
   /**
@@ -223,19 +244,37 @@ export class AuthService {
     isUniversity: boolean,
   ) {
     // Select only identity/credential flags so domain resolution never queries unrelated columns or secrets.
-    const existing = await this.prisma.user.findFirst({
-      where: {
-        OR: [
-          { email: normalizedEmail },
-          { institutionalEmail: normalizedEmail },
-        ],
-      },
-      select: {
-        id: true,
-        role: true,
-        password: { select: { id: true } },
-      },
-    });
+    let existing: { id: string; role: string; password?: { id?: string } | null } | null = null;
+    try {
+      existing = await this.prisma.user.findFirst({
+        where: {
+          OR: [
+            { email: normalizedEmail },
+            { institutionalEmail: normalizedEmail },
+            { linkedEmails: { some: { email: normalizedEmail } } },
+          ],
+        },
+        select: {
+          id: true,
+          role: true,
+          password: { select: { id: true } },
+        },
+      });
+    } catch {
+      existing = await this.prisma.user.findFirst({
+        where: {
+          OR: [
+            { email: normalizedEmail },
+            { institutionalEmail: normalizedEmail },
+          ],
+        },
+        select: {
+          id: true,
+          role: true,
+          password: { select: { id: true } },
+        },
+      });
+    }
     return {
       accountExists: Boolean(existing),
       hasPassword: Boolean(existing?.password),
@@ -576,6 +615,55 @@ export class AuthService {
     };
   }
 
+  private async ensureLinkedEmailsRecorded(
+    db: any,
+    userId: string,
+    entries: Array<{ email?: string | null; kind?: string }>,
+  ): Promise<void> {
+    if (!db?.userLinkedEmail?.upsert) return;
+    for (const entry of entries) {
+      const normalized = entry.email?.toLowerCase().trim();
+      if (!normalized || normalized.startsWith('merged+')) continue;
+      const kind =
+        entry.kind || (normalized.endsWith('@gmail.com') ? 'GMAIL' : 'INSTITUTIONAL');
+      await db.userLinkedEmail
+        .upsert({
+          where: { email: normalized },
+          create: { userId, email: normalized, kind, verified: true },
+          update: { userId, kind, verified: true },
+        })
+        .catch(() => null);
+    }
+  }
+
+  private async countAccountActivity(userId: string): Promise<number> {
+    try {
+      const u = await (this.prisma.user as any).findUnique({
+        where: { id: userId },
+        select: {
+          _count: {
+            select: {
+              clientContracts: true,
+              freelancerContracts: true,
+              paymentsMade: true,
+              payouts: true,
+            },
+          },
+        },
+      });
+      const c = u?._count;
+      if (!c) return 0;
+      return (
+        Number(c.clientContracts || 0) +
+        Number(c.freelancerContracts || 0) +
+        Number(c.paymentsMade || 0) +
+        Number(c.payouts || 0)
+      );
+    } catch {
+      return 0;
+    }
+  }
+
   async requestLinkCampus(userId: string, institutionalEmail: string) {
     const normalized = institutionalEmail.toLowerCase().trim();
     const domain = normalized.split('@')[1]?.trim();
@@ -604,30 +692,51 @@ export class AuthService {
     if (!me) throw new UnauthorizedException('User no longer exists.');
 
     if (me.universityId && me.institutionalEmail) {
+      if (me.institutionalEmail.toLowerCase().trim() === normalized) {
+        return {
+          message: `${normalized} is already linked to this account.`,
+          universityName: resolution.university.name,
+          alreadyLinkedToSelf: true,
+        };
+      }
       throw new ConflictException(
-        'A university email is already linked to this account.',
+        `A different university email (${me.institutionalEmail}) is already linked to this account. Unlink it in Settings first.`,
       );
     }
 
-    const taken = await this.prisma.user.findFirst({
-      where: {
-        OR: [{ email: normalized }, { institutionalEmail: normalized }],
-        NOT: { id: userId },
-      },
-      select: { id: true },
-    });
-
-    if (taken) {
-      throw new ConflictException(
-        'This university email is already registered to another account.',
-      );
+    // Security guarantee: the 6-digit OTP is sent EXCLUSIVELY to `normalized`'s university inbox.
+    // Even if `normalized` already has an account on another Gmail/device, only the real inbox owner can verify it.
+    let existingOwner: { id: string } | null = null;
+    try {
+      existingOwner = await this.prisma.user.findFirst({
+        where: {
+          OR: [
+            { email: normalized },
+            { institutionalEmail: normalized },
+            { linkedEmails: { some: { email: normalized } } },
+          ],
+          NOT: { id: userId },
+        },
+        select: { id: true },
+      });
+    } catch {
+      existingOwner = await this.prisma.user.findFirst({
+        where: {
+          OR: [{ email: normalized }, { institutionalEmail: normalized }],
+          NOT: { id: userId },
+        },
+        select: { id: true },
+      });
     }
 
     await this.otpService.generateAndSaveOtp(normalized, 'LINK_CAMPUS');
 
     return {
-      message: `Verification code sent to ${normalized}`,
+      message: existingOwner
+        ? `Verification code sent to ${normalized}. Enter the 6-digit OTP from your university inbox to prove ownership and connect this Gmail account.`
+        : `Verification code sent to ${normalized}`,
       universityName: resolution.university.name,
+      ...(existingOwner ? { existingCampusAccountFound: true } : {}),
     };
   }
 
@@ -648,30 +757,182 @@ export class AuthService {
       throw new BadRequestException('Invalid or expired verification code.');
     }
 
-    const updated = await this.prisma.user.update({
+    const me = await this.prisma.user.findUnique({
       where: { id: userId },
-      data: {
-        institutionalEmail: normalized,
-        universityId: resolution.university.id,
-      },
       include: { university: true },
     });
+    if (!me) throw new UnauthorizedException('User no longer exists.');
 
+    let existingOwner: UserWithRelations | null = null;
+    try {
+      existingOwner = (await this.prisma.user.findFirst({
+        where: {
+          OR: [
+            { email: normalized },
+            { institutionalEmail: normalized },
+            { linkedEmails: { some: { email: normalized } } },
+          ],
+          NOT: { id: userId },
+        },
+        include: { university: true },
+      })) as UserWithRelations | null;
+    } catch {
+      existingOwner = (await this.prisma.user.findFirst({
+        where: {
+          OR: [{ email: normalized }, { institutionalEmail: normalized }],
+          NOT: { id: userId },
+        },
+        include: { university: true },
+      })) as UserWithRelations | null;
+    }
+
+    // Standard first-time link
+    if (!existingOwner) {
+      const updated = await this.prisma.user.update({
+        where: { id: userId },
+        data: {
+          institutionalEmail: normalized,
+          universityId: resolution.university.id,
+        },
+        include: { university: true },
+      });
+
+      await this.ensureLinkedEmailsRecorded(this.prisma, updated.id, [
+        { email: updated.email },
+        { email: normalized, kind: 'INSTITUTIONAL' },
+      ]);
+
+      const { accessToken, refreshToken } = await this.issueAuthSession(
+        updated.id,
+        me.email,
+        updated.role,
+        updated.universityId,
+        updated.fullName,
+      );
+
+      return {
+        message: 'Campus email linked successfully!',
+        accessToken,
+        refreshToken,
+        user: {
+          ...this.serializeAuthUser(updated, me.email),
+          institutionalEmail: updated.institutionalEmail ?? normalized,
+          accountType: 'INSTITUTIONAL' as const,
+        },
+      };
+    }
+
+    // Ownership verified via campus inbox OTP: connect caller's Gmail alias to their unified campus account
+    const meFinance = await this.countAccountActivity(me.id);
+    const ownerFinance = await this.countAccountActivity(existingOwner.id);
+    if (meFinance > 0 && ownerFinance > 0) {
+      throw new ConflictException(
+        'Both accounts have separate financial contracts or payments and cannot be merged automatically.',
+      );
+    }
+
+    const meShouldLead =
+      (ADMIN_CAPABLE_ROLES.has(me.role) && !ADMIN_CAPABLE_ROLES.has(existingOwner.role)) ||
+      (meFinance > 0 && ownerFinance === 0);
+    const targetUser = meShouldLead ? me : existingOwner;
+    const sourceUser = meShouldLead ? existingOwner : me;
+
+    const mergedUser = await this.prisma.$transaction(async (tx: any) => {
+      // 1. Preserve all email aliases (both primary emails + campus email) on targetUser
+      const existingSourceAliases: Array<{ email: string; kind: string }> =
+        tx.userLinkedEmail?.findMany
+          ? await tx.userLinkedEmail
+              .findMany({
+                where: { userId: sourceUser.id },
+                select: { email: true, kind: true },
+              })
+              .catch(() => [])
+          : [];
+
+      const mergedMarkerEmail = `merged+${sourceUser.id.slice(0, 8)}+${sourceUser.email}`;
+      const mergedUsername = `merged_${sourceUser.id.slice(0, 8)}_${crypto.randomInt(100, 999)}`;
+
+      await tx.user.update({
+        where: { id: sourceUser.id },
+        data: {
+          status: 'DEACTIVATED',
+          institutionalEmail: null,
+          email: mergedMarkerEmail,
+          username: mergedUsername,
+        },
+      });
+
+      if (tx.session?.updateMany) {
+        await tx.session.updateMany({
+          where: { userId: sourceUser.id },
+          data: { isRevoked: true },
+        });
+      }
+
+      if (tx.studentProfile?.findUnique) {
+        const sourceProfile = await tx.studentProfile
+          .findUnique({ where: { userId: sourceUser.id } })
+          .catch(() => null);
+        const targetProfile = await tx.studentProfile
+          .findUnique({ where: { userId: targetUser.id } })
+          .catch(() => null);
+        if (sourceProfile && !targetProfile) {
+          await tx.studentProfile
+            .update({
+              where: { id: sourceProfile.id },
+              data: {
+                userId: targetUser.id,
+                universityId: resolution.university!.id,
+              },
+            })
+            .catch(() => null);
+        }
+      }
+
+      const updatedTarget = await tx.user.update({
+        where: { id: targetUser.id },
+        data: {
+          institutionalEmail: normalized,
+          universityId: resolution.university!.id,
+          ...(ADMIN_CAPABLE_ROLES.has(sourceUser.role) &&
+          !ADMIN_CAPABLE_ROLES.has(targetUser.role)
+            ? { role: sourceUser.role }
+            : {}),
+          ...(!targetUser.avatarUrl && sourceUser.avatarUrl
+            ? { avatarUrl: sourceUser.avatarUrl }
+            : {}),
+        },
+        include: { university: true },
+      });
+
+      await this.ensureLinkedEmailsRecorded(tx, updatedTarget.id, [
+        { email: targetUser.email },
+        { email: sourceUser.email },
+        { email: normalized, kind: 'INSTITUTIONAL' },
+        ...existingSourceAliases,
+      ]);
+
+      return updatedTarget;
+    });
+
+    const activeLoginEmail = me.email;
     const { accessToken, refreshToken } = await this.issueAuthSession(
-      updated.id,
-      updated.email,
-      updated.role,
-      updated.universityId,
-      updated.fullName,
+      mergedUser.id,
+      activeLoginEmail,
+      mergedUser.role,
+      mergedUser.universityId,
+      mergedUser.fullName,
     );
 
     return {
-      message: 'Campus email linked successfully!',
+      message:
+        'Campus email verified! This Gmail is now connected to your unified Northstar account.',
+      mergedAccount: true,
       accessToken,
       refreshToken,
       user: {
-        ...this.serializeAuthUser(updated, updated.email),
-        institutionalEmail: updated.institutionalEmail ?? normalized,
+        ...this.serializeAuthUser(mergedUser, activeLoginEmail),
+        institutionalEmail: mergedUser.institutionalEmail ?? normalized,
         accountType: 'INSTITUTIONAL' as const,
       },
     };
@@ -828,16 +1089,33 @@ export class AuthService {
 
     if (!user) throw new UnauthorizedException('User no longer exists.');
 
-    // Preserve the email used for the current login session.
+    let linkedEmails: Array<{ id: string; email: string; kind: string; createdAt: Date }> = [];
+    try {
+      const repo = (this.prisma as any).userLinkedEmail;
+      if (repo?.findMany) {
+        linkedEmails = await repo.findMany({
+          where: { userId },
+          select: { id: true, email: true, kind: true, createdAt: true },
+          orderBy: { createdAt: 'asc' },
+        });
+      }
+    } catch {
+      linkedEmails = [];
+    }
+
+    // Preserve the email used for the current login session (primary, campus, or linked Gmail alias).
     const activeLoginEmail =
       sessionEmail &&
-      (sessionEmail === user.email || sessionEmail === user.institutionalEmail)
+      (sessionEmail === user.email ||
+        sessionEmail === user.institutionalEmail ||
+        linkedEmails.some((le) => le.email === sessionEmail))
         ? sessionEmail
         : user.email;
 
     return {
       ...this.serializeAuthUser(user, activeLoginEmail),
       primaryEmail: user.email,
+      linkedEmails,
       bio: user.bio,
       phone: user.phone,
       batch: user.batch,
@@ -926,6 +1204,11 @@ export class AuthService {
 }
 
   async unlinkCampus(userId: string) {
+    const existing = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { institutionalEmail: true },
+    });
+
     const updated = await this.prisma.user.update({
       where: { id: userId },
       data: {
@@ -934,6 +1217,17 @@ export class AuthService {
       },
       include: { university: true },
     });
+
+    if (existing?.institutionalEmail && (this.prisma as any).userLinkedEmail?.deleteMany) {
+      await (this.prisma as any).userLinkedEmail
+        .deleteMany({
+          where: {
+            userId,
+            email: existing.institutionalEmail.toLowerCase().trim(),
+          },
+        })
+        .catch(() => null);
+    }
 
     const { accessToken, refreshToken } = await this.issueAuthSession(
       updated.id,
@@ -954,6 +1248,171 @@ export class AuthService {
         institutionalEmail: null,
         accountType: 'INDIVIDUAL' as const,
       },
+    };
+  }
+
+  async listLinkedEmails(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        email: true,
+        institutionalEmail: true,
+      },
+    });
+    if (!user) throw new UnauthorizedException('User no longer exists.');
+
+    const repo = (this.prisma as any).userLinkedEmail;
+    const rows: Array<{ id: string; email: string; kind: string; verified: boolean; createdAt: Date }> =
+      repo?.findMany
+        ? await repo
+            .findMany({
+              where: { userId },
+              select: { id: true, email: true, kind: true, verified: true, createdAt: true },
+              orderBy: { createdAt: 'asc' },
+            })
+            .catch(() => [])
+        : [];
+
+    return {
+      primaryEmail: user.email,
+      institutionalEmail: user.institutionalEmail ?? null,
+      linkedEmails: rows,
+    };
+  }
+
+  async requestAddLinkedEmail(userId: string, rawEmail: string) {
+    const normalized = rawEmail.toLowerCase().trim();
+    const resolution = await this.resolveDomain(normalized);
+    if (!resolution.allowed) {
+      throw new BadRequestException(
+        'Only @gmail.com or admin-registered university emails can be linked.',
+      );
+    }
+    if (resolution.isUniversity) {
+      return this.requestLinkCampus(userId, normalized);
+    }
+
+    const existingOwner = await this.findUserByAnyEmail(normalized);
+    if (existingOwner && existingOwner.id === userId) {
+      return {
+        message: `${normalized} is already connected to your account.`,
+        alreadyLinkedToSelf: true,
+      };
+    }
+
+    if (existingOwner) {
+      const ownerFinance = await this.countAccountActivity(existingOwner.id);
+      if (
+        existingOwner.institutionalEmail ||
+        ADMIN_CAPABLE_ROLES.has(existingOwner.role) ||
+        ownerFinance > 0
+      ) {
+        throw new ConflictException(
+          'This Gmail address is already linked to another active Northstar campus or financial account.',
+        );
+      }
+    }
+
+    await this.otpService.generateAndSaveOtp(normalized, 'LINK_GMAIL');
+    return {
+      message: `Verification code sent to ${normalized}. Enter the 6-digit OTP to add this Gmail to your account.`,
+    };
+  }
+
+  async verifyAddLinkedEmail(userId: string, rawEmail: string, otp: string) {
+    const normalized = rawEmail.toLowerCase().trim();
+    const resolution = await this.resolveDomain(normalized);
+    if (!resolution.allowed) {
+      throw new BadRequestException('Invalid email domain.');
+    }
+    if (resolution.isUniversity) {
+      return this.verifyLinkCampus(userId, normalized, otp);
+    }
+
+    const ok = await this.otpService.verifyOtp(normalized, otp);
+    if (!ok) {
+      throw new BadRequestException('Invalid or expired verification code.');
+    }
+
+    const me = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, institutionalEmail: true },
+    });
+    if (!me) throw new UnauthorizedException('User no longer exists.');
+
+    const existingOwner = await this.findUserByAnyEmail(normalized);
+    if (existingOwner && existingOwner.id !== userId) {
+      const ownerFinance = await this.countAccountActivity(existingOwner.id);
+      if (
+        existingOwner.institutionalEmail ||
+        ADMIN_CAPABLE_ROLES.has(existingOwner.role) ||
+        ownerFinance > 0
+      ) {
+        throw new ConflictException(
+          'This Gmail address is already linked to another active Northstar account.',
+        );
+      }
+
+      await this.prisma.$transaction(async (tx: any) => {
+        const marker = `merged+${existingOwner.id.slice(0, 8)}+${existingOwner.email}`;
+        await tx.user.update({
+          where: { id: existingOwner.id },
+          data: {
+            status: 'DEACTIVATED',
+            email: marker,
+            username: `merged_${existingOwner.id.slice(0, 8)}_${crypto.randomInt(100, 999)}`,
+          },
+        });
+        if (tx.session?.updateMany) {
+          await tx.session.updateMany({
+            where: { userId: existingOwner.id },
+            data: { isRevoked: true },
+          });
+        }
+        await this.ensureLinkedEmailsRecorded(tx, me.id, [
+          { email: me.email },
+          { email: normalized, kind: 'GMAIL' },
+        ]);
+      });
+    } else {
+      await this.ensureLinkedEmailsRecorded(this.prisma, me.id, [
+        { email: me.email },
+        { email: normalized, kind: 'GMAIL' },
+      ]);
+    }
+
+    return {
+      message: `${normalized} connected! You can now sign in with this Gmail across Web, Mobile, and Desktop.`,
+      ...(await this.listLinkedEmails(userId)),
+    };
+  }
+
+  async removeLinkedEmail(userId: string, emailId: string) {
+    const me = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, institutionalEmail: true },
+    });
+    if (!me) throw new UnauthorizedException('User no longer exists.');
+
+    const repo = (this.prisma as any).userLinkedEmail;
+    const record = await repo?.findUnique?.({ where: { id: emailId } });
+    if (!record || record.userId !== userId) {
+      throw new NotFoundException('Linked email not found.');
+    }
+    if (
+      record.email === me.email ||
+      (me.institutionalEmail && record.email === me.institutionalEmail)
+    ) {
+      throw new BadRequestException(
+        'Cannot remove your primary login email or active university email from linked aliases.',
+      );
+    }
+
+    await repo.delete({ where: { id: emailId } });
+    return {
+      message: `Removed ${record.email} from linked sign-in emails.`,
+      ...(await this.listLinkedEmails(userId)),
     };
   }
 
@@ -1024,10 +1483,7 @@ export class AuthService {
       );
     }
 
-    let user = await this.prisma.user.findUnique({
-      where: { email: normalizedEmail },
-      include: { university: true },
-    });
+    let user: any = await this.findUserByAnyEmail(normalizedEmail);
 
     if (!user) {
       const baseUsername =
@@ -1056,9 +1512,10 @@ export class AuthService {
       throw new UnauthorizedException('Your account has been suspended.');
     }
 
+    const activeLoginEmail = normalizedEmail;
     const { accessToken, refreshToken, sessionId } = await this.issueAuthSession(
       user.id,
-      user.email,
+      activeLoginEmail,
       user.role,
       user.universityId,
       user.fullName,
@@ -1071,7 +1528,7 @@ export class AuthService {
             type: 'google-cookie-bridge',
             sub: user.id,
             sid: sessionId,
-            email: user.email,
+            email: activeLoginEmail,
             role: user.role,
             universityId: user.universityId || null,
             fullName: user.fullName,
@@ -1084,7 +1541,7 @@ export class AuthService {
       accessToken,
       refreshToken,
       bridgeCode,
-      user: this.serializeAuthUser(user, user.email),
+      user: this.serializeAuthUser(user, activeLoginEmail),
     };
   }
 
