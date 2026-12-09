@@ -20,13 +20,16 @@ async function bootstrap() {
   // Large chat files (up to 100MB) are streamed via Multer in chat.controller.ts.
   app.use(
     express.json({
-      limit: '16mb',
+      limit: '12mb',
       verify: (req: express.Request & { rawBody?: Buffer }, _res, buf) => {
-        req.rawBody = buf;
+        // Retain raw body buffer strictly for payment/webhook HMAC verification to avoid double-buffering big uploads in RAM
+        if (req.originalUrl?.includes('webhook')) {
+          req.rawBody = buf;
+        }
       },
     }),
   );
-  app.use(express.urlencoded({ extended: true, limit: '16mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '12mb' }));
 
   // Configure Helmet to allow cross-origin communication between port 3000 and port 4000
   app.use(
