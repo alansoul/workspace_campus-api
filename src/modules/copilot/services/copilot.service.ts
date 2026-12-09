@@ -1,8 +1,13 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service.js';
 import {
+  areAllGeminiDefaultsCooling,
+  callGroqChatCompletion,
+  callHuggingFaceChatCompletion,
+  callHuggingFaceVisionOrText,
   fetchAvailableGeminiModels,
   fetchAvailableGroqModels,
+  fetchAvailableHuggingFaceModels,
   fetchLiveWebSearchContext,
   getCachedOrDefaultGeminiModels,
   getLiveCurrentDateContext,
@@ -1228,21 +1233,66 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
       };
     }
 
-    // Prefer Gemini first when binary images/video-frames/PDFs are uploaded in `system` auto mode
-    if (
-      opts.provider === 'system' &&
-      hasBinaryMedia &&
-      process.env.GEMINI_API_KEY
-    ) {
-      return this.executeGemini(
-        process.env.GEMINI_API_KEY,
-        opts.systemPrompt,
-        opts.userPrompt,
-        opts.requestedModel,
-        historyMessages,
-        opts.attachments,
-        Boolean(opts.enableGoogleSearch),
+    // Prefer Hugging Face Vision / PDF extraction first when HUGGINGFACE_API_KEY is configured,
+    // falling back to Gemini when HF is unset or fails
+    if (opts.provider === 'system' && hasBinaryMedia) {
+      const firstBinary = (opts.attachments || []).find(
+        (a) =>
+          Boolean(a.dataUrlOrBase64) &&
+          (a.mimeType.startsWith('image/') ||
+            a.mimeType === 'application/pdf' ||
+            a.mimeType.startsWith('audio/') ||
+            a.mimeType.startsWith('video/')),
       );
+      const hfMediaKey = process.env.HUGGINGFACE_API_KEY?.trim();
+      if (
+        hfMediaKey &&
+        firstBinary?.dataUrlOrBase64 &&
+        (process.env.AI_PRIMARY_PROVIDER !== 'gemini' ||
+          areAllGeminiDefaultsCooling(process.env.GEMINI_API_KEY))
+      ) {
+        try {
+          const cleanB64 = firstBinary.dataUrlOrBase64
+            .replace(/^data:.*?;base64,/, '')
+            .replace(/[\r\n\s]/g, '');
+          const webGrounded = await getWebSystemPrompt();
+          const hfMediaRes = await callHuggingFaceVisionOrText({
+            apiKey: hfMediaKey,
+            prompt: opts.userPrompt,
+            cleanBase64: cleanB64,
+            mimeType: firstBinary.mimeType,
+            systemPrompt: webGrounded.prompt,
+          });
+          if (hfMediaRes?.text) {
+            return {
+              text: hfMediaRes.text,
+              modelUsed: hfMediaRes.modelUsed,
+              webCitations: webGrounded.citations,
+            };
+          }
+        } catch (hfErr) {
+          this.logger.warn(
+            `Primary HuggingFace binary media failed, trying Gemini fallback: ${hfErr instanceof Error ? hfErr.message : String(hfErr)}`,
+          );
+        }
+      }
+      if (process.env.GEMINI_API_KEY) {
+        try {
+          return await this.executeGemini(
+            process.env.GEMINI_API_KEY,
+            opts.systemPrompt,
+            opts.userPrompt,
+            opts.requestedModel,
+            historyMessages,
+            opts.attachments,
+            Boolean(opts.enableGoogleSearch),
+          );
+        } catch (gemErr) {
+          this.logger.warn(
+            `Gemini binary media failed: ${gemErr instanceof Error ? gemErr.message : String(gemErr)}`,
+          );
+        }
+      }
     }
 
     // 2. Groq Cloud
@@ -1318,17 +1368,35 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
 
     // 3. Hugging Face Inference Router
     if (opts.provider === 'huggingface' || key?.startsWith('hf_')) {
-      const defaults = [
-        'Qwen/Qwen2.5-7B-Instruct',
-        'meta-llama/Llama-3.2-3B-Instruct',
-        'mistralai/Mistral-7B-Instruct-v0.3',
-      ];
-      const hfModels =
-        opts.requestedModel && opts.requestedModel.includes('/')
-          ? [opts.requestedModel, ...defaults.filter((m) => m !== opts.requestedModel)]
-          : defaults;
+      const hfModels = await fetchAvailableHuggingFaceModels(key, {
+        visionOnly: false,
+        requestedModel: opts.requestedModel,
+      });
 
       const webGrounded = await getWebSystemPrompt();
+      if (hasBinaryMedia) {
+        const firstBinary = (opts.attachments || []).find((a) => Boolean(a.dataUrlOrBase64));
+        if (firstBinary?.dataUrlOrBase64) {
+          const cleanB64 = firstBinary.dataUrlOrBase64
+            .replace(/^data:.*?;base64,/, '')
+            .replace(/[\r\n\s]/g, '');
+          const hfMediaRes = await callHuggingFaceVisionOrText({
+            apiKey: key,
+            prompt: opts.userPrompt,
+            cleanBase64: cleanB64,
+            mimeType: firstBinary.mimeType,
+            systemPrompt: webGrounded.prompt,
+          });
+          if (hfMediaRes?.text) {
+            return {
+              text: hfMediaRes.text,
+              modelUsed: hfMediaRes.modelUsed,
+              webCitations: webGrounded.citations,
+            };
+          }
+        }
+      }
+
       let lastHfErr: Error | null = null;
       for (const model of hfModels) {
         try {
@@ -1338,6 +1406,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
               'Content-Type': 'application/json',
               Authorization: `Bearer ${key}`,
             },
+            signal: AbortSignal.timeout(18000),
             body: JSON.stringify({
               model,
               messages: [
@@ -1367,8 +1436,66 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
       }
 
       if (process.env.GEMINI_API_KEY) {
-        return this.executeGemini(
-          process.env.GEMINI_API_KEY,
+        try {
+          return await this.executeGemini(
+            process.env.GEMINI_API_KEY,
+            opts.systemPrompt,
+            opts.userPrompt,
+            opts.requestedModel,
+            historyMessages,
+            opts.attachments,
+            Boolean(opts.enableGoogleSearch),
+          );
+        } catch {
+          // Fall through
+        }
+      }
+
+      throw lastHfErr || new Error('HuggingFace Serverless inference failed');
+    }
+
+    // 4. System auto mode: prefer Hugging Face Router when HUGGINGFACE_API_KEY is configured
+    // (or requestedModel uses HuggingFace org/model format), falling back to Gemini -> Groq.
+    const geminiKey = key || process.env.GEMINI_API_KEY || '';
+    const systemHfKey = process.env.HUGGINGFACE_API_KEY?.trim();
+    if (
+      opts.provider === 'system' &&
+      systemHfKey &&
+      (opts.requestedModel?.includes('/') ||
+        !geminiKey ||
+        areAllGeminiDefaultsCooling(geminiKey) ||
+        process.env.AI_PRIMARY_PROVIDER !== 'gemini')
+    ) {
+      try {
+        const webGrounded = await getWebSystemPrompt();
+        const hfRes = await callHuggingFaceChatCompletion({
+          apiKey: systemHfKey,
+          messages: [
+            { role: 'system', content: webGrounded.prompt },
+            ...historyMessages.map((m) => ({
+              role: m.role as 'user' | 'assistant',
+              content: m.content,
+            })),
+            { role: 'user', content: opts.userPrompt },
+          ],
+          requestedModel: opts.requestedModel?.includes('/') ? opts.requestedModel : undefined,
+        });
+        return {
+          text: hfRes.text,
+          modelUsed: hfRes.modelUsed,
+          webCitations: webGrounded.citations,
+        };
+      } catch (hfErr) {
+        this.logger.warn(
+          `Primary HuggingFace chat failed in system mode, falling back to Gemini/Groq: ${hfErr instanceof Error ? hfErr.message : String(hfErr)}`,
+        );
+      }
+    }
+
+    if (geminiKey) {
+      try {
+        return await this.executeGemini(
+          geminiKey,
           opts.systemPrompt,
           opts.userPrompt,
           opts.requestedModel,
@@ -1376,23 +1503,57 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
           opts.attachments,
           Boolean(opts.enableGoogleSearch),
         );
+      } catch (gemErr) {
+        if (opts.provider !== 'system') {
+          throw gemErr;
+        }
+        this.logger.warn(
+          `Gemini failed in system mode, falling back to HuggingFace/Groq: ${gemErr instanceof Error ? gemErr.message : String(gemErr)}`,
+        );
       }
-
-      throw lastHfErr || new Error('HuggingFace Serverless inference failed');
     }
 
-    // 4. Google Gemini API (Default or BYO Key)
-    const geminiKey = key || process.env.GEMINI_API_KEY || '';
-    if (geminiKey) {
-      return this.executeGemini(
-        geminiKey,
-        opts.systemPrompt,
-        opts.userPrompt,
-        opts.requestedModel,
-        historyMessages,
-        opts.attachments,
-        Boolean(opts.enableGoogleSearch),
-      );
+    if (opts.provider === 'system' && systemHfKey) {
+      const webGrounded = await getWebSystemPrompt();
+      const hfRes = await callHuggingFaceChatCompletion({
+        apiKey: systemHfKey,
+        messages: [
+          { role: 'system', content: webGrounded.prompt },
+          ...historyMessages.map((m) => ({
+            role: m.role as 'user' | 'assistant',
+            content: m.content,
+          })),
+          { role: 'user', content: opts.userPrompt },
+        ],
+        requestedModel: opts.requestedModel,
+      });
+      return {
+        text: hfRes.text,
+        modelUsed: hfRes.modelUsed,
+        webCitations: webGrounded.citations,
+      };
+    }
+
+    const fallbackGroqKey = process.env.GROQ_API_KEY?.trim();
+    if (opts.provider === 'system' && fallbackGroqKey) {
+      const webGrounded = await getWebSystemPrompt();
+      const groqRes = await callGroqChatCompletion({
+        apiKey: fallbackGroqKey,
+        messages: [
+          { role: 'system', content: webGrounded.prompt },
+          ...historyMessages.map((m) => ({
+            role: m.role as 'user' | 'assistant',
+            content: m.content,
+          })),
+          { role: 'user', content: opts.userPrompt },
+        ],
+        requestedModel: opts.requestedModel,
+      });
+      return {
+        text: groqRes.text,
+        modelUsed: groqRes.modelUsed,
+        webCitations: webGrounded.citations,
+      };
     }
 
     throw new Error('No AI provider API key found. Please configure a key in the Model Engine panel.');
