@@ -2,6 +2,7 @@ import { BadRequestException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { describe, expect, it, vi } from 'vitest';
 import { AuthService } from '../../../src/modules/iam/services/auth.service.js';
+import { ChatService } from '../../../src/modules/chat/chat.service.js';
 import { AcademicSyncProfileService } from '../../../src/modules/university/services/academic-sync-profile.service.js';
 
 describe('Multi-Gmail University Email Linking & Resilient Asset Uploads', () => {
@@ -257,5 +258,87 @@ describe('Multi-Gmail University Email Linking & Resilient Asset Uploads', () =>
     expect(loginRes.user.id).toBe('user-primary');
     expect(loginRes.user.institutionalEmail).toBe('rohan26100@iiitnr.edu.in');
     expect(loginRes.user.email).toBe('rohan.backup@gmail.com');
+  });
+
+  it('automatically syncs connected Gmail and Drive accounts without manual clicks via runAutomaticWorkspaceSync', async () => {
+    const prismaMock = {
+      universityIntegration: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            userId: 'user-auto-1',
+            provider: 'google_gmail',
+            accessToken: 'tok-gmail',
+            refreshToken: 'ref-gmail',
+            email: 'student@iiitnr.edu.in',
+          },
+          {
+            userId: 'user-auto-1',
+            provider: 'google_drive',
+            accessToken: 'tok-drive',
+            refreshToken: 'ref-drive',
+            email: 'student@iiitnr.edu.in',
+          },
+        ]),
+      },
+      user: {
+        findUnique: vi.fn().mockResolvedValue({
+          universityId: 'uni-iiitnr',
+          branch: 'CSE',
+          semester: 1,
+        }),
+      },
+    };
+
+    const service = new AcademicSyncProfileService(prismaMock as any);
+    const gmailSpy = vi
+      .spyOn(service, 'processGmailMessages30Days')
+      .mockResolvedValue({ success: true } as any);
+    const driveSpy = vi
+      .spyOn(service, 'runDriveSync')
+      .mockResolvedValue({ success: true } as any);
+
+    const summary = await service.runAutomaticWorkspaceSync();
+    expect(summary.ran).toBe(true);
+    expect(summary.usersProcessed).toBe(1);
+    expect(summary.gmailSyncedCount).toBe(1);
+    expect(summary.driveSyncedCount).toBe(1);
+    expect(gmailSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: 'user-auto-1',
+        universityId: 'uni-iiitnr',
+        accessToken: 'tok-gmail',
+        refreshToken: 'ref-gmail',
+      }),
+    );
+    expect(driveSpy).toHaveBeenCalledWith(
+      'user-auto-1',
+      'uni-iiitnr',
+      'CSE',
+      1,
+      expect.any(Object),
+    );
+  });
+
+  it('resolves legacy stale /api/chat/files/gmail-* URLs to healed Cloudinary URLs automatically', async () => {
+    const prismaMock = {
+      notice: {
+        findFirst: vi.fn().mockResolvedValue({
+          attachmentUrl:
+            'https://workspace-campus-api.onrender.com/api/chat/proxy-file?url=https%3A%2F%2Fres.cloudinary.com%2Fdemo%2Fraw%2Fupload%2Fv1%2Fnorthstar%2Facademics%2Fdocuments%2Fletter.pdf&name=letter.pdf',
+        }),
+      },
+      assignment: { findFirst: vi.fn() },
+      exam: { findFirst: vi.fn() },
+      practical: { findFirst: vi.fn() },
+    };
+
+    const chatService = new ChatService(prismaMock as any);
+    const resolved = await chatService.resolveRepairedAcademicAttachmentUrl(
+      'gmail-1a254d99add3-1796748143019-Letter.pdf',
+      'uni-iiitnr',
+    );
+    expect(resolved).toBe(
+      'https://res.cloudinary.com/demo/raw/upload/v1/northstar/academics/documents/letter.pdf',
+    );
   });
 });

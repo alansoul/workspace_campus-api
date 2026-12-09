@@ -566,6 +566,7 @@ export class UniversityController {
   @Get('notices')
   @UseGuards(JwtAuthGuard)
   getNotices(@CurrentUser() user: AuthenticatedUser) {
+    this.academicSyncProfile?.triggerBackgroundSyncForUser?.(user.sub, user.universityId);
     return this.universityService.getNotices(user.universityId);
   }
 
@@ -620,6 +621,7 @@ export class UniversityController {
   @Get('assignments')
   @UseGuards(JwtAuthGuard)
   getAssignments(@CurrentUser() user: AuthenticatedUser) {
+    this.academicSyncProfile?.triggerBackgroundSyncForUser?.(user.sub, user.universityId);
     return this.universityService.getAssignments(user.universityId);
   }
 
@@ -1268,6 +1270,7 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   @Get('exams')
   @UseGuards(JwtAuthGuard)
   getExams(@CurrentUser() user: AuthenticatedUser) {
+    this.academicSyncProfile?.triggerBackgroundSyncForUser?.(user.sub, user.universityId);
     return this.universityService.getExams(user.universityId);
   }
 

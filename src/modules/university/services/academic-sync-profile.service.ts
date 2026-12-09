@@ -4,6 +4,8 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
   Optional,
 } from '@nestjs/common';
 import * as crypto from 'crypto';
@@ -237,13 +239,214 @@ function extractDateStringFromText(text: string, fallbackDate: Date): string {
 }
 
 @Injectable()
-export class AcademicSyncProfileService {
+export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(AcademicSyncProfileService.name);
+  private autoSyncBootTimer: ReturnType<typeof setTimeout> | null = null;
+  private autoSyncInterval: ReturnType<typeof setInterval> | null = null;
+  private autoSyncInFlight = false;
+  private readonly lastUserSyncAt = new Map<string, number>();
 
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly cloudStorage?: CloudStorageService,
   ) {}
+
+  onModuleInit() {
+    if (
+      process.env.VITEST ||
+      process.env.NODE_ENV === 'test' ||
+      process.env.ENABLE_AUTO_ACADEMIC_SYNC === 'false'
+    ) {
+      return;
+    }
+
+    // 1. Auto-heal & sync all connected campus accounts 12s after backend boot (zero manual clicks)
+    this.autoSyncBootTimer = setTimeout(() => {
+      void this.runAutomaticWorkspaceSync();
+    }, 12_000);
+    this.autoSyncBootTimer.unref?.();
+
+    // 2. Keep all connected Gmail & Drive notices/exams/assignments/PDFs fresh every 30 minutes
+    this.autoSyncInterval = setInterval(() => {
+      void this.runAutomaticWorkspaceSync();
+    }, 30 * 60 * 1000);
+    this.autoSyncInterval.unref?.();
+  }
+
+  onModuleDestroy() {
+    if (this.autoSyncBootTimer) {
+      clearTimeout(this.autoSyncBootTimer);
+      this.autoSyncBootTimer = null;
+    }
+    if (this.autoSyncInterval) {
+      clearInterval(this.autoSyncInterval);
+      this.autoSyncInterval = null;
+    }
+  }
+
+  private getGmailEnvCreds() {
+    const clean = (v?: string) => (v ? v.replace(/^"|"$/g, '').trim() : '');
+    return {
+      clientId: clean(process.env.GOOGLE_GMAIL_CLIENT_ID) || clean(process.env.GOOGLE_CLIENT_ID),
+      clientSecret:
+        clean(process.env.GOOGLE_GMAIL_CLIENT_SECRET) || clean(process.env.GOOGLE_CLIENT_SECRET),
+    };
+  }
+
+  private getDriveEnvCreds() {
+    const clean = (v?: string) => (v ? v.replace(/^"|"$/g, '').trim() : '');
+    return {
+      clientId:
+        clean(process.env.GOOGLE_DRIVE_CLIENT_ID) ||
+        clean(process.env.GOOGLE_GMAIL_CLIENT_ID) ||
+        clean(process.env.GOOGLE_CLIENT_ID),
+      clientSecret:
+        clean(process.env.GOOGLE_DRIVE_CLIENT_SECRET) ||
+        clean(process.env.GOOGLE_GMAIL_CLIENT_SECRET) ||
+        clean(process.env.GOOGLE_CLIENT_SECRET),
+    };
+  }
+
+  triggerBackgroundSyncForUser(userId: string, universityId?: string | null) {
+    if (
+      !userId ||
+      process.env.VITEST ||
+      process.env.NODE_ENV === 'test' ||
+      process.env.ENABLE_AUTO_ACADEMIC_SYNC === 'false'
+    ) {
+      return;
+    }
+    const now = Date.now();
+    const prev = this.lastUserSyncAt.get(userId) || 0;
+    if (now - prev < 15 * 60 * 1000) return;
+
+    this.lastUserSyncAt.set(userId, now);
+    void this.syncSingleUserIntegrations(userId, universityId).catch((err) => {
+      this.logger.warn(
+        `Background user auto-sync skipped for ${userId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+  }
+
+  async syncSingleUserIntegrations(
+    userId: string,
+    explicitUniversityId?: string | null,
+  ): Promise<{ gmailSynced: boolean; driveSynced: boolean }> {
+    const integrationRepo = (this.prisma as any).universityIntegration;
+    if (!integrationRepo?.findMany) {
+      return { gmailSynced: false, driveSynced: false };
+    }
+
+    const [user, creds] = await Promise.all([
+      this.prisma.user.findUnique({
+        where: { id: userId },
+        select: { universityId: true, branch: true, semester: true },
+      }),
+      integrationRepo.findMany({
+        where: { userId, provider: { in: ['google_gmail', 'google_drive'] } },
+      }),
+    ]);
+
+    const universityId = explicitUniversityId || user?.universityId;
+    if (!universityId || !Array.isArray(creds) || creds.length === 0) {
+      return { gmailSynced: false, driveSynced: false };
+    }
+
+    let gmailSynced = false;
+    let driveSynced = false;
+
+    const gmailCred = creds.find((c: any) => c.provider === 'google_gmail');
+    if (gmailCred && (gmailCred.accessToken || gmailCred.refreshToken)) {
+      try {
+        const gmailRes = await this.processGmailMessages30Days({
+          userId,
+          universityId,
+          accessToken: gmailCred.accessToken || '',
+          refreshToken: gmailCred.refreshToken,
+          connectedEmail: gmailCred.email || null,
+          oauthCreds: this.getGmailEnvCreds(),
+        });
+        gmailSynced = Boolean(gmailRes?.success);
+      } catch (err) {
+        this.logger.warn(
+          `Auto Gmail sync failed for ${userId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const driveCred = creds.find((c: any) => c.provider === 'google_drive');
+    if (driveCred && (driveCred.accessToken || driveCred.refreshToken)) {
+      try {
+        const driveRes = await this.runDriveSync(
+          userId,
+          universityId,
+          user?.branch || 'CSE',
+          user?.semester || 1,
+          this.getDriveEnvCreds(),
+        );
+        driveSynced = Boolean(driveRes?.success);
+      } catch (err) {
+        this.logger.warn(
+          `Auto Drive sync failed for ${userId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    this.lastUserSyncAt.set(userId, Date.now());
+    return { gmailSynced, driveSynced };
+  }
+
+  async runAutomaticWorkspaceSync(): Promise<{
+    ran: boolean;
+    usersProcessed: number;
+    gmailSyncedCount: number;
+    driveSyncedCount: number;
+  }> {
+    if (this.autoSyncInFlight) {
+      return { ran: false, usersProcessed: 0, gmailSyncedCount: 0, driveSyncedCount: 0 };
+    }
+    const integrationRepo = (this.prisma as any).universityIntegration;
+    if (!integrationRepo?.findMany) {
+      return { ran: false, usersProcessed: 0, gmailSyncedCount: 0, driveSyncedCount: 0 };
+    }
+
+    this.autoSyncInFlight = true;
+    let usersProcessed = 0;
+    let gmailSyncedCount = 0;
+    let driveSyncedCount = 0;
+
+    try {
+      const integrations = await integrationRepo.findMany({
+        where: { provider: { in: ['google_gmail', 'google_drive'] } },
+        select: { userId: true },
+        take: 40,
+      });
+      const uniqueUserIds = Array.from(
+        new Set((integrations || []).map((row: any) => row.userId).filter(Boolean)),
+      ) as string[];
+
+      for (const uid of uniqueUserIds) {
+        usersProcessed += 1;
+        const result = await this.syncSingleUserIntegrations(uid);
+        if (result.gmailSynced) gmailSyncedCount += 1;
+        if (result.driveSynced) driveSyncedCount += 1;
+      }
+
+      if (usersProcessed > 0) {
+        this.logger.log(
+          `Auto-sync completed across ${usersProcessed} user(s): gmail=${gmailSyncedCount}, drive=${driveSyncedCount}`,
+        );
+      }
+      return { ran: true, usersProcessed, gmailSyncedCount, driveSyncedCount };
+    } catch (err) {
+      this.logger.warn(
+        `Automatic workspace sync sweep failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return { ran: false, usersProcessed, gmailSyncedCount, driveSyncedCount };
+    } finally {
+      this.autoSyncInFlight = false;
+    }
+  }
 
   // ==========================================================
   // 1. INSTITUTIONAL DOMAIN VALIDATION (STRICT CAMPUS MATCH)
