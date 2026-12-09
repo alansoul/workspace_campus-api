@@ -419,6 +419,51 @@ export class ChatController {
       return res.send(Buffer.from(stored.data));
     }
 
+    // Stale legacy cached Gmail URL fallback: stream healed Cloudinary/cloud asset automatically
+    const repairedUrl =
+      typeof this.chatService.resolveRepairedAcademicAttachmentUrl === 'function'
+        ? await this.chatService.resolveRepairedAcademicAttachmentUrl(
+            safeName,
+            user?.universityId,
+          )
+        : null;
+    if (repairedUrl) {
+      let bytes: Buffer | null = null;
+      let resolvedMime = extMimeMap[ext] || 'application/octet-stream';
+      if (repairedUrl.includes('cloudinary.com')) {
+        const asset = await this.cloudStorage?.fetchCloudinaryBytes(repairedUrl);
+        if (asset?.bytes?.length) {
+          bytes = asset.bytes;
+          if (asset.contentType && asset.contentType !== 'application/octet-stream') {
+            resolvedMime = asset.contentType;
+          }
+        }
+      }
+      if (!bytes) {
+        try {
+          const upstream = await fetch(repairedUrl, { signal: AbortSignal.timeout(20000) });
+          if (upstream.ok) {
+            const buf = Buffer.from(await upstream.arrayBuffer());
+            if (buf.length > 0) {
+              bytes = buf;
+              const ct = upstream.headers.get('content-type');
+              if (ct && !ct.includes('application/octet-stream')) resolvedMime = ct;
+            }
+          }
+        } catch {
+          bytes = null;
+        }
+      }
+      if (bytes) {
+        res.setHeader('Content-Type', resolvedMime);
+        res.setHeader(
+          'Content-Disposition',
+          `${!isSafeInline || forceDownload ? 'attachment' : 'inline'}; filename="${safeName}"`,
+        );
+        return res.send(bytes);
+      }
+    }
+
     return res.status(404).json({
       error: 'FILE_NOT_FOUND',
       message: 'This uploaded file is no longer available on the server. Please re-upload and resend it.',

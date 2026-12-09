@@ -1193,6 +1193,58 @@ export class ChatService implements OnModuleInit {
     }
   }
 
+  /**
+   * Resolves a stale legacy `/api/chat/files/gmail-<msgIdPrefix>-...` filename to its
+   * repaired cloud/proxy URL from synced Notice, Assignment, Exam, or Practical records.
+   */
+  async resolveRepairedAcademicAttachmentUrl(
+    fileName: string,
+    universityId?: string | null,
+  ): Promise<string | null> {
+    const match = fileName.match(/^gmail-([a-zA-Z0-9]+)-/);
+    if (!match) return null;
+    const externalPrefix = `gmail-${match[1]}`;
+    const where: Record<string, unknown> = {
+      externalId: { startsWith: externalPrefix },
+      ...(universityId ? { universityId } : {}),
+    };
+
+    const unwrapCloudUrl = (raw?: string | null): string | null => {
+      const url = (raw || '').trim();
+      if (!url || url.includes('/api/chat/files/') || url.startsWith('data:')) {
+        return null;
+      }
+      if (url.includes('/api/chat/proxy-file')) {
+        try {
+          const parsed = new URL(
+            url.startsWith('http') ? url : `https://workspace-campus-api.onrender.com${url}`,
+          );
+          const inner = parsed.searchParams.get('url');
+          if (inner && /^https?:\/\//i.test(inner)) return inner;
+        } catch {
+          return null;
+        }
+      }
+      return /^https?:\/\//i.test(url) ? url : null;
+    };
+
+    const p = this.prisma as any;
+    const tables = ['notice', 'assignment', 'exam', 'practical'];
+    for (const tbl of tables) {
+      try {
+        const row = await p[tbl]?.findFirst?.({
+          where,
+          select: { attachmentUrl: true },
+        });
+        const unwrapped = unwrapCloudUrl(row?.attachmentUrl);
+        if (unwrapped) return unwrapped;
+      } catch {
+        // Ignore single-table failure and check next entity
+      }
+    }
+    return null;
+  }
+
   registerPendingUpload(safeName: string, userId: string): void {
     if (!safeName || !userId) return;
     if (this.pendingUploadOwners.size >= 5000) {
