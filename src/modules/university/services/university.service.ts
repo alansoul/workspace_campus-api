@@ -12,6 +12,7 @@ import { OtpService } from '../../iam/services/otp.service.js';
 import {
   buildBatchBranchKey,
   cleanAcademicMessageText,
+  computeIiitSubjectCredits,
   sanitizeTimetableDays,
 } from '../utils/academic-text.utils.js';
 import {
@@ -961,6 +962,7 @@ export class UniversityService {
     semester: number;
     batch?: string;
     schedule: any;
+    subjects?: any[];
     roomNo?: string;
     effectiveDate?: string;
     universityId?: string;
@@ -970,7 +972,8 @@ export class UniversityService {
     }
     const universityId = dto.universityId;
     const semester = Number(dto.semester);
-    const branchKey = buildBatchBranchKey(dto.branch, dto.batch);
+    const cleanBranch = (dto.branch || 'CSE').trim().toUpperCase();
+    const branchKey = buildBatchBranchKey(cleanBranch, dto.batch);
     const cleanedSchedule = sanitizeTimetableDays(dto.schedule);
 
     const saved = await (this.prisma as any).timetable.upsert({
@@ -995,9 +998,121 @@ export class UniversityService {
         effectiveDate: dto.effectiveDate || null,
       },
     });
+
+    // Synchronize PostgreSQL SubjectCatalog whenever the branch timetable is deployed
+    // so Web, Mobile, and Desktop Subjects & Credits match the uploaded PDF automatically.
+    try {
+      const existingCatalogCount = await (this.prisma as any).subjectCatalog.count({
+        where: { universityId, branch: cleanBranch, semester },
+      });
+
+      if (branchKey === cleanBranch || existingCatalogCount === 0) {
+        const subjectMap = new Map<
+          string,
+          { code: string; name: string; faculty?: string; room?: string; weeklyHours: number }
+        >();
+
+        if (Array.isArray(dto.subjects) && dto.subjects.length > 0) {
+          for (const sub of dto.subjects) {
+            const name = String(sub?.name || sub?.subjectName || '').trim();
+            if (!name) continue;
+            const code = String(
+              sub?.code || name.replace(/[^A-Za-z0-9]/g, '').slice(0, 6).toUpperCase() || 'SUB101',
+            )
+              .trim()
+              .slice(0, 30);
+            subjectMap.set(`${code}:${name.toLowerCase()}`, {
+              code,
+              name: name.slice(0, 155),
+              faculty: sub?.faculty ? String(sub.faculty).slice(0, 115) : undefined,
+              room: sub?.room ? String(sub.room).slice(0, 55) : dto.roomNo || undefined,
+              weeklyHours: Math.max(1, Number(sub?.classesPerWeek ?? sub?.weeklyHours ?? 4) || 4),
+            });
+          }
+        } else {
+          for (const day of cleanedSchedule) {
+            const slots = Array.isArray(day?.slots) ? day.slots : [];
+            for (const slot of slots) {
+              const name = String(slot?.subjectName || '').trim();
+              if (!name) continue;
+              const code = String(
+                slot?.code || name.replace(/[^A-Za-z0-9]/g, '').slice(0, 6).toUpperCase() || 'SUB101',
+              )
+                .trim()
+                .slice(0, 30);
+              const key = `${code}:${name.toLowerCase()}`;
+              const prev = subjectMap.get(key);
+              if (prev) {
+                prev.weeklyHours += 1;
+              } else {
+                subjectMap.set(key, {
+                  code,
+                  name: name.slice(0, 155),
+                  faculty: slot?.faculty ? String(slot.faculty).slice(0, 115) : undefined,
+                  room: slot?.room ? String(slot.room).slice(0, 55) : dto.roomNo || undefined,
+                  weeklyHours: 1,
+                });
+              }
+            }
+          }
+        }
+
+        if (subjectMap.size > 0) {
+          if (branchKey === cleanBranch) {
+            await (this.prisma as any).subjectCatalog.deleteMany({
+              where: {
+                universityId,
+                branch: cleanBranch,
+                semester,
+                source: 'timetable',
+              },
+            });
+          }
+          for (const item of subjectMap.values()) {
+            const credits = computeIiitSubjectCredits(
+              item.name,
+              item.code,
+              item.weeklyHours,
+            );
+            await (this.prisma as any).subjectCatalog.upsert({
+              where: {
+                universityId_branch_semester_code: {
+                  universityId,
+                  branch: cleanBranch,
+                  semester,
+                  code: item.code,
+                },
+              },
+              create: {
+                universityId,
+                branch: cleanBranch,
+                semester,
+                code: item.code,
+                name: item.name,
+                faculty: item.faculty || null,
+                room: item.room || null,
+                weeklyHours: item.weeklyHours,
+                credits,
+                source: 'timetable',
+              },
+              update: {
+                name: item.name,
+                weeklyHours: item.weeklyHours,
+                credits,
+                ...(item.faculty ? { faculty: item.faculty } : {}),
+                ...(item.room ? { room: item.room } : {}),
+              },
+            });
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: timetable itself already persisted cleanly
+    }
+
     return {
       ...saved,
-      branch: dto.branch,
+      branch: cleanBranch,
       batch: dto.batch || 'All',
       schedule: sanitizeTimetableDays(saved.schedule),
     };

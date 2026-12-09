@@ -36,6 +36,7 @@ COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/scripts ./scripts
 
 ENV NODE_ENV=production
+ENV NODE_OPTIONS="--max-old-space-size=320"
 EXPOSE 4000
 
-CMD ["sh", "-c", "node scripts/sync-db.mjs && exec node dist/main.js"]
+CMD ["sh", "-c", "node --max-old-space-size=128 scripts/sync-db.mjs && exec node --max-old-space-size=320 dist/main.js"]

@@ -911,6 +911,10 @@ export class SaveTimetableDto {
   @IsOptional()
   @MaxLength(60)
   effectiveDate?: string;
+
+  @IsArray()
+  @IsOptional()
+  subjects?: unknown[];
 }
 
 export class ParseTimetableDocumentDto {

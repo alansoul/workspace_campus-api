@@ -7,7 +7,7 @@ interface L1Entry<T = unknown> {
   expiresAt: number;
 }
 
-const MAX_L1_ENTRIES = 2000;
+const MAX_L1_ENTRIES = 250;
 
 export interface CacheStats {
   backend: 'ioredis' | 'upstash' | 'memory';
@@ -79,17 +79,28 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
       this.tcpRedis?.disconnect();
     }
     this.tcpRedis = null;
+    this.l1.clear();
+    this.inflight.clear();
   }
 
   private setL1<T>(key: string, value: T, ttlSeconds: number): void {
     if (ttlSeconds <= 0) return;
+    const now = Date.now();
     if (this.l1.has(key)) {
       this.l1.delete(key);
     } else if (this.l1.size >= MAX_L1_ENTRIES) {
-      const oldestKey = this.l1.keys().next().value;
-      if (oldestKey !== undefined) this.l1.delete(oldestKey);
+      for (const [k, entry] of this.l1.entries()) {
+        if (entry.expiresAt <= now) {
+          this.l1.delete(k);
+        }
+      }
+      while (this.l1.size >= MAX_L1_ENTRIES) {
+        const oldestKey = this.l1.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.l1.delete(oldestKey);
+      }
     }
-    this.l1.set(key, { value, expiresAt: Date.now() + ttlSeconds * 1000 });
+    this.l1.set(key, { value, expiresAt: now + ttlSeconds * 1000 });
   }
 
   async get<T>(key: string): Promise<T | null> {

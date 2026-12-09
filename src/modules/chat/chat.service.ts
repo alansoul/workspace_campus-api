@@ -1149,7 +1149,7 @@ export class ChatService implements OnModuleInit {
     uploadedById?: string;
   }): Promise<boolean> {
     const repo = (this.prisma as any).storedChatFile;
-    if (!repo?.upsert || !input.data || input.data.byteLength > 25 * 1024 * 1024) {
+    if (!repo?.upsert || !input.data || input.data.byteLength > 10 * 1024 * 1024) {
       return false;
     }
     try {

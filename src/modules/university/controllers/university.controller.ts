@@ -747,6 +747,7 @@ export class UniversityController {
       semester: Number(dto.semester) || 1,
       batch: dto.batch,
       schedule: dto.schedule,
+      subjects: dto.subjects,
       roomNo: dto.roomNo,
       effectiveDate: dto.effectiveDate,
       universityId: targetUniversityId,
@@ -757,9 +758,11 @@ export class UniversityController {
       this.chatGateway.server
         .to(`university:${targetUniversityId}`)
         .emit('timetable:updated', {
-          branch: dto.branch || 'CSE',
+          branch: saved.branch || dto.branch || 'CSE',
           semester: Number(dto.semester) || 1,
           batch: dto.batch || 'All',
+          roomNo: saved.roomNo || dto.roomNo || '',
+          effectiveDate: saved.effectiveDate || dto.effectiveDate || '',
           universityId: targetUniversityId,
         });
     }
@@ -789,7 +792,7 @@ export class UniversityController {
     if (params.mimeType.startsWith('image/')) {
       const visionModels = [
         'meta-llama/llama-4-scout-17b-16e-instruct',
-        'llama-3.2-90b-vision-preview',
+        'meta-llama/llama-4-maverick-17b-128e-instruct',
       ];
       for (const model of visionModels) {
         try {
@@ -802,8 +805,9 @@ export class UniversityController {
             signal: AbortSignal.timeout(18000),
             body: JSON.stringify({
               model,
-              temperature: 0.15,
+              temperature: 0.1,
               max_tokens: 3200,
+              response_format: { type: 'json_object' },
               messages: [
                 {
                   role: 'user',
@@ -828,6 +832,14 @@ export class UniversityController {
           // try next model
         }
       }
+      // Never feed binary image bytes as text to text-only LLMs (prevents "I'm unable..." gibberish errors)
+      return null;
+    }
+
+    const isPdfOrText =
+      params.mimeType === 'application/pdf' || params.mimeType.startsWith('text/');
+    if (!isPdfOrText) {
+      return null;
     }
 
     const extractedText = this.extractReadableTextFromBase64Document(params.cleanBase64);
@@ -837,11 +849,16 @@ export class UniversityController {
           apiKey: groqKey,
           messages: [
             {
+              role: 'system',
+              content:
+                'You are a strict JSON API. Reply ONLY with a single raw valid JSON object matching the schema. Never include conversational prose.',
+            },
+            {
               role: 'user',
               content: `${params.prompt}\n\nDocument text content:\n${extractedText.slice(0, 12000)}`,
             },
           ],
-          temperature: 0.15,
+          temperature: 0.1,
           maxTokens: 3200,
         });
         if (res?.text) {
@@ -950,36 +967,45 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
     };
 
     const normalizeExtractedTimetable = (rawText: string, modelUsed: string) => {
-      const cleanJson = rawText
-        .replace(/^```json\s*/i, '')
-        .replace(/^```\s*/i, '')
-        .replace(/```\s*$/, '')
-        .replace(/^[\s\S]*?(\{[\s\S]*\})[\s\S]*$/, '$1')
-        .trim();
-
-      const parsed = JSON.parse(cleanJson);
-      if (Array.isArray(parsed?.timetable)) {
+      try {
+        const stripped = rawText
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/```\s*$/g, '')
+          .trim();
+        const firstBrace = stripped.indexOf('{');
+        const lastBrace = stripped.lastIndexOf('}');
+        if (firstBrace < 0 || lastBrace <= firstBrace) {
+          return null;
+        }
+        const candidateJson = stripped.slice(firstBrace, lastBrace + 1);
+        const parsed = JSON.parse(candidateJson);
+        if (!Array.isArray(parsed?.timetable) || parsed.timetable.length === 0) {
+          return null;
+        }
         parsed.timetable = sanitizeTimetableDays(parsed.timetable);
+        if (Array.isArray(parsed?.subjects)) {
+          parsed.subjects = parsed.subjects.map((sub: any, idx: number) => ({
+            ...sub,
+            id: sub?.id || `sub-${idx + 1}`,
+            credits: computeIiitSubjectCredits(
+              String(sub?.name || ''),
+              String(sub?.code || ''),
+              Number(sub?.classesPerWeek || 4),
+            ),
+          }));
+        }
+        return {
+          success: true,
+          data: parsed,
+          modelUsed,
+        };
+      } catch {
+        return null;
       }
-      if (Array.isArray(parsed?.subjects)) {
-        parsed.subjects = parsed.subjects.map((sub: any, idx: number) => ({
-          ...sub,
-          id: sub?.id || `sub-${idx + 1}`,
-          credits: computeIiitSubjectCredits(
-            String(sub?.name || ''),
-            String(sub?.code || ''),
-            Number(sub?.classesPerWeek || 4),
-          ),
-        }));
-      }
-      return {
-        success: true,
-        data: parsed,
-        modelUsed,
-      };
     };
 
-    let lastError = 'Unable to parse timetable with AI.';
+    let lastError = 'Unable to extract timetable JSON from the uploaded file.';
 
     if (apiKey) {
       for (const model of GEMINI_SAFE_MODEL_CASCADE) {
@@ -992,7 +1018,7 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
                 'Content-Type': 'application/json',
                 'x-goog-api-key': apiKey,
               },
-              signal: AbortSignal.timeout(16000),
+              signal: AbortSignal.timeout(22000),
               body: JSON.stringify(requestPayload),
             },
           );
@@ -1004,9 +1030,14 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
             continue;
           }
 
-          const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text;
+          const rawText = json.candidates?.[0]?.content?.parts
+            ?.map((p: any) => p?.text || '')
+            .filter(Boolean)
+            .join('');
           if (rawText) {
-            return normalizeExtractedTimetable(rawText, model);
+            const normalized = normalizeExtractedTimetable(rawText, model);
+            if (normalized) return normalized;
+            lastError = `AI (${model}) could not read a clear timetable grid from this file.`;
           }
         } catch (err: unknown) {
           lastError = err instanceof Error ? err.message : 'Request failed';
@@ -1022,7 +1053,9 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
         mimeType,
       });
       if (groqRes?.rawText) {
-        return normalizeExtractedTimetable(groqRes.rawText, groqRes.modelUsed);
+        const normalized = normalizeExtractedTimetable(groqRes.rawText, groqRes.modelUsed);
+        if (normalized) return normalized;
+        lastError = `AI Vision could not read structured timetable slots from this file.`;
       }
     } catch (err: unknown) {
       lastError = err instanceof Error ? err.message : lastError;
