@@ -278,21 +278,33 @@ export class ChatController {
         : 'http://localhost:4000');
 
     // Upload to persistent object storage (Cloudinary / R2) FIRST so binary blobs never bloat Neon PostgreSQL
+    const cloudFolder =
+      this.cloudStorage?.resolveDomainFolder?.(
+        'chat',
+        file.originalname || file.filename,
+        file.mimetype,
+      ) || `northstar/chat/${fileType.toLowerCase()}`;
     const cloudResult = this.cloudStorage
       ? await this.cloudStorage.uploadFile({
           localPath: file.path,
           fileName: file.filename,
           mimeType: file.mimetype,
-          folder: `northstar/chat/${fileType.toLowerCase()}`,
+          folder: cloudFolder,
         })
       : null;
 
-    const isPdfOrDoc = fileType === 'PDF' || fileType === 'DOCUMENT';
     if (cloudResult) {
+      const isPdfOrDoc = fileType === 'PDF' || fileType === 'DOCUMENT';
       const resolvedUrl =
-        isPdfOrDoc && cloudResult.provider === 'cloudinary'
+        this.cloudStorage?.resolveDeliveryUrl?.(
+          cloudResult,
+          file.originalname || file.filename,
+          file.mimetype,
+          backendUrl,
+        ) ||
+        (isPdfOrDoc && cloudResult.provider === 'cloudinary'
           ? `${backendUrl}/api/chat/proxy-file?url=${encodeURIComponent(cloudResult.url)}&name=${encodeURIComponent(file.originalname || file.filename)}`
-          : cloudResult.url;
+          : cloudResult.url);
       return {
         fileUrl: resolvedUrl,
         fileName: file.originalname,

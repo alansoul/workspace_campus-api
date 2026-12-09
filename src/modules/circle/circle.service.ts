@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service.js';
 import { CacheService } from '../../common/cache/cache.service.js';
+import { CloudStorageService } from '../../common/storage/cloud-storage.service.js';
 import { ChatGateway } from '../chat/chat.gateway.js';
 import { ChatService } from '../chat/chat.service.js';
 import { ChatReadStateStore } from '../chat/chat-read-state.store.js';
@@ -41,6 +42,7 @@ export class CircleService {
     @Optional() private readonly readState?: ChatReadStateStore,
     @Optional() private readonly messageSearch?: ChatMessageSearchStore,
     @Optional() private readonly cache?: CacheService,
+    @Optional() private readonly cloudStorage?: CloudStorageService,
   ) {}
 
   /**
@@ -357,13 +359,22 @@ export class CircleService {
           cleaned.startsWith('http://') ||
           cleaned.startsWith('/chat/files/') ||
           cleaned.startsWith('/api/chat/files/') ||
+          cleaned.startsWith('/api/chat/proxy-file') ||
           cleaned.startsWith('data:image/png;base64,') ||
           cleaned.startsWith('data:image/jpeg;base64,') ||
           cleaned.startsWith('data:image/webp;base64,');
         if (!isSafeUrl) {
           throw new BadRequestException('Invalid profile photo URL.');
         }
-        userUpdates.avatarUrl = cleaned;
+        const materialized = await this.cloudStorage?.materializeUrlOrUploadDataUri?.(
+          cleaned,
+          {
+            domain: 'profiles',
+            subBucket: 'avatars',
+            filePrefix: `avatar-${userId.slice(0, 8)}`,
+          },
+        );
+        userUpdates.avatarUrl = materialized || cleaned;
       }
     }
 

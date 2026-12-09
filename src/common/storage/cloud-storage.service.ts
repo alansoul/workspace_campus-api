@@ -3,6 +3,7 @@ import * as crypto from 'node:crypto';
 import { readFile, unlink } from 'node:fs/promises';
 
 export type StorageProviderKind = 'r2_s3' | 'cloudinary' | 'local';
+export type StorageAssetCategory = 'image' | 'media' | 'document';
 
 export interface CloudUploadInput {
   localPath: string;
@@ -22,7 +23,57 @@ export interface CloudUploadResult {
   provider: StorageProviderKind;
   url: string;
   key?: string;
+  assetCategory?: StorageAssetCategory;
 }
+
+function getBackendBaseUrl(explicitBaseUrl?: string): string {
+  const raw =
+    explicitBaseUrl ||
+    process.env.BACKEND_URL ||
+    (process.env.NODE_ENV === 'production'
+      ? 'https://workspace-campus-api.onrender.com'
+      : 'http://localhost:4000');
+  return raw.replace(/\/+$/, '');
+}
+
+const IMAGE_EXTS = new Set([
+  'jpg',
+  'jpeg',
+  'png',
+  'webp',
+  'gif',
+  'avif',
+  'bmp',
+  'tif',
+  'tiff',
+  'ico',
+  'heic',
+  'heif',
+]);
+
+const MEDIA_EXTS = new Set([
+  'mp4',
+  'webm',
+  'mov',
+  'm4v',
+  'mkv',
+  'avi',
+  'mpeg',
+  'mpg',
+  '3gp',
+  'mp3',
+  'wav',
+  'm4a',
+  'aac',
+  'ogg',
+  'oga',
+  'opus',
+  'flac',
+  'wma',
+  'aiff',
+  'mid',
+  'midi',
+]);
 
 function hmacSha256(key: Buffer | string, data: string): Buffer {
   return crypto.createHmac('sha256', key).update(data, 'utf8').digest();
@@ -250,28 +301,140 @@ export class CloudStorageService {
       provider: 'r2_s3',
       url: `${cfg.publicUrl}/${encodedKey}`,
       key: objectKey,
+      assetCategory: this.classifyAssetKind(input.fileName, input.mimeType),
     };
   }
 
-  private resolveCloudinaryResourceType(fileName: string, mimeType: string): 'image' | 'video' | 'raw' {
+  /**
+   * Classifies any asset into one of three canonical buckets:
+   * - `image`: Avatars, banners, ID cards, lost & found photos, thumbnails
+   * - `media`: Audio notes, videos, recordings
+   * - `document`: PDFs, Office docs, spreadsheets, archives, code, SVGs
+   */
+  classifyAssetKind(fileName: string, mimeType?: string): StorageAssetCategory {
     const ext = (fileName.split('.').pop() || '').toLowerCase();
     const cleanMime = (mimeType || '').split(';')[0].trim().toLowerCase();
 
-    // PDFs & SVGs & docs must go to /raw/upload so Cloudinary never locks PDF delivery behind image restrictions
-    if (ext === 'pdf' || cleanMime === 'application/pdf') {
-      return 'raw';
+    if (ext === 'pdf' || cleanMime === 'application/pdf' || ext === 'svg') {
+      return 'document';
     }
-    const imageExts = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp', 'tif', 'tiff', 'ico']);
-    if (imageExts.has(ext) || (cleanMime.startsWith('image/') && ext !== 'svg')) {
+    if (IMAGE_EXTS.has(ext) || (cleanMime.startsWith('image/') && ext !== 'svg')) {
       return 'image';
     }
-    const mediaExts = new Set([
-      'mp4', 'webm', 'mov', 'm4v', 'mkv', 'avi', 'mpeg', 'mpg', '3gp',
-      'mp3', 'wav', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'flac', 'wma', 'aiff',
-    ]);
-    if (mediaExts.has(ext) || cleanMime.startsWith('video/') || cleanMime.startsWith('audio/')) {
-      return 'video';
+    if (MEDIA_EXTS.has(ext) || cleanMime.startsWith('video/') || cleanMime.startsWith('audio/')) {
+      return 'media';
     }
+    return 'document';
+  }
+
+  /**
+   * Maps domain + file type to deterministic object-storage folders so images,
+   * media, and documents never mix together or fall into ephemeral disk/DB blobs.
+   */
+  resolveDomainFolder(
+    domain: 'chat' | 'academics' | 'profiles' | 'freelance' | 'university',
+    fileName: string,
+    mimeType?: string,
+    subBucket?: string,
+  ): string {
+    const category = this.classifyAssetKind(fileName, mimeType);
+    const leaf =
+      subBucket?.replace(/^\/+|\/+$/g, '') ||
+      (category === 'image' ? 'images' : category === 'media' ? 'media' : 'documents');
+    return `northstar/${domain}/${leaf}`;
+  }
+
+  /**
+   * Returns the browser/app-ready delivery URL for a cloud upload result.
+   * Cloudinary `/raw/upload` documents/PDFs/archives require signed backend proxy
+   * delivery (`/api/chat/proxy-file`) to avoid Cloudinary CDN PDF ACL restrictions;
+   * R2 objects and Cloudinary images/media load directly from CDN.
+   */
+  resolveDeliveryUrl(
+    result: CloudUploadResult,
+    displayName: string,
+    mimeType?: string,
+    backendBaseUrl?: string,
+  ): string {
+    const category =
+      result.assetCategory || this.classifyAssetKind(displayName, mimeType);
+    const isCloudinaryRawOrDoc =
+      result.provider === 'cloudinary' &&
+      (category === 'document' || /\/raw\/upload\b/i.test(result.url));
+    if (isCloudinaryRawOrDoc) {
+      return `${getBackendBaseUrl(backendBaseUrl)}/api/chat/proxy-file?url=${encodeURIComponent(result.url)}&name=${encodeURIComponent(displayName)}`;
+    }
+    return result.url;
+  }
+
+  /**
+   * Intercepts incoming `data:...;base64,...` URIs before DB writes and uploads them
+   * to Cloud Storage (`images` or `documents`) so binary blobs never bloat PostgreSQL.
+   */
+  async materializeUrlOrUploadDataUri(
+    rawUrl: string | null | undefined,
+    options: {
+      domain: 'chat' | 'academics' | 'profiles' | 'freelance' | 'university';
+      subBucket?: string;
+      filePrefix?: string;
+      defaultFileName?: string;
+    },
+  ): Promise<string | null | undefined> {
+    if (rawUrl === undefined) return undefined;
+    const trimmed = (rawUrl || '').trim();
+    if (!trimmed) return null;
+    if (!trimmed.startsWith('data:') || !trimmed.includes(';base64,')) {
+      return trimmed;
+    }
+
+    const header = trimmed.slice(5, trimmed.indexOf(';base64,')).trim().toLowerCase();
+    const base64Body = trimmed.slice(trimmed.indexOf(';base64,') + 8).replace(/[\r\n\s]/g, '');
+    if (!base64Body) return null;
+
+    const buffer = Buffer.from(base64Body, 'base64');
+    if (buffer.byteLength === 0) return null;
+
+    const mimeToExt: Record<string, string> = {
+      'application/pdf': 'pdf',
+      'image/jpeg': 'jpg',
+      'image/jpg': 'jpg',
+      'image/png': 'png',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+      'application/msword': 'doc',
+    };
+    const ext = mimeToExt[header] || (header.startsWith('image/') ? 'png' : 'pdf');
+    const prefix = (options.filePrefix || 'asset').replace(/[^a-zA-Z0-9_-]/g, '');
+    const fileName = `${prefix}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.${ext}`;
+    const folder = this.resolveDomainFolder(
+      options.domain,
+      fileName,
+      header,
+      options.subBucket,
+    );
+
+    const cloudRes = await this.uploadBuffer({
+      buffer,
+      fileName,
+      mimeType: header || 'application/octet-stream',
+      folder,
+    });
+
+    if (cloudRes) {
+      return this.resolveDeliveryUrl(
+        cloudRes,
+        options.defaultFileName || fileName,
+        header,
+      );
+    }
+    return trimmed;
+  }
+
+  private resolveCloudinaryResourceType(fileName: string, mimeType: string): 'image' | 'video' | 'raw' {
+    const category = this.classifyAssetKind(fileName, mimeType);
+    if (category === 'image') return 'image';
+    if (category === 'media') return 'video';
     return 'raw';
   }
 
@@ -320,12 +483,14 @@ export class CloudStorageService {
       provider: 'cloudinary',
       url: json.secure_url,
       key: json.public_id,
+      assetCategory: this.classifyAssetKind(input.fileName, input.mimeType),
     };
   }
 
   /**
    * Fetches bytes from a Cloudinary delivery URL, falling back to a signed
-   * Cloudinary REST download request if public PDF/raw delivery is restricted.
+   * Cloudinary REST download request (`type: 'upload'`) if public PDF/raw delivery
+   * is restricted by Cloudinary's PDF ACL policy.
    */
   async fetchCloudinaryBytes(
     rawUrl: string,
@@ -355,13 +520,14 @@ export class CloudStorageService {
     try {
       const parsed = new URL(rawUrl);
       const match = parsed.pathname.match(
-        /^\/([^/]+)\/(raw|image|video)\/upload\/(?:v\d+\/)?(.+)$/i,
+        /^\/([^/]+)\/(raw|image|video)\/(upload|authenticated|private)\/(?:v\d+\/)?(.+)$/i,
       );
       if (!match) return null;
 
       const cloudName = match[1] || cfg.cloudName;
       const resourceType = match[2].toLowerCase();
-      const rawPath = decodeURIComponent(match[3]);
+      const deliveryType = (match[3] || 'upload').toLowerCase();
+      const rawPath = decodeURIComponent(match[4]);
       const timestamp = Math.floor(Date.now() / 1000).toString();
 
       const dotIdx = rawPath.lastIndexOf('.');
@@ -372,10 +538,18 @@ export class CloudStorageService {
       const candidateParamsList: Array<Record<string, string>> =
         resourceType === 'raw' && hasExt
           ? [
+              { public_id: rawPath, timestamp, type: deliveryType },
+              { public_id: baseWithoutExt, format: ext, timestamp, type: deliveryType },
               { public_id: rawPath, timestamp },
               { public_id: baseWithoutExt, format: ext, timestamp },
             ]
           : [
+              {
+                public_id: resourceType === 'raw' || !hasExt ? rawPath : baseWithoutExt,
+                timestamp,
+                type: deliveryType,
+                ...(resourceType !== 'raw' && ext ? { format: ext } : {}),
+              },
               {
                 public_id: resourceType === 'raw' || !hasExt ? rawPath : baseWithoutExt,
                 timestamp,
@@ -406,7 +580,7 @@ export class CloudStorageService {
         });
         if (!signedRes.ok) {
           this.logger.warn(
-            `Cloudinary signed download returned HTTP ${signedRes.status} for ${signParams.public_id}`,
+            `Cloudinary signed download returned HTTP ${signedRes.status} for ${signParams.public_id} (type=${signParams.type || 'default'})`,
           );
           continue;
         }

@@ -163,18 +163,30 @@ export class WorkflowGrowthController {
   ) {
     const safeRelPath = sanitizeRelativePath(relativePath);
     const kind = classifyAttachmentKind(file.originalname, file.mimetype);
+    const cloudFolder =
+      this.cloudStorage?.resolveDomainFolder?.(
+        'freelance',
+        file.originalname || file.filename,
+        file.mimetype,
+      ) || 'northstar/freelance';
     const cloud = this.cloudStorage
       ? await this.cloudStorage.uploadFile({
           localPath: file.path,
           fileName: file.filename,
           mimeType: file.mimetype,
-          folder: 'northstar/freelance',
+          folder: cloudFolder,
         })
       : null;
 
     if (cloud) {
+      const deliveryUrl =
+        this.cloudStorage?.resolveDeliveryUrl?.(
+          cloud,
+          file.originalname || file.filename,
+          file.mimetype,
+        ) || cloud.url;
       return {
-        fileUrl: cloud.url,
+        fileUrl: deliveryUrl,
         fileName: file.originalname,
         ...(safeRelPath ? { relativePath: safeRelPath } : {}),
         mimeType: file.mimetype || 'application/octet-stream',

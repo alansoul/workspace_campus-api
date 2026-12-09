@@ -3,10 +3,12 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../../prisma.service.js';
+import { CloudStorageService } from '../../../common/storage/cloud-storage.service.js';
 import { PasswordService } from '../../iam/services/password.service.js';
 import { OtpService } from '../../iam/services/otp.service.js';
 import {
@@ -76,6 +78,7 @@ export class UniversityService {
     private readonly passwordService: PasswordService,
     private readonly otpService: OtpService,
     private readonly jwtService: JwtService,
+    @Optional() private readonly cloudStorage?: CloudStorageService,
   ) {}
 
   // ==========================================
@@ -838,13 +841,20 @@ export class UniversityService {
   }
 
   async createNote(universityId: string, authorId: string, dto: CreateNoteDto) {
+    const resolvedFileUrl =
+      (await this.cloudStorage?.materializeUrlOrUploadDataUri?.(dto.fileUrl, {
+        domain: 'academics',
+        subBucket: 'notes',
+        filePrefix: 'note',
+        defaultFileName: `${(dto.title || 'note').replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`,
+      })) ?? dto.fileUrl;
     return this.prisma.note.create({
       data: {
         title: dto.title,
         subject: dto.subject,
         semester: dto.semester,
         branch: dto.branch,
-        fileUrl: dto.fileUrl,
+        fileUrl: resolvedFileUrl || dto.fileUrl,
         authorId,
         universityId,
       },
@@ -1143,6 +1153,13 @@ export class UniversityService {
     if (!universityId) {
       throw new BadRequestException('Institutional university workspace required.');
     }
+    const resolvedAttachmentUrl =
+      (await this.cloudStorage?.materializeUrlOrUploadDataUri?.(data.attachmentUrl, {
+        domain: 'academics',
+        subBucket: 'exams',
+        filePrefix: 'exam',
+        defaultFileName: data.attachmentName || 'exam-attachment.pdf',
+      })) ?? (data.attachmentUrl || null);
     return (this.prisma as any).exam.create({
       data: {
         universityId,
@@ -1155,7 +1172,7 @@ export class UniversityService {
         seatInfo: data.seatInfo || null,
         syllabus: data.syllabus || '',
         attachmentName: data.attachmentName || null,
-        attachmentUrl: data.attachmentUrl || null,
+        attachmentUrl: resolvedAttachmentUrl || null,
         source: data.source || 'manual',
       },
     });
@@ -1230,6 +1247,13 @@ export class UniversityService {
     if (!universityId) {
       throw new BadRequestException('Institutional university workspace required.');
     }
+    const resolvedAttachmentUrl =
+      (await this.cloudStorage?.materializeUrlOrUploadDataUri?.(dto.attachmentUrl, {
+        domain: 'academics',
+        subBucket: 'assignments',
+        filePrefix: 'assignment',
+        defaultFileName: 'assignment-attachment.pdf',
+      })) ?? (dto.attachmentUrl || null);
     return (this.prisma as any).assignment.create({
       data: {
         universityId,
@@ -1241,7 +1265,7 @@ export class UniversityService {
         description: dto.description?.trim() || '',
         faculty: dto.faculty?.trim() || 'Faculty In-Charge',
         status: dto.status || 'Not Started',
-        attachmentUrl: dto.attachmentUrl || null,
+        attachmentUrl: resolvedAttachmentUrl || null,
       },
     });
   }
