@@ -639,25 +639,44 @@ export class AcademicSyncProfileService {
     data: Buffer;
     uploadedById: string;
     folder?: string;
-    preferCloud?: boolean;
+    domain?: 'chat' | 'academics' | 'profiles' | 'freelance' | 'university';
+    subBucket?: string;
   }): Promise<string> {
     if (input.data.byteLength > 20 * 1024 * 1024) {
       throw new BadRequestException('Attachment exceeds maximum 20MB limit.');
     }
 
     const cleanMime = input.mimeType.slice(0, 150) || 'application/octet-stream';
-    const isPdf =
-      cleanMime === 'application/pdf' || input.fileName.toLowerCase().endsWith('.pdf');
 
-    // 1. Upload directly to persistent object storage (Cloudinary / R2) FIRST so binary blobs stay off Neon PostgreSQL
+    // 1. Upload directly to persistent object storage (R2 / Cloudinary) FIRST so binary blobs stay off Neon PostgreSQL
     if (this.cloudStorage) {
+      const targetFolder =
+        input.folder ||
+        this.cloudStorage.resolveDomainFolder?.(
+          input.domain || 'academics',
+          input.originalName || input.fileName,
+          cleanMime,
+          input.subBucket,
+        ) ||
+        `northstar/${input.domain || 'academics'}/${input.subBucket || 'documents'}`;
       const cloudRes = await this.cloudStorage.uploadBuffer({
         buffer: input.data,
         fileName: input.fileName,
         mimeType: cleanMime,
-        folder: input.folder || 'northstar/university',
+        folder: targetFolder,
       });
       if (cloudRes?.url) {
+        if (typeof this.cloudStorage.resolveDeliveryUrl === 'function') {
+          return this.cloudStorage.resolveDeliveryUrl(
+            cloudRes,
+            input.originalName || input.fileName,
+            cleanMime,
+            getBackendBaseUrl(),
+          );
+        }
+        const isPdf =
+          cleanMime === 'application/pdf' ||
+          input.fileName.toLowerCase().endsWith('.pdf');
         return isPdf && cloudRes.provider === 'cloudinary'
           ? `${getBackendBaseUrl()}/api/chat/proxy-file?url=${encodeURIComponent(cloudRes.url)}&name=${encodeURIComponent(input.originalName || input.fileName)}`
           : cloudRes.url;
@@ -808,51 +827,6 @@ export class AcademicSyncProfileService {
         detailData.payload,
       );
 
-      // Download up to 2 PDF / document attachments into PostgreSQL StoredChatFile
-      const savedAttachments: Array<{
-        name: string;
-        url: string;
-        mimeType: string;
-        size: number;
-      }> = [];
-
-      for (const att of attachments.slice(0, 2)) {
-        if (att.size > 15 * 1024 * 1024) continue;
-        try {
-          const attRes = await fetch(
-            `https://gmail.googleapis.com/gmail/v1/users/me/messages/${detailData.id}/attachments/${att.attachmentId}`,
-            { headers: { Authorization: `Bearer ${accessToken}` } },
-          );
-          if (!attRes.ok) continue;
-          const attJson = (await attRes.json()) as { data?: string };
-          if (!attJson.data) continue;
-          const buf = decodeBase64UrlToBuffer(attJson.data);
-          const safeOriginal = att.filename.replace(/[^\w.\- ()]/g, '_');
-          const safeFileName = `gmail-${detailData.id.slice(0, 12)}-${Date.now()}-${safeOriginal}`;
-          const fileUrl = await this.storeDownloadedBinaryFile({
-            fileName: safeFileName,
-            originalName: att.filename,
-            mimeType: att.mimeType,
-            data: buf,
-            uploadedById: input.userId,
-          });
-          savedAttachments.push({
-            name: att.filename,
-            url: fileUrl,
-            mimeType: att.mimeType,
-            size: buf.byteLength,
-          });
-          downloadedFiles.push({
-            fileName: att.filename,
-            fileUrl,
-            messageId: detailData.id,
-          });
-          createdCounts.pdfs += 1;
-        } catch {
-          // Continue scanning other attachments cleanly
-        }
-      }
-
       const cleanSubject = cleanAcademicMessageText(subject) || subject;
       const cleanSnippet = cleanAcademicMessageText(snippet);
       const cleanBodyText = cleanAcademicMessageText(bodyText);
@@ -860,7 +834,6 @@ export class AcademicSyncProfileService {
       const msgDate = new Date(msgTimeMs);
       const inferredDate = extractDateStringFromText(fullContext, msgDate);
       const inferredSubject = guessSubjectFromText(fullContext);
-      const primaryAtt = savedAttachments[0];
       const gmailUrl = `https://mail.google.com/mail/u/0/#inbox/${detailData.id}`;
       const isUnread = detailData.labelIds?.includes('UNREAD') ?? false;
       const externalId = `gmail-${detailData.id}`;
@@ -889,13 +862,104 @@ export class AcademicSyncProfileService {
       else if (isEvent) actionType = 'EVENT';
       else if (isTimetable) actionType = 'TIMETABLE_UPDATE';
 
-      // Persist structured DB entities scoped to universityId
+      const [existingExam, existingPractical, existingAssignment, existingEvent, existingNotice] =
+        input.universityId
+          ? await Promise.all([
+              isExam
+                ? (this.prisma as any).exam.findFirst({
+                    where: { universityId: input.universityId, externalId },
+                  })
+                : Promise.resolve(null),
+              isPractical && !isExam
+                ? (this.prisma as any).practical.findFirst({
+                    where: { universityId: input.universityId, externalId },
+                  })
+                : Promise.resolve(null),
+              isAssignment
+                ? (this.prisma as any).assignment.findFirst({
+                    where: { universityId: input.universityId, externalId },
+                  })
+                : Promise.resolve(null),
+              isEvent
+                ? (this.prisma as any).campusEvent.findFirst({
+                    where: { universityId: input.universityId, externalId },
+                  })
+                : Promise.resolve(null),
+              (this.prisma as any).notice.findFirst({
+                where: { universityId: input.universityId, externalId },
+              }),
+            ])
+          : [null, null, null, null, null];
+
+      const isDeadAttachment = (url?: string | null) =>
+        !url ||
+        url.includes('/api/chat/files/') ||
+        url.startsWith('data:');
+
+      const needsAttachmentDownload =
+        attachments.length > 0 &&
+        (!input.universityId ||
+          (isExam && (!existingExam || isDeadAttachment(existingExam.attachmentUrl))) ||
+          (isPractical && !isExam && (!existingPractical || isDeadAttachment(existingPractical.attachmentUrl))) ||
+          (isAssignment && (!existingAssignment || isDeadAttachment(existingAssignment.attachmentUrl))) ||
+          (isEvent && (!existingEvent || isDeadAttachment(existingEvent.attachmentUrl))) ||
+          !existingNotice ||
+          isDeadAttachment(existingNotice.attachmentUrl));
+
+      // Download up to 2 PDF / document / image attachments into persistent cloud storage ONLY when new or needing repair
+      const savedAttachments: Array<{
+        name: string;
+        url: string;
+        mimeType: string;
+        size: number;
+      }> = [];
+
+      if (needsAttachmentDownload) {
+        for (const att of attachments.slice(0, 2)) {
+          if (att.size > 15 * 1024 * 1024) continue;
+          try {
+            const attRes = await fetch(
+              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${detailData.id}/attachments/${att.attachmentId}`,
+              { headers: { Authorization: `Bearer ${accessToken}` } },
+            );
+            if (!attRes.ok) continue;
+            const attJson = (await attRes.json()) as { data?: string };
+            if (!attJson.data) continue;
+            const buf = decodeBase64UrlToBuffer(attJson.data);
+            const safeOriginal = att.filename.replace(/[^\w.\- ()]/g, '_');
+            const safeFileName = `gmail-${detailData.id.slice(0, 12)}-${Date.now()}-${safeOriginal}`;
+            const fileUrl = await this.storeDownloadedBinaryFile({
+              fileName: safeFileName,
+              originalName: att.filename,
+              mimeType: att.mimeType,
+              data: buf,
+              uploadedById: input.userId,
+              domain: 'academics',
+            });
+            savedAttachments.push({
+              name: att.filename,
+              url: fileUrl,
+              mimeType: att.mimeType,
+              size: buf.byteLength,
+            });
+            downloadedFiles.push({
+              fileName: att.filename,
+              fileUrl,
+              messageId: detailData.id,
+            });
+            createdCounts.pdfs += 1;
+          } catch {
+            // Continue scanning other attachments cleanly
+          }
+        }
+      }
+
+      const primaryAtt = savedAttachments[0];
+
+      // Persist structured DB entities scoped to universityId (and repair dead ephemeral /api/chat/files URLs on existing rows)
       if (input.universityId) {
         if (isExam) {
-          const exists = await (this.prisma as any).exam.findFirst({
-            where: { universityId: input.universityId, externalId },
-          });
-          if (!exists) {
+          if (!existingExam) {
             await (this.prisma as any).exam.create({
               data: {
                 universityId: input.universityId,
@@ -916,14 +980,16 @@ export class AcademicSyncProfileService {
               },
             });
             createdCounts.exams += 1;
+          } else if (primaryAtt?.url && isDeadAttachment(existingExam.attachmentUrl)) {
+            await (this.prisma as any).exam.update({
+              where: { id: existingExam.id },
+              data: { attachmentName: primaryAtt.name, attachmentUrl: primaryAtt.url },
+            });
           }
         }
 
         if (isPractical && !isExam) {
-          const exists = await (this.prisma as any).practical.findFirst({
-            where: { universityId: input.universityId, externalId },
-          });
-          if (!exists) {
+          if (!existingPractical) {
             await (this.prisma as any).practical.create({
               data: {
                 universityId: input.universityId,
@@ -943,14 +1009,16 @@ export class AcademicSyncProfileService {
               },
             });
             createdCounts.practicals += 1;
+          } else if (primaryAtt?.url && isDeadAttachment(existingPractical.attachmentUrl)) {
+            await (this.prisma as any).practical.update({
+              where: { id: existingPractical.id },
+              data: { attachmentName: primaryAtt.name, attachmentUrl: primaryAtt.url },
+            });
           }
         }
 
         if (isAssignment) {
-          const exists = await (this.prisma as any).assignment.findFirst({
-            where: { universityId: input.universityId, externalId },
-          });
-          if (!exists) {
+          if (!existingAssignment) {
             await (this.prisma as any).assignment.create({
               data: {
                 universityId: input.universityId,
@@ -970,14 +1038,19 @@ export class AcademicSyncProfileService {
               },
             });
             createdCounts.assignments += 1;
+          } else if (primaryAtt?.url && isDeadAttachment(existingAssignment.attachmentUrl)) {
+            await (this.prisma as any).assignment.update({
+              where: { id: existingAssignment.id },
+              data: {
+                attachments: savedAttachments.map((a) => a.name),
+                attachmentUrl: primaryAtt.url,
+              },
+            });
           }
         }
 
         if (isEvent) {
-          const exists = await (this.prisma as any).campusEvent.findFirst({
-            where: { universityId: input.universityId, externalId },
-          });
-          if (!exists) {
+          if (!existingEvent) {
             await (this.prisma as any).campusEvent.create({
               data: {
                 universityId: input.universityId,
@@ -1002,14 +1075,16 @@ export class AcademicSyncProfileService {
               },
             });
             createdCounts.events += 1;
+          } else if (primaryAtt?.url && isDeadAttachment(existingEvent.attachmentUrl)) {
+            await (this.prisma as any).campusEvent.update({
+              where: { id: existingEvent.id },
+              data: { attachmentName: primaryAtt.name, attachmentUrl: primaryAtt.url },
+            });
           }
         }
 
-        // Persist circular Notice with direct downloadable PDF attachment URL
-        const noticeExists = await (this.prisma as any).notice.findFirst({
-          where: { universityId: input.universityId, externalId },
-        });
-        if (!noticeExists) {
+        // Persist circular Notice with persistent downloadable attachment URL
+        if (!existingNotice) {
           await (this.prisma as any).notice.create({
             data: {
               universityId: input.universityId,
@@ -1044,6 +1119,15 @@ export class AcademicSyncProfileService {
             },
           });
           createdCounts.notices += 1;
+        } else if (primaryAtt?.url && isDeadAttachment(existingNotice.attachmentUrl)) {
+          await (this.prisma as any).notice.update({
+            where: { id: existingNotice.id },
+            data: {
+              attachmentName: primaryAtt.name,
+              attachmentUrl: primaryAtt.url,
+              attachmentsJson: savedAttachments,
+            },
+          });
         }
       }
 
@@ -1686,6 +1770,13 @@ export class AcademicSyncProfileService {
       month: 'short',
       day: 'numeric',
     });
+    const sanitizedPhoto = sanitizeUrl(dto.photoUrl);
+    const resolvedPhotoUrl =
+      (await this.cloudStorage?.materializeUrlOrUploadDataUri?.(sanitizedPhoto, {
+        domain: 'academics',
+        subBucket: 'lost-found',
+        filePrefix: `lostfound-${reporterId.slice(0, 8)}`,
+      })) ?? sanitizedPhoto ?? null;
     return (this.prisma as any).lostFoundItem.create({
       data: {
         universityId,
@@ -1695,7 +1786,7 @@ export class AcademicSyncProfileService {
         reportedDate: dto.reportedDate?.trim() || today,
         category: dto.category?.trim() || 'Other',
         description: dto.description?.trim() || null,
-        photoUrl: sanitizeUrl(dto.photoUrl) ?? null,
+        photoUrl: resolvedPhotoUrl,
         reporterId,
         reporterName: dto.reporterName?.trim() || fallbackReporterName || 'Campus Student',
         reporterContact: dto.reporterContact?.trim() || null,
@@ -1777,6 +1868,18 @@ export class AcademicSyncProfileService {
       academic_pdf: 'academic',
     };
 
+    const folderMap: Record<string, { domain: 'profiles' | 'academics'; subBucket: string }> = {
+      lost_found_photo: { domain: 'academics', subBucket: 'lost-found' },
+      student_id_front: { domain: 'profiles', subBucket: 'id-cards' },
+      student_id_back: { domain: 'profiles', subBucket: 'id-cards' },
+      student_resume: { domain: 'profiles', subBucket: 'resumes' },
+      student_avatar: { domain: 'profiles', subBucket: 'avatars' },
+      student_banner: { domain: 'profiles', subBucket: 'banners' },
+      portfolio_screenshot: { domain: 'profiles', subBucket: 'portfolio' },
+      academic_pdf: { domain: 'academics', subBucket: 'documents' },
+    };
+    const route = folderMap[dto.kind] || { domain: 'academics', subBucket: 'documents' };
+
     const safeExt = dto.fileName
       .split('.')
       .pop()
@@ -1790,8 +1893,8 @@ export class AcademicSyncProfileService {
       mimeType: mime || (isPdf ? 'application/pdf' : 'image/png'),
       data: buf,
       uploadedById: userId,
-      folder: `northstar/university/${dto.kind}`,
-      preferCloud: !isPdf,
+      domain: route.domain,
+      subBucket: route.subBucket,
     });
 
     return {
@@ -1950,11 +2053,47 @@ export class AcademicSyncProfileService {
           )
         : undefined);
 
+    const materializedAvatar =
+      dto.avatarUrl !== undefined
+        ? await this.cloudStorage?.materializeUrlOrUploadDataUri?.(
+            sanitizeUrl(dto.avatarUrl),
+            { domain: 'profiles', subBucket: 'avatars', filePrefix: `avatar-${userId.slice(0, 8)}` },
+          )
+        : undefined;
+    const materializedBanner =
+      dto.coverBannerUrl !== undefined
+        ? await this.cloudStorage?.materializeUrlOrUploadDataUri?.(
+            sanitizeUrl(dto.coverBannerUrl),
+            { domain: 'profiles', subBucket: 'banners', filePrefix: `banner-${userId.slice(0, 8)}` },
+          )
+        : undefined;
+    const materializedIdFront =
+      dto.idCardFrontUrl !== undefined
+        ? await this.cloudStorage?.materializeUrlOrUploadDataUri?.(
+            sanitizeUrl(dto.idCardFrontUrl),
+            { domain: 'profiles', subBucket: 'id-cards', filePrefix: `idfront-${userId.slice(0, 8)}` },
+          )
+        : undefined;
+    const materializedIdBack =
+      dto.idCardBackUrl !== undefined
+        ? await this.cloudStorage?.materializeUrlOrUploadDataUri?.(
+            sanitizeUrl(dto.idCardBackUrl),
+            { domain: 'profiles', subBucket: 'id-cards', filePrefix: `idback-${userId.slice(0, 8)}` },
+          )
+        : undefined;
+    const materializedResume =
+      dto.resumeUrl !== undefined
+        ? await this.cloudStorage?.materializeUrlOrUploadDataUri?.(
+            sanitizeUrl(dto.resumeUrl),
+            { domain: 'profiles', subBucket: 'resumes', filePrefix: `resume-${userId.slice(0, 8)}` },
+          )
+        : undefined;
+
     const nextPayload: any = {
       ...(dto.fullName !== undefined && { fullName: dto.fullName.trim() }),
-      ...(dto.avatarUrl !== undefined && { avatarUrl: sanitizeUrl(dto.avatarUrl) }),
+      ...(dto.avatarUrl !== undefined && { avatarUrl: materializedAvatar ?? sanitizeUrl(dto.avatarUrl) }),
       ...(dto.coverBannerUrl !== undefined && {
-        coverBannerUrl: sanitizeUrl(dto.coverBannerUrl),
+        coverBannerUrl: materializedBanner ?? sanitizeUrl(dto.coverBannerUrl),
       }),
       ...(dto.bannerPreset !== undefined && { bannerPreset: dto.bannerPreset }),
       ...(dto.headline !== undefined && { headline: dto.headline.trim() }),
@@ -1991,10 +2130,10 @@ export class AcademicSyncProfileService {
         facultyMentor: dto.facultyMentor.trim(),
       }),
       ...(dto.idCardFrontUrl !== undefined && {
-        idCardFrontUrl: sanitizeUrl(dto.idCardFrontUrl),
+        idCardFrontUrl: materializedIdFront ?? sanitizeUrl(dto.idCardFrontUrl),
       }),
       ...(dto.idCardBackUrl !== undefined && {
-        idCardBackUrl: sanitizeUrl(dto.idCardBackUrl),
+        idCardBackUrl: materializedIdBack ?? sanitizeUrl(dto.idCardBackUrl),
       }),
       ...(flatSkills !== undefined && { skills: flatSkills }),
       ...(dto.skillsJson !== undefined && { skillsJson: dto.skillsJson }),
@@ -2006,7 +2145,7 @@ export class AcademicSyncProfileService {
         achievementsJson: dto.achievementsJson,
       }),
       ...(validatedSocials !== undefined && { socialLinksJson: validatedSocials }),
-      ...(dto.resumeUrl !== undefined && { resumeUrl: sanitizeUrl(dto.resumeUrl) }),
+      ...(dto.resumeUrl !== undefined && { resumeUrl: materializedResume ?? sanitizeUrl(dto.resumeUrl) }),
       ...(dto.resumeFileName !== undefined && {
         resumeFileName: dto.resumeFileName.trim(),
       }),
@@ -2062,7 +2201,7 @@ export class AcademicSyncProfileService {
           ...(dto.fullName !== undefined && dto.fullName.trim()
             ? { fullName: dto.fullName.trim() }
             : {}),
-          ...(dto.avatarUrl !== undefined ? { avatarUrl: sanitizeUrl(dto.avatarUrl) } : {}),
+          ...(dto.avatarUrl !== undefined ? { avatarUrl: materializedAvatar ?? sanitizeUrl(dto.avatarUrl) } : {}),
           ...(dto.branch !== undefined && dto.branch.trim()
             ? { branch: dto.branch.trim() }
             : {}),
