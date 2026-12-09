@@ -6,7 +6,10 @@ import {
 } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../../prisma.service.js';
-import { GEMINI_SAFE_MODEL_CASCADE } from '../../ai/utils/ai-time-gateway.util.js';
+import {
+  markGeminiModelResult,
+  probeAndSelectGeminiModels,
+} from '../../ai/utils/ai-time-gateway.util.js';
 import {
   cleanAcademicMessageText,
   computeIiitSubjectCredits,
@@ -2091,7 +2094,10 @@ Return ONLY raw JSON (no markdown):
   "validThrough": "printed expiry/valid date or empty string",
   "confidence": "HIGH" | "MEDIUM" | "LOW"
 }`;
-      for (const model of GEMINI_SAFE_MODEL_CASCADE.slice(0, 2)) {
+      const candidateModels = await probeAndSelectGeminiModels(apiKey, {
+        probeIfUncached: false,
+      });
+      for (const model of candidateModels.slice(0, 3)) {
         try {
           const res = await fetch(
             `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
@@ -2108,10 +2114,14 @@ Return ONLY raw JSON (no markdown):
               }),
             },
           );
-          if (!res.ok) continue;
+          if (!res.ok) {
+            markGeminiModelResult(apiKey, model, false, res.status);
+            continue;
+          }
           const json = (await res.json()) as any;
           const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text;
           if (raw) {
+            markGeminiModelResult(apiKey, model, true, res.status);
             const cleaned = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
             return {
               ...JSON.parse(cleaned),

@@ -21,8 +21,10 @@ import { UniversityService } from '../services/university.service.js';
 import { CampusEmailSyncService } from '../services/campus-email-sync.service.js';
 import { AcademicSyncProfileService } from '../services/academic-sync-profile.service.js';
 import {
-  GEMINI_SAFE_MODEL_CASCADE,
   callGroqChatCompletion,
+  fetchAvailableGroqModels,
+  markGeminiModelResult,
+  probeAndSelectGeminiModels,
 } from '../../ai/utils/ai-time-gateway.util.js';
 import {
   computeIiitSubjectCredits,
@@ -790,10 +792,9 @@ export class UniversityController {
     if (!groqKey) return null;
 
     if (params.mimeType.startsWith('image/')) {
-      const visionModels = [
-        'meta-llama/llama-4-scout-17b-16e-instruct',
-        'meta-llama/llama-4-maverick-17b-128e-instruct',
-      ];
+      const visionModels = await fetchAvailableGroqModels(groqKey, {
+        visionOnly: true,
+      });
       for (const model of visionModels) {
         try {
           const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -1005,10 +1006,14 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
       }
     };
 
+    const geminiErrors: string[] = [];
     let lastError = 'Unable to extract timetable JSON from the uploaded file.';
 
     if (apiKey) {
-      for (const model of GEMINI_SAFE_MODEL_CASCADE) {
+      const candidateModels = await probeAndSelectGeminiModels(apiKey, {
+        probeIfUncached: true,
+      });
+      for (const model of candidateModels) {
         try {
           const response = await fetch(
             `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
@@ -1026,7 +1031,10 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
           const json = await response.json();
 
           if (!response.ok || json.error) {
-            lastError = `Google (${model}): ${json.error?.message || json.error?.status || response.statusText}`;
+            markGeminiModelResult(apiKey, model, false, response.status);
+            const reason = json.error?.message || json.error?.status || response.statusText;
+            lastError = `Google (${model}): ${reason}`;
+            geminiErrors.push(lastError);
             continue;
           }
 
@@ -1035,12 +1043,14 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
             .filter(Boolean)
             .join('');
           if (rawText) {
+            markGeminiModelResult(apiKey, model, true, response.status);
             const normalized = normalizeExtractedTimetable(rawText, model);
             if (normalized) return normalized;
             lastError = `AI (${model}) could not read a clear timetable grid from this file.`;
           }
         } catch (err: unknown) {
           lastError = err instanceof Error ? err.message : 'Request failed';
+          geminiErrors.push(`Google (${model}): ${lastError}`);
         }
       }
     }
@@ -1061,12 +1071,13 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
       lastError = err instanceof Error ? err.message : lastError;
     }
 
+    const joined = `${lastError} ${geminiErrors.join(' ')}`.toLowerCase();
     return {
       success: false,
       error:
-        lastError.toLowerCase().includes('quota') || lastError.includes('429')
+        joined.includes('quota') || joined.includes('429') || joined.includes('resource_exhausted')
           ? 'AI Vision quota is temporarily busy. Please select a verified institution preset or retry in 30 seconds.'
-          : lastError,
+          : geminiErrors[0] || lastError,
     };
   }
 
@@ -1143,7 +1154,10 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     };
 
     if (apiKey) {
-      for (const model of GEMINI_SAFE_MODEL_CASCADE) {
+      const candidateModels = await probeAndSelectGeminiModels(apiKey, {
+        probeIfUncached: true,
+      });
+      for (const model of candidateModels) {
         try {
           const response = await fetch(
             `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
@@ -1159,8 +1173,16 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
           );
 
           const json = await response.json();
-          const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (!response.ok || json.error) {
+            markGeminiModelResult(apiKey, model, false, response.status);
+            continue;
+          }
+          const rawText = json.candidates?.[0]?.content?.parts
+            ?.map((p: any) => p?.text || '')
+            .filter(Boolean)
+            .join('');
           if (rawText) {
+            markGeminiModelResult(apiKey, model, true, response.status);
             const count = await trySaveFaculty(rawText);
             if (count > 0) return { success: true, count };
           }
