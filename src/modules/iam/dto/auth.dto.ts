@@ -165,6 +165,24 @@ export class LinkCampusVerifyDto {
   otp!: string;
 }
 
+export class LinkSecondaryEmailRequestDto {
+  @IsEmail({}, { message: 'Must be a valid email address.' })
+  @IsNotEmpty()
+  @MaxLength(255, { message: 'Email address must not exceed 255 characters.' })
+  email!: string;
+}
+
+export class LinkSecondaryEmailVerifyDto {
+  @IsEmail({}, { message: 'Must be a valid email address.' })
+  @IsNotEmpty()
+  @MaxLength(255, { message: 'Email address must not exceed 255 characters.' })
+  email!: string;
+
+  @IsString()
+  @Matches(/^\d{6}$/, { message: 'OTP must be exactly 6 numeric digits.' })
+  otp!: string;
+}
+
 export class ResetPasswordDto {
   @IsEmail({}, { message: 'Must be a valid email address.' })
   @IsNotEmpty()

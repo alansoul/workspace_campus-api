@@ -28,6 +28,8 @@ import {
   ResetPasswordDto,
   LinkCampusRequestDto,
   LinkCampusVerifyDto,
+  LinkSecondaryEmailRequestDto,
+  LinkSecondaryEmailVerifyDto,
   UpdateProfileDto,
   SwitchWorkspaceModeDto,
 } from '../dto/auth.dto.js';
@@ -344,6 +346,7 @@ export class AuthController {
   async verifyLinkCampus(
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: LinkCampusVerifyDto,
+    @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ) {
     const { accessToken, refreshToken, ...safeResult } =
@@ -355,7 +358,49 @@ export class AuthController {
 
     this.applySessionCookies(res, accessToken, refreshToken);
 
-    return safeResult;
+    const isTokenClient = Boolean(req.headers.authorization?.startsWith('Bearer '));
+    return {
+      ...safeResult,
+      ...(isTokenClient ? { accessToken, token: accessToken, refreshToken } : {}),
+    };
+  }
+
+  @Get('linked-emails')
+  @UseGuards(JwtAuthGuard)
+  listLinkedEmails(@CurrentUser() user: AuthenticatedUser) {
+    return this.authService.listLinkedEmails(user.sub);
+  }
+
+  @Post('linked-emails/request')
+  @UseGuards(JwtAuthGuard)
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  @HttpCode(HttpStatus.OK)
+  requestAddLinkedEmail(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: LinkSecondaryEmailRequestDto,
+  ) {
+    return this.authService.requestAddLinkedEmail(user.sub, dto.email);
+  }
+
+  @Post('linked-emails/verify')
+  @UseGuards(JwtAuthGuard)
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  @HttpCode(HttpStatus.OK)
+  verifyAddLinkedEmail(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: LinkSecondaryEmailVerifyDto,
+  ) {
+    return this.authService.verifyAddLinkedEmail(user.sub, dto.email, dto.otp);
+  }
+
+  @Delete('linked-emails/:emailId')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  removeLinkedEmail(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('emailId') emailId: string,
+  ) {
+    return this.authService.removeLinkedEmail(user.sub, emailId);
   }
 
   @Post('verify-and-register')
