@@ -52,18 +52,18 @@ export class ChatRequestDto {
 
   @IsString()
   @IsOptional()
-  @MaxLength(100)
+  @MaxLength(256)
   userApiKey?: string;
 
   @IsString()
   @IsOptional()
-  @MaxLength(15000, { message: 'Screen context must not exceed 15,000 characters.' })
+  @MaxLength(50000, { message: 'Screen context must not exceed 50,000 characters.' })
   pageContext?: string;
 }
 
 export class ValidateApiKeyDto {
   @IsString()
   @IsNotEmpty({ message: 'API key is required.' })
-  @MaxLength(100, { message: 'API key must not exceed 100 characters.' })
+  @MaxLength(256, { message: 'API key must not exceed 256 characters.' })
   apiKey!: string;
 }

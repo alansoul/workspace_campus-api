@@ -115,6 +115,7 @@ export class AiService {
       if (cleanKey.startsWith('gsk_')) {
         const res = await fetch('https://api.groq.com/openai/v1/models', {
           headers: { Authorization: `Bearer ${cleanKey}` },
+          signal: AbortSignal.timeout(7000),
         });
         if (res.ok) {
           return { valid: true, status: 200, message: 'Groq API key is valid and active.' };
@@ -131,6 +132,7 @@ export class AiService {
       if (cleanKey.startsWith('hf_')) {
         const res = await fetch('https://huggingface.co/api/whoami-v2', {
           headers: { Authorization: `Bearer ${cleanKey}` },
+          signal: AbortSignal.timeout(7000),
         });
         if (res.ok) {
           return {
@@ -150,6 +152,7 @@ export class AiService {
       if (cleanKey.startsWith('sk-')) {
         const res = await fetch('https://api.openai.com/v1/models', {
           headers: { Authorization: `Bearer ${cleanKey}` },
+          signal: AbortSignal.timeout(7000),
         });
         if (res.ok) {
           return { valid: true, status: 200, message: 'OpenAI API key is valid.' };
@@ -162,8 +165,8 @@ export class AiService {
         };
       }
 
-      // Google Gemini key test — query live /v1beta/models first, then probe responsive models
-      const modelsToProbe = await fetchAvailableGeminiModels(cleanKey);
+      // Google Gemini key test — query live /v1beta/models first, then probe up to 2 responsive models
+      const modelsToProbe = (await fetchAvailableGeminiModels(cleanKey)).slice(0, 2);
       let lastStatus = 400;
       let lastMessage = 'Invalid Google AI Studio key.';
 
@@ -176,6 +179,7 @@ export class AiService {
               'Content-Type': 'application/json',
               'x-goog-api-key': cleanKey,
             },
+            signal: AbortSignal.timeout(7000),
             body: JSON.stringify({
               contents: [{ parts: [{ text: 'Reply with OK' }] }],
               generationConfig: { maxOutputTokens: 8 },
@@ -329,6 +333,36 @@ Response Style Rules:
         return res.text;
       } catch (err) {
         this.logger.warn(`BYO HuggingFace failed: ${String(err)}`);
+      }
+    }
+
+    if (cleanCustomKey.startsWith('sk-')) {
+      try {
+        const res = await fetch('https://api.openai.com/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cleanCustomKey}`,
+          },
+          signal: AbortSignal.timeout(16000),
+          body: JSON.stringify({
+            model: 'gpt-4o-mini',
+            temperature: 0.3,
+            max_tokens: 1500,
+            messages: [
+              { role: 'system', content: await getWebSystemInstruction() },
+              ...chatTurns,
+            ],
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as any;
+        const text = data?.choices?.[0]?.message?.content;
+        if (res.ok && typeof text === 'string' && text.trim()) {
+          return text.trim();
+        }
+        this.logger.warn(`BYO OpenAI returned ${res.status}: ${data?.error?.message || res.statusText}`);
+      } catch (err) {
+        this.logger.warn(`BYO OpenAI failed: ${String(err)}`);
       }
     }
 
