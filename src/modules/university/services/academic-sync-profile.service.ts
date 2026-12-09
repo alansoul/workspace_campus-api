@@ -649,8 +649,8 @@ export class AcademicSyncProfileService {
     const isPdf =
       cleanMime === 'application/pdf' || input.fileName.toLowerCase().endsWith('.pdf');
 
-    // 1. Upload directly to persistent object storage (Cloudinary / R2) when preferred or for binary media
-    if (input.preferCloud && this.cloudStorage) {
+    // 1. Upload directly to persistent object storage (Cloudinary / R2) FIRST so binary blobs stay off Neon PostgreSQL
+    if (this.cloudStorage) {
       const cloudRes = await this.cloudStorage.uploadBuffer({
         buffer: input.data,
         fileName: input.fileName,
@@ -658,15 +658,15 @@ export class AcademicSyncProfileService {
         folder: input.folder || 'northstar/university',
       });
       if (cloudRes?.url) {
-        return isPdf
+        return isPdf && cloudRes.provider === 'cloudinary'
           ? `${getBackendBaseUrl()}/api/chat/proxy-file?url=${encodeURIComponent(cloudRes.url)}&name=${encodeURIComponent(input.originalName || input.fileName)}`
           : cloudRes.url;
       }
     }
 
-    // 2. Persist in PostgreSQL StoredChatFile safely (guarded so DB/pooler bytea limits never throw 500)
+    // 2. Fallback to PostgreSQL StoredChatFile ONLY if cloud storage is unavailable/failed (capped <= 2MB)
     const storedRepo = (this.prisma as any).storedChatFile;
-    if (storedRepo?.upsert && input.data.byteLength <= 6 * 1024 * 1024) {
+    if (storedRepo?.upsert && input.data.byteLength <= 2 * 1024 * 1024) {
       try {
         await storedRepo.upsert({
           where: { fileName: input.fileName },
@@ -689,27 +689,12 @@ export class AcademicSyncProfileService {
         return `${getBackendBaseUrl()}/api/chat/files/${encodeURIComponent(input.fileName)}`;
       } catch (err) {
         this.logger.warn(
-          `StoredChatFile DB upsert failed for ${input.fileName}, falling back to cloud/disk: ${err instanceof Error ? err.message : String(err)}`,
+          `StoredChatFile DB upsert failed for ${input.fileName}, falling back to disk: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }
 
-    // 3. Fallback to persistent CloudStorage even if not originally preferred
-    if (this.cloudStorage) {
-      const cloudRes = await this.cloudStorage.uploadBuffer({
-        buffer: input.data,
-        fileName: input.fileName,
-        mimeType: cleanMime,
-        folder: input.folder || 'northstar/university',
-      });
-      if (cloudRes?.url) {
-        return isPdf
-          ? `${getBackendBaseUrl()}/api/chat/proxy-file?url=${encodeURIComponent(cloudRes.url)}&name=${encodeURIComponent(input.originalName || input.fileName)}`
-          : cloudRes.url;
-      }
-    }
-
-    // 4. Local disk fallback matching ChatController's /api/chat/files/:name route
+    // 3. Local disk fallback matching ChatController's /api/chat/files/:name route
     const safeDiskName = basename(input.fileName).replace(/[^a-zA-Z0-9._-]/g, '_');
     const uploadDir = resolve(process.cwd(), 'uploads', 'chat');
     await mkdir(uploadDir, { recursive: true });
