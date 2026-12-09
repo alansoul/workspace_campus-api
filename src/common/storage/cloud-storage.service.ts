@@ -367,52 +367,60 @@ export class CloudStorageService {
       const dotIdx = rawPath.lastIndexOf('.');
       const hasExt = dotIdx > rawPath.lastIndexOf('/');
       const ext = hasExt ? rawPath.slice(dotIdx + 1).toLowerCase() : '';
-      const publicId =
-        resourceType === 'raw' || !hasExt ? rawPath : rawPath.slice(0, dotIdx);
+      const baseWithoutExt = hasExt ? rawPath.slice(0, dotIdx) : rawPath;
 
-      const signParams: Record<string, string> = {
-        public_id: publicId,
-        timestamp,
-      };
-      if (resourceType !== 'raw' && ext) {
-        signParams.format = ext;
+      const candidateParamsList: Array<Record<string, string>> =
+        resourceType === 'raw' && hasExt
+          ? [
+              { public_id: rawPath, timestamp },
+              { public_id: baseWithoutExt, format: ext, timestamp },
+            ]
+          : [
+              {
+                public_id: resourceType === 'raw' || !hasExt ? rawPath : baseWithoutExt,
+                timestamp,
+                ...(resourceType !== 'raw' && ext ? { format: ext } : {}),
+              },
+            ];
+
+      for (const signParams of candidateParamsList) {
+        const canonicalSign =
+          Object.keys(signParams)
+            .sort()
+            .map((k) => `${k}=${signParams[k]}`)
+            .join('&') + cfg.apiSecret;
+        const signature = crypto
+          .createHash('sha1')
+          .update(canonicalSign)
+          .digest('hex');
+
+        const query = new URLSearchParams({
+          ...signParams,
+          api_key: cfg.apiKey,
+          signature,
+        });
+
+        const signedUrl = `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/${resourceType}/download?${query.toString()}`;
+        const signedRes = await fetch(signedUrl, {
+          signal: AbortSignal.timeout(20000),
+        });
+        if (!signedRes.ok) {
+          this.logger.warn(
+            `Cloudinary signed download returned HTTP ${signedRes.status} for ${signParams.public_id}`,
+          );
+          continue;
+        }
+        const ab = await signedRes.arrayBuffer();
+        const bytes = Buffer.from(ab);
+        if (bytes.length === 0) continue;
+        return {
+          bytes,
+          contentType:
+            signedRes.headers.get('content-type') ||
+            (ext === 'pdf' ? 'application/pdf' : 'application/octet-stream'),
+        };
       }
-
-      const canonicalSign =
-        Object.keys(signParams)
-          .sort()
-          .map((k) => `${k}=${signParams[k]}`)
-          .join('&') + cfg.apiSecret;
-      const signature = crypto
-        .createHash('sha1')
-        .update(canonicalSign)
-        .digest('hex');
-
-      const query = new URLSearchParams({
-        ...signParams,
-        api_key: cfg.apiKey,
-        signature,
-      });
-
-      const signedUrl = `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/${resourceType}/download?${query.toString()}`;
-      const signedRes = await fetch(signedUrl, {
-        signal: AbortSignal.timeout(20000),
-      });
-      if (!signedRes.ok) {
-        this.logger.warn(
-          `Cloudinary signed download returned HTTP ${signedRes.status} for ${publicId}`,
-        );
-        return null;
-      }
-      const ab = await signedRes.arrayBuffer();
-      const bytes = Buffer.from(ab);
-      if (bytes.length === 0) return null;
-      return {
-        bytes,
-        contentType:
-          signedRes.headers.get('content-type') ||
-          (ext === 'pdf' ? 'application/pdf' : 'application/octet-stream'),
-      };
+      return null;
     } catch (err) {
       this.logger.warn(
         `Cloudinary signed download error: ${err instanceof Error ? err.message : String(err)}`,

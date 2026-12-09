@@ -190,6 +190,8 @@ export async function reclaimNeonStorageSpace({
         [`UPDATE iam."StudentProfile" SET "idCardBackUrl" = $1 WHERE "idCardBackUrl" LIKE $2 OR "idCardBackUrl" LIKE $3`, [newUrl, pattern, rawPattern]],
         [`UPDATE iam."StudentProfile" SET "resumeUrl" = $1 WHERE "resumeUrl" LIKE $2 OR "resumeUrl" LIKE $3`, [newUrl, pattern, rawPattern]],
         [`UPDATE university."Note" SET "fileUrl" = $1 WHERE "fileUrl" LIKE $2 OR "fileUrl" LIKE $3`, [newUrl, pattern, rawPattern]],
+        [`UPDATE university."Assignment" SET "attachmentUrl" = $1 WHERE "attachmentUrl" LIKE $2 OR "attachmentUrl" LIKE $3`, [newUrl, pattern, rawPattern]],
+        [`UPDATE university."Notice" SET "attachmentUrl" = $1 WHERE "attachmentUrl" LIKE $2 OR "attachmentUrl" LIKE $3`, [newUrl, pattern, rawPattern]],
         [`UPDATE university.exams SET "attachmentUrl" = $1 WHERE "attachmentUrl" LIKE $2 OR "attachmentUrl" LIKE $3`, [newUrl, pattern, rawPattern]],
         [`UPDATE university."LostFoundItem" SET "photoUrl" = $1 WHERE "photoUrl" LIKE $2 OR "photoUrl" LIKE $3`, [newUrl, pattern, rawPattern]],
         [`UPDATE chat.chat_messages SET "fileUrl" = $1 WHERE "fileUrl" LIKE $2 OR "fileUrl" LIKE $3`, [newUrl, pattern, rawPattern]],
