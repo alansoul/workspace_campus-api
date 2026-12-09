@@ -7,6 +7,7 @@ import {
 import * as crypto from 'crypto';
 import { PrismaService } from '../../../prisma.service.js';
 import {
+  callHuggingFaceVisionOrText,
   markGeminiModelResult,
   probeAndSelectGeminiModels,
 } from '../../ai/utils/ai-time-gateway.util.js';
@@ -2031,6 +2032,7 @@ export class AcademicSyncProfileService {
     backUrl?: string | null,
     fallback?: { fullName?: string; enrollmentNumber?: string; universityName?: string },
   ): Promise<Record<string, unknown>> {
+    const hfKey = (process.env.HUGGINGFACE_API_KEY || '').trim();
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
     const parts: any[] = [];
 
@@ -2083,7 +2085,7 @@ export class AcademicSyncProfileService {
       }
     }
 
-    if (apiKey && parts.length > 0) {
+    if (parts.length > 0 && (hfKey || apiKey)) {
       const prompt = `Extract student identity fields carefully from the uploaded university ID card image(s). Read the exact printed student name and roll/enrollment number visible on the card — do NOT copy any external name.
 Return ONLY raw JSON (no markdown):
 {
@@ -2094,43 +2096,76 @@ Return ONLY raw JSON (no markdown):
   "validThrough": "printed expiry/valid date or empty string",
   "confidence": "HIGH" | "MEDIUM" | "LOW"
 }`;
-      const candidateModels = await probeAndSelectGeminiModels(apiKey, {
-        probeIfUncached: false,
-      });
-      for (const model of candidateModels.slice(0, 3)) {
+
+      if (hfKey) {
         try {
-          const res = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-            {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-goog-api-key': apiKey,
-              },
-              signal: AbortSignal.timeout(6000),
-              body: JSON.stringify({
-                contents: [{ parts: [{ text: prompt }, ...parts] }],
-                generationConfig: { responseMimeType: 'application/json' },
-              }),
-            },
-          );
-          if (!res.ok) {
-            markGeminiModelResult(apiKey, model, false, res.status);
-            continue;
-          }
-          const json = (await res.json()) as any;
-          const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (raw) {
-            markGeminiModelResult(apiKey, model, true, res.status);
-            const cleaned = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-            return {
-              ...JSON.parse(cleaned),
-              extractedAt: new Date().toISOString(),
-              engine: `gemini-ocr:${model}`,
-            };
+          const primaryPart = parts[0]?.inlineData;
+          if (primaryPart?.data) {
+            const hfRes = await callHuggingFaceVisionOrText({
+              apiKey: hfKey,
+              prompt,
+              cleanBase64: primaryPart.data,
+              mimeType: primaryPart.mimeType || 'image/jpeg',
+              maxTokens: 800,
+            });
+            if (hfRes?.text) {
+              const cleaned = hfRes.text
+                .replace(/^```json\s*/i, '')
+                .replace(/^```\s*/i, '')
+                .replace(/```\s*$/, '')
+                .replace(/^[\s\S]*?(\{[\s\S]*\})[\s\S]*$/, '$1')
+                .trim();
+              return {
+                ...JSON.parse(cleaned),
+                extractedAt: new Date().toISOString(),
+                engine: `hf-ocr:${hfRes.modelUsed}`,
+              };
+            }
           }
         } catch {
-          // Try next Gemini model in cascade cleanly
+          // Fall through cleanly to Gemini OCR or manual review queue
+        }
+      }
+
+      if (apiKey) {
+        const candidateModels = await probeAndSelectGeminiModels(apiKey, {
+          probeIfUncached: false,
+        });
+        for (const model of candidateModels.slice(0, 3)) {
+          try {
+            const res = await fetch(
+              `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'x-goog-api-key': apiKey,
+                },
+                signal: AbortSignal.timeout(6000),
+                body: JSON.stringify({
+                  contents: [{ parts: [{ text: prompt }, ...parts] }],
+                  generationConfig: { responseMimeType: 'application/json' },
+                }),
+              },
+            );
+            if (!res.ok) {
+              markGeminiModelResult(apiKey, model, false, res.status);
+              continue;
+            }
+            const json = (await res.json()) as any;
+            const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+            if (raw) {
+              markGeminiModelResult(apiKey, model, true, res.status);
+              const cleaned = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+              return {
+                ...JSON.parse(cleaned),
+                extractedAt: new Date().toISOString(),
+                engine: `gemini-ocr:${model}`,
+              };
+            }
+          } catch {
+            // Try next Gemini model in cascade cleanly
+          }
         }
       }
     }

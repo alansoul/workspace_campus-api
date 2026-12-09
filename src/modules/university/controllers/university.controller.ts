@@ -22,6 +22,8 @@ import { CampusEmailSyncService } from '../services/campus-email-sync.service.js
 import { AcademicSyncProfileService } from '../services/academic-sync-profile.service.js';
 import {
   callGroqChatCompletion,
+  callHuggingFaceVisionOrText,
+  extractPdfOrDocumentReadableText,
   fetchAvailableGroqModels,
   markGeminiModelResult,
   probeAndSelectGeminiModels,
@@ -773,14 +775,7 @@ export class UniversityController {
   }
 
   private extractReadableTextFromBase64Document(cleanBase64: string): string {
-    try {
-      const raw = Buffer.from(cleanBase64, 'base64').toString('latin1');
-      // Collect readable printable strings (PDF literal text or UTF-8 text chunks)
-      const chunks = raw.match(/[A-Za-z0-9][A-Za-z0-9\s.,:/()\-[\]&]{3,120}/g) || [];
-      return chunks.slice(0, 600).join('\n');
-    } catch {
-      return '';
-    }
+    return extractPdfOrDocumentReadableText(cleanBase64);
   }
 
   private async tryGroqVisionOrTextExtraction(params: {
@@ -872,17 +867,19 @@ export class UniversityController {
     return null;
   }
 
-  // Dynamic AI Timetable Parser with multi-model Gemini + Groq fallback & IIIT credit normalization
+  // Dynamic AI Timetable Parser with Hugging Face Vision/PDF + Groq + Gemini fallback & IIIT credit normalization
   @Post('timetable/parse-document')
   @UseGuards(JwtAuthGuard)
   async parseTimetableDocument(@Body() body: ParseTimetableDocumentDto) {
+    const hfKey = (process.env.HUGGINGFACE_API_KEY || '').trim();
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
     const groqKey = (process.env.GROQ_API_KEY || '').trim();
 
-    if (!apiKey && !groqKey) {
+    if (!hfKey && !apiKey && !groqKey) {
       return {
         success: false,
-        error: 'Both GEMINI_API_KEY and GROQ_API_KEY are missing from environment variables.',
+        error:
+          'No AI provider key (HUGGINGFACE_API_KEY, GROQ_API_KEY, or GEMINI_API_KEY) is configured.',
       };
     }
 
@@ -1006,9 +1003,59 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
       }
     };
 
-    const geminiErrors: string[] = [];
+    const providerErrors: string[] = [];
     let lastError = 'Unable to extract timetable JSON from the uploaded file.';
 
+    // 1. Hugging Face Vision / PDF Text extraction (primary when configured)
+    if (hfKey) {
+      try {
+        const hfRes = await callHuggingFaceVisionOrText({
+          apiKey: hfKey,
+          prompt,
+          cleanBase64,
+          mimeType,
+          systemPrompt:
+            'You are a strict JSON academic timetable parser. Output ONLY a single valid JSON object matching the exact schema with no prose.',
+          maxTokens: 3200,
+        });
+        if (hfRes?.text) {
+          const normalized = normalizeExtractedTimetable(
+            hfRes.text,
+            `hf:${hfRes.modelUsed}`,
+          );
+          if (normalized) return normalized;
+          lastError = `HuggingFace (${hfRes.modelUsed}) could not read structured timetable slots from this file.`;
+          providerErrors.push(lastError);
+        } else {
+          providerErrors.push('HuggingFace: No Vision/PDF response returned.');
+        }
+      } catch (err: unknown) {
+        lastError = err instanceof Error ? err.message : lastError;
+        providerErrors.push(`HuggingFace: ${lastError}`);
+      }
+    }
+
+    // 2. Groq Vision / PDF Text fallback
+    if (groqKey) {
+      try {
+        const groqRes = await this.tryGroqVisionOrTextExtraction({
+          prompt,
+          cleanBase64,
+          mimeType,
+        });
+        if (groqRes?.rawText) {
+          const normalized = normalizeExtractedTimetable(groqRes.rawText, groqRes.modelUsed);
+          if (normalized) return normalized;
+          lastError = `Groq (${groqRes.modelUsed}) could not read structured timetable slots from this file.`;
+          providerErrors.push(lastError);
+        }
+      } catch (err: unknown) {
+        lastError = err instanceof Error ? err.message : lastError;
+        providerErrors.push(`Groq: ${lastError}`);
+      }
+    }
+
+    // 3. Google Gemini Vision / PDF fallback
     if (apiKey) {
       const candidateModels = await probeAndSelectGeminiModels(apiKey, {
         probeIfUncached: true,
@@ -1034,7 +1081,7 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
             markGeminiModelResult(apiKey, model, false, response.status);
             const reason = json.error?.message || json.error?.status || response.statusText;
             lastError = `Google (${model}): ${reason}`;
-            geminiErrors.push(lastError);
+            providerErrors.push(lastError);
             continue;
           }
 
@@ -1050,34 +1097,18 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
           }
         } catch (err: unknown) {
           lastError = err instanceof Error ? err.message : 'Request failed';
-          geminiErrors.push(`Google (${model}): ${lastError}`);
+          providerErrors.push(`Google (${model}): ${lastError}`);
         }
       }
     }
 
-    // Cross-provider fallback via Groq Vision / PDF Text
-    try {
-      const groqRes = await this.tryGroqVisionOrTextExtraction({
-        prompt,
-        cleanBase64,
-        mimeType,
-      });
-      if (groqRes?.rawText) {
-        const normalized = normalizeExtractedTimetable(groqRes.rawText, groqRes.modelUsed);
-        if (normalized) return normalized;
-        lastError = `AI Vision could not read structured timetable slots from this file.`;
-      }
-    } catch (err: unknown) {
-      lastError = err instanceof Error ? err.message : lastError;
-    }
-
-    const joined = `${lastError} ${geminiErrors.join(' ')}`.toLowerCase();
+    const joined = `${lastError} ${providerErrors.join(' ')}`.toLowerCase();
     return {
       success: false,
       error:
         joined.includes('quota') || joined.includes('429') || joined.includes('resource_exhausted')
           ? 'AI Vision quota is temporarily busy. Please select a verified institution preset or retry in 30 seconds.'
-          : geminiErrors[0] || lastError,
+          : providerErrors[0] || lastError,
     };
   }
 
@@ -1095,10 +1126,14 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: AutoExtractFacultyDto,
   ) {
+    const hfKey = (process.env.HUGGINGFACE_API_KEY || '').trim();
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
     const groqKey = (process.env.GROQ_API_KEY || '').trim();
-    if (!apiKey && !groqKey) {
-      return { success: false, error: 'GEMINI_API_KEY and GROQ_API_KEY are missing from environment variables.' };
+    if (!hfKey && !apiKey && !groqKey) {
+      return {
+        success: false,
+        error: 'HUGGINGFACE_API_KEY, GROQ_API_KEY, and GEMINI_API_KEY are missing from environment variables.',
+      };
     }
 
     const cleanBase64 = (body.fileBase64 || '')
@@ -1153,6 +1188,40 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
       return 0;
     };
 
+    if (hfKey) {
+      try {
+        const hfRes = await callHuggingFaceVisionOrText({
+          apiKey: hfKey,
+          prompt,
+          cleanBase64,
+          mimeType,
+          maxTokens: 2048,
+        });
+        if (hfRes?.text) {
+          const count = await trySaveFaculty(hfRes.text);
+          if (count > 0) return { success: true, count, provider: 'huggingface', model: hfRes.modelUsed };
+        }
+      } catch (err: unknown) {
+        console.warn('Faculty extraction Hugging Face failed, trying Groq/Gemini fallback:', err);
+      }
+    }
+
+    if (groqKey) {
+      try {
+        const groqRes = await this.tryGroqVisionOrTextExtraction({
+          prompt,
+          cleanBase64,
+          mimeType,
+        });
+        if (groqRes?.rawText) {
+          const count = await trySaveFaculty(groqRes.rawText);
+          if (count > 0) return { success: true, count, provider: 'groq', model: groqRes.modelUsed };
+        }
+      } catch (err: unknown) {
+        console.warn('Faculty extraction Groq fallback failed:', err);
+      }
+    }
+
     if (apiKey) {
       const candidateModels = await probeAndSelectGeminiModels(apiKey, {
         probeIfUncached: true,
@@ -1184,26 +1253,12 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
           if (rawText) {
             markGeminiModelResult(apiKey, model, true, response.status);
             const count = await trySaveFaculty(rawText);
-            if (count > 0) return { success: true, count };
+            if (count > 0) return { success: true, count, provider: 'gemini', model };
           }
         } catch (err: unknown) {
           console.warn(`Faculty extraction failed on model ${model}:`, err);
         }
       }
-    }
-
-    try {
-      const groqRes = await this.tryGroqVisionOrTextExtraction({
-        prompt,
-        cleanBase64,
-        mimeType,
-      });
-      if (groqRes?.rawText) {
-        const count = await trySaveFaculty(groqRes.rawText);
-        if (count > 0) return { success: true, count };
-      }
-    } catch (err: unknown) {
-      console.warn('Faculty extraction Groq fallback failed:', err);
     }
 
     return { success: false, error: 'Failed to extract faculty from document.' };

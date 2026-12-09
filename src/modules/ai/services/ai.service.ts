@@ -5,10 +5,12 @@ import {
 } from '@nestjs/common';
 import { ChatMessageItemDto } from '../dto/ai.dto.js';
 import {
+  areAllGeminiDefaultsCooling,
   callGroqChatCompletion,
   callHuggingFaceChatCompletion,
   fetchAvailableGeminiModels,
   fetchAvailableGroqModels,
+  fetchAvailableHuggingFaceModels,
   fetchLiveWebSearchContext,
   getCachedOrDefaultGeminiModels,
   getLiveCurrentDateContext,
@@ -49,21 +51,24 @@ export class AiService {
 
     const geminiServerKey = process.env.GEMINI_API_KEY?.trim() || '';
     const groqServerKey = process.env.GROQ_API_KEY?.trim() || '';
-    const [geminiModelsRes, groqModelsRes] = await Promise.allSettled([
+    const hfServerKey = process.env.HUGGINGFACE_API_KEY?.trim() || '';
+    const [geminiModelsRes, groqModelsRes, hfModelsRes] = await Promise.allSettled([
       geminiServerKey ? fetchAvailableGeminiModels(geminiServerKey) : Promise.resolve([]),
       groqServerKey ? fetchAvailableGroqModels(groqServerKey) : Promise.resolve([]),
+      hfServerKey ? fetchAvailableHuggingFaceModels(hfServerKey) : Promise.resolve([]),
     ]);
 
     return {
       aiProviders: {
         gemini: Boolean(geminiServerKey),
         groq: Boolean(groqServerKey),
-        huggingface: Boolean(process.env.HUGGINGFACE_API_KEY?.trim()),
+        huggingface: Boolean(hfServerKey),
         openai: Boolean(process.env.OPENAI_API_KEY?.trim()),
       },
       liveModels: {
         gemini: geminiModelsRes.status === 'fulfilled' ? geminiModelsRes.value : [],
         groq: groqModelsRes.status === 'fulfilled' ? groqModelsRes.value : [],
+        huggingface: hfModelsRes.status === 'fulfilled' ? hfModelsRes.value : [],
       },
       searchAndTime: {
         googleSearchGrounding: Boolean(geminiServerKey),
@@ -324,6 +329,39 @@ Response Style Rules:
         return res.text;
       } catch (err) {
         this.logger.warn(`BYO HuggingFace failed: ${String(err)}`);
+      }
+    }
+
+    // 1.5. Prefer Hugging Face Router automatically when HUGGINGFACE_API_KEY is configured
+    // (unless caller provided a BYO Gemini key that isn't cooling down)
+    const hasByoGemini = Boolean(
+      cleanCustomKey &&
+        !cleanCustomKey.startsWith('gsk_') &&
+        !cleanCustomKey.startsWith('hf_') &&
+        !cleanCustomKey.startsWith('sk-'),
+    );
+    if (
+      hfKey &&
+      !hasByoGemini &&
+      (requestedModel.includes('/') ||
+        !geminiKey ||
+        areAllGeminiDefaultsCooling(geminiKey) ||
+        process.env.AI_PRIMARY_PROVIDER !== 'gemini')
+    ) {
+      try {
+        const res = await callHuggingFaceChatCompletion({
+          apiKey: hfKey,
+          messages: [
+            { role: 'system', content: await getWebSystemInstruction() },
+            ...chatTurns,
+          ],
+          requestedModel: requestedModel.includes('/') ? requestedModel : undefined,
+        });
+        return res.text;
+      } catch (err) {
+        this.logger.warn(
+          `Primary HuggingFace chat failed, trying Gemini/Groq fallback: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
 

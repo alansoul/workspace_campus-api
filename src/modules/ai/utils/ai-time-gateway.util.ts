@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import * as zlib from 'node:zlib';
 
 export const GEMINI_SAFE_MODEL_CASCADE = [
   'gemini-2.5-flash',
@@ -44,6 +45,8 @@ const geminiListCache = new Map<string, CachedModelList>();
 const geminiWorkingCache = new Map<string, CachedWorkingModel>();
 const geminiCooldownCache = new Map<string, number>();
 const groqListCache = new Map<string, CachedModelList>();
+const hfListCache = new Map<string, CachedModelList>();
+const hfWorkingCache = new Map<string, CachedWorkingModel>();
 
 function hashKey(apiKey: string): string {
   return crypto.createHash('sha256').update(apiKey.trim()).digest('hex').slice(0, 12);
@@ -102,7 +105,7 @@ export function markGeminiModelResult(
     geminiCooldownCache.delete(`${kh}:${model}`);
     return;
   }
-  if (status === 404 || status === 400 || status === 429) {
+  if (status === 401 || status === 403 || status === 404 || status === 400 || status === 429) {
     setBounded(
       geminiCooldownCache,
       `${kh}:${model}`,
@@ -113,6 +116,21 @@ export function markGeminiModelResult(
       geminiWorkingCache.delete(kh);
     }
   }
+}
+
+export function areAllGeminiDefaultsCooling(apiKey?: string | null): boolean {
+  const cleanKey = (apiKey || '').trim();
+  if (!cleanKey) return true;
+  const kh = hashKey(cleanKey);
+  const now = Date.now();
+  const working = geminiWorkingCache.get(kh);
+  if (working && working.expiresAt > now) {
+    return false;
+  }
+  return GEMINI_SAFE_MODEL_CASCADE.every((model) => {
+    const until = geminiCooldownCache.get(`${kh}:${model}`);
+    return Boolean(until && until > now);
+  });
 }
 
 export async function fetchAvailableGeminiModels(apiKey: string): Promise<string[]> {
@@ -589,6 +607,282 @@ export async function fetchLiveWebSearchContext(query: string): Promise<{
   return { summary, sources: top };
 }
 
+export async function fetchAvailableHuggingFaceModels(
+  apiKey: string,
+  opts?: { visionOnly?: boolean; requestedModel?: string | null },
+): Promise<string[]> {
+  const cleanKey = (apiKey || '').trim();
+  const visionDefaults = [
+    'Qwen/Qwen2.5-VL-7B-Instruct',
+    'Qwen/Qwen2.5-VL-72B-Instruct',
+    'Qwen/Qwen2-VL-7B-Instruct',
+    'meta-llama/Llama-3.2-11B-Vision-Instruct',
+    'mistralai/Pixtral-12B-2409',
+  ];
+  const textDefaults = [
+    'Qwen/Qwen2.5-72B-Instruct',
+    'Qwen/Qwen2.5-7B-Instruct',
+    'meta-llama/Llama-3.3-70B-Instruct',
+    'meta-llama/Llama-3.1-8B-Instruct',
+    'mistralai/Mistral-7B-Instruct-v0.3',
+  ];
+  if (!cleanKey) {
+    return opts?.visionOnly ? visionDefaults : textDefaults;
+  }
+
+  const kh = hashKey(cleanKey);
+  const now = Date.now();
+  const cacheKey = `${kh}:${opts?.visionOnly ? 'vlm' : 'txt'}`;
+  const working = hfWorkingCache.get(cacheKey);
+  const validWorking = working && working.expiresAt > now ? working.model : null;
+
+  const cachedList = hfListCache.get(kh);
+  let liveIds: string[] =
+    cachedList && cachedList.expiresAt > now ? cachedList.models : [];
+
+  if (liveIds.length === 0) {
+    try {
+      const res = await fetch('https://router.huggingface.co/v1/models', {
+        headers: { Authorization: `Bearer ${cleanKey}` },
+        signal: AbortSignal.timeout(4500),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          data?: Array<{
+            id?: string;
+            architecture?: { input_modalities?: string[] };
+          }>;
+        };
+        liveIds = (json.data || [])
+          .map((m) => {
+            const id = String(m?.id || '').trim();
+            if (!id) return '';
+            const hasVisionModality = Array.isArray(
+              m?.architecture?.input_modalities,
+            )
+              ? m.architecture!.input_modalities!.includes('image')
+              : false;
+            return hasVisionModality && !/vl|vision|pixtral/i.test(id)
+              ? `${id}|vlm`
+              : id;
+          })
+          .filter(Boolean);
+        if (liveIds.length > 0) {
+          setBounded(hfListCache, kh, {
+            models: liveIds,
+            expiresAt: now + MODEL_CACHE_TTL_MS,
+          });
+        }
+      }
+    } catch {
+      // Fall back to curated router defaults cleanly
+    }
+  }
+
+  const stripTag = (s: string) => s.replace(/\|vlm$/, '');
+  if (opts?.visionOnly) {
+    const liveVision = liveIds
+      .filter((id) => id.endsWith('|vlm') || /vl|vision|pixtral|gemma-3/i.test(id))
+      .map(stripTag);
+    const merged = [
+      ...(validWorking ? [validWorking] : []),
+      ...visionDefaults.filter((d) => liveVision.length === 0 || liveVision.includes(d)),
+      ...liveVision.filter((id) => !visionDefaults.includes(id)),
+      ...visionDefaults,
+    ];
+    return Array.from(new Set(merged)).slice(0, 6);
+  }
+
+  const liveText = liveIds
+    .filter((id) => !/embedding|whisper|tts|guard/i.test(id))
+    .map(stripTag);
+  const preferred =
+    opts?.requestedModel && opts.requestedModel.includes('/')
+      ? [opts.requestedModel]
+      : [];
+  const merged = [
+    ...(validWorking ? [validWorking] : []),
+    ...preferred,
+    ...textDefaults.filter((d) => liveText.length === 0 || liveText.includes(d)),
+    ...liveText.filter((id) => !textDefaults.includes(id)),
+    ...textDefaults,
+  ];
+  return Array.from(new Set(merged)).slice(0, 6);
+}
+
+/**
+ * Extracts readable text from plain or /FlateDecode-compressed PDF files in memory
+ * so open-weights LLMs (HuggingFace / Groq) can parse digital academic timetables.
+ */
+export function extractPdfOrDocumentReadableText(cleanBase64: string): string {
+  try {
+    const buf = Buffer.from(cleanBase64, 'base64');
+    const rawLatin = buf.toString('latin1');
+    const collected: string[] = [];
+
+    const streamRe = /stream[\r\n]+([\s\S]*?)[\r\n]+endstream/g;
+    let match: RegExpExecArray | null;
+    while ((match = streamRe.exec(rawLatin)) !== null) {
+      if (collected.length > 800) break;
+      const streamBytes = Buffer.from(match[1], 'latin1');
+      let textBlock = '';
+      try {
+        textBlock = zlib.inflateSync(streamBytes).toString('utf8');
+      } catch {
+        textBlock = match[1];
+      }
+      // Pull PDF text string literals (...) cleanly
+      const parens = textBlock.match(/\(([^()\\]{2,120})\)/g);
+      if (parens) {
+        for (const p of parens.slice(0, 400)) {
+          const clean = p.slice(1, -1).replace(/\s+/g, ' ').trim();
+          if (/[A-Za-z0-9]/.test(clean)) {
+            collected.push(clean);
+          }
+        }
+      }
+      const plain = textBlock.match(/[A-Za-z0-9][A-Za-z0-9\s.,:/()\-[\]&]{3,120}/g);
+      if (plain) {
+        for (const chunk of plain.slice(0, 200)) {
+          const clean = chunk.replace(/\s+/g, ' ').trim();
+          if (clean.length >= 4 && !/^(obj|endobj|xref|trailer|startxref)$/i.test(clean)) {
+            collected.push(clean);
+          }
+        }
+      }
+    }
+
+    if (collected.length < 15) {
+      const rawChunks =
+        rawLatin.match(/[A-Za-z0-9][A-Za-z0-9\s.,:/()\-[\]&]{3,120}/g) || [];
+      for (const c of rawChunks.slice(0, 600)) {
+        collected.push(c.trim());
+      }
+    }
+
+    return Array.from(new Set(collected)).join('\n').slice(0, 14000);
+  } catch {
+    return '';
+  }
+}
+
+export async function callHuggingFaceVisionOrText(params: {
+  apiKey: string;
+  prompt: string;
+  cleanBase64?: string;
+  mimeType?: string;
+  systemPrompt?: string;
+  maxTokens?: number;
+}): Promise<{ text: string; modelUsed: string } | null> {
+  const cleanKey = (params.apiKey || '').trim();
+  if (!cleanKey) return null;
+  const kh = hashKey(cleanKey);
+  const mime = (params.mimeType || 'application/pdf').toLowerCase();
+
+  if (mime.startsWith('image/') && params.cleanBase64) {
+    const vlmModels = await fetchAvailableHuggingFaceModels(cleanKey, {
+      visionOnly: true,
+    });
+    for (const model of vlmModels) {
+      try {
+        const res = await fetch('https://router.huggingface.co/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cleanKey}`,
+          },
+          signal: AbortSignal.timeout(22000),
+          body: JSON.stringify({
+            model,
+            temperature: 0.1,
+            max_tokens: params.maxTokens ?? 2800,
+            messages: [
+              ...(params.systemPrompt
+                ? [{ role: 'system', content: params.systemPrompt }]
+                : []),
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: params.prompt },
+                  {
+                    type: 'image_url',
+                    image_url: {
+                      url: `data:${mime};base64,${params.cleanBase64}`,
+                    },
+                  },
+                ],
+              },
+            ],
+          }),
+        });
+        if (!res.ok) continue;
+        const data = (await res.json()) as any;
+        const text = data?.choices?.[0]?.message?.content;
+        if (text && String(text).trim()) {
+          setBounded(hfWorkingCache, `${kh}:vlm`, {
+            model,
+            expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
+          });
+          return { text: String(text), modelUsed: model };
+        }
+      } catch {
+        // Try next Hugging Face VLM model
+      }
+    }
+    return null;
+  }
+
+  const extracted = params.cleanBase64
+    ? extractPdfOrDocumentReadableText(params.cleanBase64)
+    : '';
+  if (extracted.length < 40) {
+    return null;
+  }
+
+  const textModels = await fetchAvailableHuggingFaceModels(cleanKey, {
+    visionOnly: false,
+  });
+  for (const model of textModels) {
+    try {
+      const res = await fetch('https://router.huggingface.co/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cleanKey}`,
+        },
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({
+          model,
+          temperature: 0.1,
+          max_tokens: params.maxTokens ?? 2800,
+          messages: [
+            ...(params.systemPrompt
+              ? [{ role: 'system', content: params.systemPrompt }]
+              : []),
+            {
+              role: 'user',
+              content: `${params.prompt}\n\nExtracted Document Text:\n${extracted}`,
+            },
+          ],
+        }),
+      });
+      if (!res.ok) continue;
+      const data = (await res.json()) as any;
+      const text = data?.choices?.[0]?.message?.content;
+      if (text && String(text).trim()) {
+        setBounded(hfWorkingCache, `${kh}:txt`, {
+          model,
+          expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
+        });
+        return { text: String(text), modelUsed: model };
+      }
+    } catch {
+      // Try next Hugging Face text model
+    }
+  }
+  return null;
+}
+
 export async function callHuggingFaceChatCompletion(params: {
   apiKey: string;
   messages: ChatTurnMessage[];
@@ -596,18 +890,12 @@ export async function callHuggingFaceChatCompletion(params: {
   temperature?: number;
   maxTokens?: number;
 }): Promise<{ text: string; modelUsed: string }> {
-  const defaults = [
-    'Qwen/Qwen2.5-7B-Instruct',
-    'meta-llama/Llama-3.2-3B-Instruct',
-    'mistralai/Mistral-7B-Instruct-v0.3',
-  ];
-  const candidateModels =
-    params.requestedModel && params.requestedModel.includes('/')
-      ? [
-          params.requestedModel,
-          ...defaults.filter((m) => m !== params.requestedModel),
-        ]
-      : defaults;
+  const cleanKey = (params.apiKey || '').trim();
+  const kh = hashKey(cleanKey);
+  const candidateModels = await fetchAvailableHuggingFaceModels(cleanKey, {
+    visionOnly: false,
+    requestedModel: params.requestedModel,
+  });
 
   let lastErr: Error | null = null;
   for (const model of candidateModels) {
@@ -616,8 +904,9 @@ export async function callHuggingFaceChatCompletion(params: {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${params.apiKey}`,
+          Authorization: `Bearer ${cleanKey}`,
         },
+        signal: AbortSignal.timeout(18000),
         body: JSON.stringify({
           model,
           messages: params.messages,
@@ -627,13 +916,20 @@ export async function callHuggingFaceChatCompletion(params: {
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => null);
-        throw new Error(
+        lastErr = new Error(
           `HuggingFace (${model}): ${errData?.error?.message || res.statusText}`,
         );
+        continue;
       }
       const data = (await res.json()) as any;
       const text = data?.choices?.[0]?.message?.content;
-      if (text) return { text, modelUsed: model };
+      if (text) {
+        setBounded(hfWorkingCache, `${kh}:txt`, {
+          model,
+          expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
+        });
+        return { text, modelUsed: model };
+      }
     } catch (err: unknown) {
       lastErr = err instanceof Error ? err : new Error(String(err));
     }
