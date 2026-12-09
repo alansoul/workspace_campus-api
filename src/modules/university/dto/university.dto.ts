@@ -915,6 +915,11 @@ export class SaveTimetableDto {
   @IsArray()
   @IsOptional()
   subjects?: unknown[];
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(80)
+  universityId?: string | null;
 }
 
 export class ParseTimetableDocumentDto {
