@@ -68,3 +68,15 @@ Authoritative audit of environment variables consumed across `campus-api/src/` a
 3. Provision a strong 64+ character `JWT_SECRET` and rotate any demo seed credentials (`prisma/seed.ts`).
 4. Verify `FRONTEND_URL` points strictly to the deployed production domain.
 5. Set `BACKEND_URL=https://workspace-campus-api-s0d3.onrender.com`; update OAuth callback variables and provider allowlists to match the production callback URLs above.
+
+## Provider Dashboard URLs
+
+When the backend hostname changes, update the corresponding provider settings as well:
+
+- **Google Auth Platform → Branding:** set the user-facing app name and published branding. The account chooser's “continue to …” text is branding, not a reliable indicator of the callback host.
+- **Google Auth Platform → Clients:** add the production Google sign-in, Gmail, and Drive callback URLs above to the authorized redirect URIs for each matching OAuth client. Remove old callback URLs after the new flow works. Update any configured `GOOGLE_REDIRECT_URI` legacy override too.
+- **GitHub OAuth App:** set the authorization callback URL to `https://workspace-campus-api-s0d3.onrender.com/api/mcp/github/callback` if GitHub MCP sign-in is enabled.
+- **Razorpay Webhooks:** set the endpoint to `https://workspace-campus-api-s0d3.onrender.com/api/finance/webhooks/razorpay`.
+- **Cashfree Webhooks:** set the endpoint to `https://workspace-campus-api-s0d3.onrender.com/api/finance/webhooks/cashfree`.
+
+`GMAIL_WEBHOOK_URL` is an outbound mail bridge setting, not the Google sign-in callback; leave it unchanged unless that bridge's endpoint itself changes.
