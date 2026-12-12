@@ -90,7 +90,7 @@ Open [http://localhost:3000](http://localhost:3000). Next.js automatically rewri
 
 ## 5. Running Flutter Client (`campus_mobile`)
 
-By default, `ApiEndpoints.baseUrl` points to `https://workspace-campus-api.onrender.com/api`. Override `API_URL` at launch time via `--dart-define` to connect to your local `campus-api` instance:
+By default, `ApiEndpoints.baseUrl` points to `https://workspace-campus-api-s0d3.onrender.com/api`. Override `API_URL` at launch time via `--dart-define` to connect to your local `campus-api` instance:
 
 ```powershell
 cd campus_mobile

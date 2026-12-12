@@ -1216,8 +1216,12 @@ export class ChatService implements OnModuleInit {
       }
       if (url.includes('/api/chat/proxy-file')) {
         try {
+          const backendBaseUrl = (
+            process.env.BACKEND_URL ||
+            'https://workspace-campus-api-s0d3.onrender.com'
+          ).replace(/\/+$/, '');
           const parsed = new URL(
-            url.startsWith('http') ? url : `https://workspace-campus-api.onrender.com${url}`,
+            url.startsWith('http') ? url : `${backendBaseUrl}${url}`,
           );
           const inner = parsed.searchParams.get('url');
           if (inner && /^https?:\/\//i.test(inner)) return inner;

@@ -127,7 +127,7 @@ export async function reclaimNeonStorageSpace({
   const { PrismaClient } = await import('@prisma/client');
   const prisma = new PrismaClient();
   const backendBaseUrl = String(
-    env.BACKEND_URL || 'https://workspace-campus-api.onrender.com',
+    env.BACKEND_URL || 'https://workspace-campus-api-s0d3.onrender.com',
   ).replace(/\/+$/, '');
   const migratedUrls = new Map();
   const migrationDeadline = Date.now() + 20_000;

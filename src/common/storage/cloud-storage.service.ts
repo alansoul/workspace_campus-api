@@ -31,7 +31,7 @@ function getBackendBaseUrl(explicitBaseUrl?: string): string {
     explicitBaseUrl ||
     process.env.BACKEND_URL ||
     (process.env.NODE_ENV === 'production'
-      ? 'https://workspace-campus-api.onrender.com'
+      ? 'https://workspace-campus-api-s0d3.onrender.com'
       : 'http://localhost:4000');
   return raw.replace(/\/+$/, '');
 }

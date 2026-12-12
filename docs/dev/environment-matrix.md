@@ -11,7 +11,7 @@ Authoritative audit of environment variables consumed across `campus-api/src/` a
 | `NODE_ENV` | Runtime | `development` | Controls production cookie `secure` flags and log formatting |
 | `PORT` | Runtime | `4000` | HTTP + Socket.IO listener port (`main.ts`) |
 | `FRONTEND_URL` | Runtime | `http://localhost:3000` | Explicit CORS allowed origin and OAuth callback frontend redirect |
-| `BACKEND_URL` | Runtime | `http://localhost:4000` | Canonical origin used for constructing file/upload links |
+| `BACKEND_URL` | Runtime | Local: `http://localhost:4000`; production: `https://workspace-campus-api-s0d3.onrender.com` | Canonical origin used for constructing file/upload links |
 | `JWT_SECRET` | **Critical Secret** | — | Signing secret for JWT access tokens (`IamModule`) |
 | `ADMIN_EMAIL` | Runtime | — | Fallback administrator identity override |
 | `TURNSTILE_SECRET` | **Critical Secret** | — | Cloudflare Turnstile server-side challenge secret (`TurnstileService`) |
