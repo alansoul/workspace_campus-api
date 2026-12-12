@@ -49,8 +49,11 @@ Authoritative audit of environment variables consumed across `campus-api/src/` a
 
 | Variable | Classification | Purpose |
 | :--- | :--- | :--- |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`, `GOOGLE_REDIRECT_URI` | OAuth Secret | Sign-in with Google SSO integration |
-| `GOOGLE_GMAIL_CLIENT_ID`, `GOOGLE_GMAIL_CLIENT_SECRET`, `GOOGLE_GMAIL_REDIRECT_URI`, `GMAIL_WEBHOOK_URL`, `GMAIL_WEBHOOK_SECRET` | OAuth Secret | User-consented academic Gmail circular sync |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL` | OAuth Secret | Sign-in with Google SSO; production callback: `https://workspace-campus-api-s0d3.onrender.com/api/auth/google/callback` |
+| `GOOGLE_GMAIL_CLIENT_ID`, `GOOGLE_GMAIL_CLIENT_SECRET`, `GOOGLE_GMAIL_REDIRECT_URI`, `GOOGLE_REDIRECT_URI` | OAuth Secret | User-consented academic Gmail sync; production callback: `https://workspace-campus-api-s0d3.onrender.com/api/university/auth/google-gmail/callback`; `GOOGLE_REDIRECT_URI` is a legacy override if set |
+| `GOOGLE_DRIVE_CLIENT_ID`, `GOOGLE_DRIVE_CLIENT_SECRET`, `GOOGLE_DRIVE_REDIRECT_URI` | OAuth Secret | Google Drive sync; production callback: `https://workspace-campus-api-s0d3.onrender.com/api/university/auth/google-drive/callback` |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_REDIRECT_URI` | OAuth Secret | GitHub MCP connection; production callback: `https://workspace-campus-api-s0d3.onrender.com/api/mcp/github/callback` |
+| `GMAIL_WEBHOOK_URL`, `GMAIL_WEBHOOK_SECRET` | Integration Secret | Optional outbound HTTPS mail webhook bridge; only change its URL if that external bridge endpoint changes |
 | `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | **Critical Secret** | Mints 4-hour signed WebRTC room JWTs (`ChatController`) |
 | `GEMINI_API_KEY`, `HUGGINGFACE_API_KEY`, `GROQ_API_KEY`, `OPENAI_API_KEY` | Integration Key | Server-side AI providers for `AiModule` / `CopilotModule` (plus user BYOK) |
 | `SENTRY_DSN`, `SENTRY_TRACES_SAMPLE_RATE` | Runtime / Key | Sentry NestJS error & trace reporting (`instrument.ts`) |
@@ -64,3 +67,4 @@ Authoritative audit of environment variables consumed across `campus-api/src/` a
 2. Ensure `?sslmode=require` on both `DATABASE_URL` and `DIRECT_URL`.
 3. Provision a strong 64+ character `JWT_SECRET` and rotate any demo seed credentials (`prisma/seed.ts`).
 4. Verify `FRONTEND_URL` points strictly to the deployed production domain.
+5. Set `BACKEND_URL=https://workspace-campus-api-s0d3.onrender.com`; update OAuth callback variables and provider allowlists to match the production callback URLs above.

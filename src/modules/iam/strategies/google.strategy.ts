@@ -5,12 +5,18 @@ import { Strategy, VerifyCallback, Profile } from 'passport-google-oauth20';
 @Injectable()
 export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
   constructor() {
+    const backendUrl =
+      process.env.BACKEND_URL ||
+      (process.env.NODE_ENV === 'production'
+        ? 'https://workspace-campus-api-s0d3.onrender.com'
+        : 'http://localhost:4000');
+
     super({
       clientID: process.env.GOOGLE_CLIENT_ID || 'missing-client-id',
       clientSecret: process.env.GOOGLE_CLIENT_SECRET || 'missing-client-secret',
       callbackURL:
         process.env.GOOGLE_CALLBACK_URL ||
-        'http://localhost:4000/api/auth/google/callback',
+        `${backendUrl.replace(/\/+$/, '')}/api/auth/google/callback`,
       scope: ['email', 'profile'],
     });
   }

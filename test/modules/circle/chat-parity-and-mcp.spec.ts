@@ -168,7 +168,7 @@ describe('Circle Parity, Persistent Files, Edit Message & MCP GitHub', () => {
           {
             id: 'f1',
             channelId: 'c1',
-            fileUrl: 'https://workspace-campus-api.onrender.com/api/chat/files/a.pdf',
+            fileUrl: 'https://workspace-campus-api-s0d3.onrender.com/api/chat/files/a.pdf',
             fileName: 'syllabus.pdf',
             fileType: 'PDF',
             fileSize: 1024,

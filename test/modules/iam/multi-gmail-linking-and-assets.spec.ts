@@ -324,7 +324,7 @@ describe('Multi-Gmail University Email Linking & Resilient Asset Uploads', () =>
       notice: {
         findFirst: vi.fn().mockResolvedValue({
           attachmentUrl:
-            'https://workspace-campus-api.onrender.com/api/chat/proxy-file?url=https%3A%2F%2Fres.cloudinary.com%2Fdemo%2Fraw%2Fupload%2Fv1%2Fnorthstar%2Facademics%2Fdocuments%2Fletter.pdf&name=letter.pdf',
+            'https://workspace-campus-api-s0d3.onrender.com/api/chat/proxy-file?url=https%3A%2F%2Fres.cloudinary.com%2Fdemo%2Fraw%2Fupload%2Fv1%2Fnorthstar%2Facademics%2Fdocuments%2Fletter.pdf&name=letter.pdf',
         }),
       },
       assignment: { findFirst: vi.fn() },
