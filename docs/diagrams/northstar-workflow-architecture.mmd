@@ -1,0 +1,36 @@
+flowchart TB
+  subgraph Roles["Dual-Capable Accounts & Role Switching (POST /api/auth/switch-mode)"]
+    UserAcct["Single Account (isClientEnabled + isFreelancerEnabled)\nSelf-contracting blocked on proposals, orders, offers, consultations"]
+    ClientMode["CLIENT Mode\nWeb: /client/* (19 Sections) | Mobile: Client Tabs\n4-Step Job Wizard, Ranked Applicants, Purchases, Billing"]
+    FreeMode["FREELANCER Mode\nWeb: /workspace/* (25 Sections) | Mobile: Seller Studio\nJobs, 3-Tier Services, Orders, Custom Offers, Withdrawals"]
+    AgencyMode["AGENCY Mode (OrganizationMember ACTIVE)\nWeb: /agency | Mobile: Agency Studio\nRevenue Splits (BPS), Team Roster, Org Bidding"]
+    AdminMode["ADMIN Mode (ADMIN / SUPER / FINANCE / SUPPORT)\nWeb: /admin/* (26 Sections) | Mobile: AdminConsoleView\nKYC Queues, Disputes, Moderation, Reconciliation"]
+  end
+
+  subgraph WorkPipelines["Work Origination Pipelines"]
+    P1["1. Marketplace Brief -> Ranked Proposals -> Contract\nMatchingService Score + Proposal -> Contract + Chat Channel"]
+    P2["2. 3-Tier Service Listing (BASIC/STANDARD/PREMIUM + Addons)\n-> Service Order + Linked Fixed Contract"]
+    P3["3. Custom Offer -> Accept & Open Contract"]
+    P4["4. Paid 1:1 Consultation (Web LiveKit Room) & Retainer Subscriptions"]
+    P5["5. Hourly Work Diary Timer & Contract Change Orders"]
+  end
+
+  subgraph ProfilesAndAI["Profiles, Reputation & Growth"]
+    PubProfile["Public Portfolio (/u/[slug] & 10-Tab Editor)\n6 Reputation Tiers (Newcomer -> Verified Pro)"]
+    WorkflowAI["POST /api/freelance/ai/assist\nJob Brief, Proposal Draft, Milestones, Service Copy"]
+    SyncPoll["REST Sync Polling\nWeb: 12-15s useAutoRefresh | Mobile: 15s Timer + Resume"]
+  end
+
+  UserAcct --> ClientMode
+  UserAcct --> FreeMode
+  UserAcct --> AgencyMode
+  UserAcct --> AdminMode
+
+  ClientMode --> WorkPipelines
+  FreeMode --> WorkPipelines
+  AgencyMode --> WorkPipelines
+  WorkPipelines --> ContractRoom["ContractRoomPanel / NorthstarContractRoomPanel\nMilestones + Kanban Tasks + Time Logs + Chat + Reviews + Disputes"]
+  ContractRoom --> AdminMode
+  FreeMode --> PubProfile
+  ClientMode --> SyncPoll
+  FreeMode --> WorkflowAI

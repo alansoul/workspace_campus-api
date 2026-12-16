@@ -1,0 +1,51 @@
+flowchart TB
+  subgraph GCP["Google Cloud Platform & Google Workspace APIs"]
+    GCPOAuth["Google OAuth 2.0 Consent\naccounts.google.com + oauth2.googleapis.com/token"]
+    GmailAPI["Gmail REST API v1\ngmail.readonly (60 msgs / 30d + attachments)"]
+    DriveAPI["Google Drive REST API v3\ndrive.readonly (40 docs + export PDF / alt=media)"]
+    GeminiAPI["Google Gemini Generative Language API\ngenerativelanguage.googleapis.com/v1beta + google_search"]
+    GoogleClock["Google Time Signal\nHEAD https://www.google.com/generate_204 (Date header)"]
+    TenorAPI["Google Tenor GIF API v2\ntenor.googleapis.com/v2 (TENOR_API_KEY)"]
+    GCSHost["Allowlisted Google Storage Hosts\ndrive/docs.google.com, *.googleusercontent.com, storage.googleapis.com"]
+  end
+
+  subgraph SignInFlow["1. Cross-Platform Google Sign-In (passport-google-oauth20)"]
+    WebLogin["Web Browser\n/api/auth/google -> /api/auth/callback?code=... -> POST /oauth/bridge"]
+    MobLogin["Android/iOS\nExternal Browser + northstar://auth/callback (AppLinks + singleTop)"]
+    WinLogin["Windows Desktop\nExternal Browser + Ephemeral http://127.0.0.1:PORT/callback"]
+    Strat["GoogleStrategy + GoogleAuthGuard\nGOOGLE_CLIENT_ID / SECRET / CALLBACK_URL\nScopes: email, profile"]
+  end
+
+  subgraph WorkspaceSync["2. Institutional Gmail & Drive Sync (UniversityModule)"]
+    GmailConn["GET /universities/auth/google-gmail/connect-url\nGOOGLE_GMAIL_CLIENT_ID / SECRET / REDIRECT_URI\nDomain-locked via assertInstitutionalDomainMatch"]
+    DriveConn["GET /universities/auth/google-drive/connect-url\nGOOGLE_DRIVE_CLIENT_ID / SECRET / REDIRECT_URI"]
+    TokenStore[("university.UniversityIntegration\nPer-user accessToken, refreshToken, expiresAt\nAuto-refreshes via oauth2.googleapis.com/token on 401")]
+    AutoSync["AcademicSyncProfileService\nBoot (12s) + 30m Cron + Lazy Trigger -> Notices, Exams, Notes\nAttachments routed to R2 / Cloudinary (or <=2MB StoredChatFile)"]
+    FileProxy["Protected File Delivery\nGET /universities/drive/files/:fileId/download\nGET /chat/proxy-file (allowlist streaming)"]
+  end
+
+  subgraph GeminiFlow["3. Gemini AI, Grounding & OCR"]
+    AiSvs["AiService & CopilotService (GEMINI_API_KEY + BYOK)\nCascade: gemini-2.5-flash -> 3.8-flash -> 2.5-flash-lite"]
+    DocOCR["Timetable & Faculty OCR + Student ID OCR\nHugging Face -> Groq -> Gemini inlineData"]
+    ClockUtil["ai-time-gateway.util.ts\nHourly IST time sync (Asia/Kolkata)"]
+  end
+
+  WebLogin --> Strat
+  MobLogin --> Strat
+  WinLogin --> Strat
+  Strat --> GCPOAuth
+
+  GmailConn --> GCPOAuth
+  DriveConn --> GCPOAuth
+  GmailConn --> TokenStore
+  DriveConn --> TokenStore
+  TokenStore --> AutoSync
+  AutoSync --> GmailAPI
+  AutoSync --> DriveAPI
+  FileProxy --> DriveAPI
+  FileProxy --> GCSHost
+
+  AiSvs --> GeminiAPI
+  DocOCR --> GeminiAPI
+  ClockUtil --> GoogleClock
+  TenorAPI -->|"CircleMediaService GIF Search"| GCP

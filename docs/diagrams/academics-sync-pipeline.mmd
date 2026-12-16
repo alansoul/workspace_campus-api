@@ -1,0 +1,30 @@
+flowchart TB
+  subgraph Ingestion["Institutional & Student Data Ingestion"]
+    GmailOAuth["Gmail OAuth2 (gmail.readonly)\nAcademicSyncProfileService\nBoot (12s) + 30m Interval + 15m Lazy Trigger"]
+    DriveOAuth["Google Drive OAuth2 (drive.readonly)\n40 Recent Docs / PDFs -> university.Note"]
+    TimetableOCR["Timetable PDF/Image OCR\nPOST /api/university/timetable/parse-document\nHugging Face -> Groq -> Gemini Cascade"]
+    WhatsApp["WhatsApp Chat Parser\nPOST /api/university/whatsapp/parse-and-sync"]
+    ProfileUpload["10-Section Student Profile & DP/Banner\nMobile ImagePicker (800px / 1600px @ 85%) or Web Upload\n-> POST /api/university/assets/upload -> CloudStorage"]
+  end
+
+  subgraph CoreAcademic["UniversityModule Engines (src/modules/university/*)"]
+    Classifier["Regex & Gemini Notification Classifier\nExtracts Exams, Practicals, Assignments, Events, Notices"]
+    Attendance["Statutory 75% Attendance Engine\nSafe Skip / Recovery Calculator + Manual Overrides"]
+    IdVerify["Student ID Verification Queue\nrunIdCardOcr (HF -> Gemini -> manual-admin-queue)\nAdmin Review: /api/admin/control/student-verifications"]
+    Syllabus["SubjectCatalog (Branch x Semester Credits)\nSchedules, Labs, Tasks, Lost & Found, Resources"]
+  end
+
+  subgraph SyncOut["Cross-Platform Sync & Delivery"]
+    SocketEmit["Socket.IO timetable:updated Event\nInstant Refresh across Web & Flutter"]
+    DriveProxy["Authorized Asset Delivery\n/api/universities/drive/files/:id/download\n& /api/chat/proxy-file"]
+    MobileWeb["Web (/academics 14 Tabs) + Flutter (CampusAcademicsScreen)\nDP synced across Auth, Academics, Chat, Profile"]
+  end
+
+  GmailOAuth --> Classifier --> CoreAcademic
+  DriveOAuth --> Syllabus
+  TimetableOCR --> Syllabus --> SocketEmit
+  WhatsApp --> Classifier
+  ProfileUpload --> CloudStorage["R2 / Cloudinary CDN"] --> MobileWeb
+  IdVerify --> MobileWeb
+  DriveProxy --> MobileWeb
+  Attendance --> MobileWeb

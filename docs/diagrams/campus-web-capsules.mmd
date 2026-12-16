@@ -1,0 +1,41 @@
+flowchart TB
+  subgraph Edge["Edge & Root Shell"]
+    Root["RootLayout (layout.tsx)\nFonts + ThemeProvider + AuthProvider + Toaster + Sentry"]
+    ProxyGate["src/proxy.ts (Next.js Middleware)\nChecks token/refresh_token, /academics campus gate, /admin RBAC"]
+    Rewrite["next.config.ts (/api/:path* Rewrite)\nProxies same-origin to Render + HSTS/CSP/X-Frame DENY"]
+  end
+
+  subgraph RouteGroups["Next.js 16 App Router Groups (src/app/*)"]
+    Mkt["(marketing): /, /about, /categories, /find-work,\n/hire-talent, /how-it-works, /pricing, /privacy, /terms"]
+    AuthPages["(auth): /login, /sign-in, /register, /sign-up,\n/forgot-password, /verify-email"]
+    Onboard["(onboarding): /onboarding, /onboarding/freelancer,\n/onboarding/client, /setup (5-Step SetupWizard)"]
+    PublicDyn["/u/[slug] (PublicFreelancerProfileView)\n/mochi-embed (3D Iframe Embed)\n/api/auth/callback + /api/health"]
+    Suite["(workspace) SuiteLayout\nSticky Header + CallProvider + AppLauncher (9-Dot)"]
+  end
+
+  subgraph WorkspaceRoutes["Authenticated Workspace Routes"]
+    Dash["/dashboard (DiscoverDashboard + LinkCampusModal)"]
+    Acad["/academics (14 Tabs + CampusAiDrawer + OCR Modals)"]
+    ChatRt["/chat (CircleAppShell, Communities, Voice/Stage, Calls)"]
+    CopilotRt["/copilot (CopilotApp + Mochi/Atlas 3D + Ollama/BYOK)"]
+    FreelanceRt["/freelance (NorthstarUnifiedWorkflowHub)"]
+    FrWorkspace["/workspace/* (25 Freelancer Sections)"]
+    CliWorkspace["/client/* (19 Client Sections)"]
+    AgencyRt["/agency (AgencyWorkspaceView)"]
+    AdminRt["/admin/* (26 RBAC Admin Control Sections)"]
+    SettingsRt["/settings & /settings/security (DP, Mochi, Linked Emails, Sessions)"]
+  end
+
+  subgraph ClientInfra["Browser Client Transport & State"]
+    Axios["axiosInstance (60s timeout, withCredentials)\nCold-Boot Retry + Queued 401 Silent Refresh\napiFetch 20s GET Cache (120 entries)"]
+    SockClient["src/lib/socket.ts\nSingleton Socket.IO + GET /api/auth/ws-token"]
+    LiveKitWeb["LiveKitVideoCall + CallContext\nMulti-Call Hold & Background Offscreen Rooms"]
+    ThreeJS["Three.js AtlasCanvas & MochiCanvas\n56-Act Choreography Engine"]
+  end
+
+  Root --> ProxyGate --> RouteGroups
+  Suite --> WorkspaceRoutes
+  WorkspaceRoutes --> Axios --> Rewrite
+  ChatRt --> SockClient
+  Suite --> LiveKitWeb
+  CopilotRt --> ThreeJS

@@ -1,0 +1,34 @@
+flowchart TB
+  subgraph CI_API["campus-api GitHub Actions (.github/workflows)"]
+    ApiCI["ci.yml (Node 22 + pnpm 12.4.1)\nprisma generate -> oxlint -> vitest -> nest build"]
+    ApiSec["security.yml\nGitleaks + test/security/ + pnpm audit --prod"]
+    ApiMeta["label-pr.yml + stale.yml"]
+  end
+
+  subgraph CI_Web["campus-web GitHub Actions (.github/workflows)"]
+    WebCI["ci.yml\neslint -> tsc --noEmit -> vitest -> next build"]
+    WebSec["security.yml\nGitleaks + CodeQL (JS/TS) + pnpm audit --prod"]
+    WebMeta["label-pr.yml + stale.yml"]
+  end
+
+  subgraph CI_Mob["campus_mobile GitHub Actions (.github/workflows)"]
+    MobCI["ci.yml (Flutter stable)\ndart format -> flutter analyze -> flutter test -> build web"]
+    MobSec["security.yml\nGitleaks + security_hardening_test.dart"]
+    MobBuild["build-flutter.yml & release.yml (v*.*.* / manual)\nObfuscated Android APK/AAB + Windows Release EXE"]
+  end
+
+  subgraph Runtime_Render["Render Container Runtime (campus-api Dockerfile)"]
+    DockerBuild["Builder (node:20-slim)\npnpm install -> prisma generate -> nest build"]
+    DockerBoot["Runner Boot CMD\nnode --max-old-space-size=256 scripts/sync-db.mjs"]
+    Reclaim["Auto-Heal Storage Guard\nPrisma db push (5x retry) + Cloudinary reclaim if >1GB"]
+    MainNode["exec node --max-old-space-size=280 dist/main.js\nListens 0.0.0.0:PORT (4000)"]
+  end
+
+  subgraph Runtime_Vercel["Vercel Deployment (campus-web)"]
+    NextStandalone["next.config.ts (output: standalone)\nStrict CSP, HSTS, X-Frame DENY, Permissions-Policy"]
+    RewriteProxy["/api/:path* Rewrite -> INTERNAL_API_URL"]
+  end
+
+  ApiCI --> DockerBuild --> DockerBoot --> Reclaim --> MainNode
+  WebCI --> NextStandalone --> RewriteProxy
+  MobCI --> MobBuild

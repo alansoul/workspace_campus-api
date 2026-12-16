@@ -1,253 +1,106 @@
 erDiagram
   %% Schema: iam
-  University {
-    uuid id PK
-    string name
-    string shortCode UK
-    enum status "PENDING | ACTIVE | SUSPENDED"
-    string verificationKey
-    string contactEmail
-  }
-
-  UniversityDomain {
-    uuid id PK
-    string domain UK
-    uuid universityId FK
-    boolean isPrimary
-    boolean isVerified
-  }
-
-  User {
-    uuid id PK
-    string email UK
-    string username UK
-    string fullName
-    string branch
-    int batch
-    int semester
-    string section
-    string rollNumber
-    float cgpa
-    enum role "STUDENT | FACULTY | CLUB_HEAD | ADMIN | SUPER_ADMIN"
-    enum status "ACTIVE | SUSPENDED | DEACTIVATED"
-    boolean isEmailVerified
-    uuid universityId FK "onDelete SetNull"
-    string institutionalEmail UK
-  }
-
-  PasswordCredential {
-    uuid id PK
-    uuid userId UK,FK "onDelete Cascade"
-    string passwordHash
-  }
-
-  Session {
-    uuid id PK
-    uuid userId FK "onDelete Cascade"
-    string refreshTokenHash UK
-    boolean isRevoked
-    datetime expiresAt
-  }
-
-  University ||--o{ UniversityDomain : owns
-  University ||--o{ User : enrolls
-  User ||--o| PasswordCredential : secures
-  User ||--o{ Session : tracks
+  University ||--o{ UniversityDomain : "verifies"
+  University ||--o{ User : "scopes"
+  User ||--o{ UserLinkedEmail : "links_aliases"
+  User ||--o| PasswordCredential : "authenticates"
+  User ||--o{ Session : "rotates_refresh"
+  User ||--o| StudentProfile : "maintains_10_sections"
+  User ||--o| FreelancerProfile : "publishes"
+  User ||--o| ClientProfile : "hires_with"
+  User ||--o{ Organization : "owns"
+  Organization ||--o{ OrganizationMember : "splits_bps"
+  User ||--o{ OrganizationMember : "joins"
 
   %% Schema: university
-  Timetable {
-    uuid id PK
-    string universityId
-    string branch
-    int semester
-    json schedule
-  }
-
-  AttendanceRecord {
-    uuid id PK
-    string studentId
-    string subject
-    int totalClasses
-    int attended
-    int missed
-    int attendancePct
-    boolean isWarning
-    string universityId
-  }
-
-  Assignment {
-    uuid id PK
-    string title
-    string subject
-    string status
-    string priority
-    string dueDate
-    string universityId
-  }
-
-  Practical {
-    uuid id PK
-    string universityId
-    string title
-    string subject
-    boolean completed
-  }
-
-  Exam {
-    uuid id PK
-    string universityId
-    string title
-    string subject
-    string type
-    string dateStr
-  }
-
-  Notice {
-    uuid id PK
-    string title
-    string category
-    boolean isImportant
-    string universityId
-  }
-
-  CampusEvent {
-    uuid id PK
-    string title
-    string category
-    string venue
-    string universityId
-  }
-
-  EventInterest {
-    uuid id PK
-    uuid eventId FK
-    string userId
-  }
-
-  StudentTask {
-    uuid id PK
-    string userId
-    string universityId
-    string title
-    boolean isCompleted
-    string priority
-  }
-
-  FacultyMember {
-    uuid id PK
-    string universityId
-    string name
-    string department
-  }
-
-  LostFoundItem {
-    uuid id PK
-    string universityId
-    string title
-    string location
-    string status
-  }
-
-  UniversityIntegration {
-    uuid id PK
-    string userId
-    string universityId
-    string provider
-    text accessToken
-  }
-
-  Note {
-    uuid id PK
-    string title
-    string subject
-    int semester
-    string branch
-    string fileUrl
-    int downloads
-    uuid authorId FK
-    uuid universityId FK
-  }
-
-  Question {
-    uuid id PK
-    string title
-    string subject
-    uuid authorId FK
-    uuid universityId FK
-  }
-
-  Complaint {
-    uuid id PK
-    string title
-    string category
-    enum status "PENDING | UNDER_REVIEW | RESOLVED"
-    uuid authorId FK
-    uuid universityId FK
-  }
-
-  CampusEvent ||--o{ EventInterest : registers
-  University ||--o{ Note : stores
-  University ||--o{ Question : scopes
-  University ||--o{ Complaint : tracks
-  User ||--o{ Note : uploads
-  User ||--o{ Question : asks
-  User ||--o{ Complaint : submits
-
-  %% Schema: chat
-  Channel {
-    uuid id PK
-    string name UK
-    boolean isDirect
-    string createdById
-  }
-
-  ChannelMember {
-    uuid id PK
-    uuid channelId FK
-    string userId
-    string role
-  }
-
-  ChatMessage {
-    uuid id PK
-    uuid channelId FK
-    string senderId
-    string content
-    string fileUrl
-    string fileType
-  }
-
-  Channel ||--o{ ChannelMember : includes
-  Channel ||--o{ ChatMessage : contains
+  University ||--o{ SubjectCatalog : "defines_curriculum"
+  University ||--o{ Timetable : "schedules"
+  University ||--o{ Notice : "broadcasts"
+  University ||--o{ Assignment : "assigns"
+  University ||--o{ Practical : "schedules_labs"
+  University ||--o{ Exam : "schedules_exams"
+  University ||--o{ Note : "hosts_drive_notes"
+  University ||--o{ AttendanceRecord : "tracks_75pct"
+  CampusEvent ||--o{ EventInterest : "tracks_rsvps"
+  User ||--o{ UniversityIntegration : "stores_gmail_drive_github"
+  User ||--o{ SyncedExternalEvent : "mirrors_30d_sync"
+  User ||--o{ StudentTask : "tracks"
+  User ||--o{ Complaint : "submits"
+  University ||--o{ FacultyMember : "lists"
+  University ||--o{ LostFoundItem : "tracks"
 
   %% Schema: freelance
-  Gig {
-    uuid id PK
-    string title
-    int budget
-    string category
-    enum status "OPEN | IN_PROGRESS | COMPLETED | CANCELLED"
-    uuid clientId FK
-    uuid universityId FK
-  }
+  Category ||--o{ Skill : "groups"
+  Category ||--o{ Job : "classifies"
+  User ||--o{ Job : "posts"
+  Job ||--o{ Proposal : "receives"
+  User ||--o{ Proposal : "bids"
+  Job ||--o{ SavedJob : "bookmarked_by"
+  User ||--o{ SavedTalent : "shortlists"
+  Proposal ||--o| Contract : "converts_to"
+  Contract ||--o{ Milestone : "stages"
+  Milestone ||--o{ Deliverable : "receives"
+  Contract ||--o{ ProjectTask : "tracks_kanban"
+  Contract ||--o{ TimeEntry : "logs_mins"
+  Contract ||--o{ WorkSession : "tracks_timer"
+  Contract ||--o{ ChangeOrder : "amends_scope"
+  Contract ||--o{ Review : "rated_by"
+  Contract ||--o{ Dispute : "escalates"
+  User ||--o{ PortfolioProject : "showcases"
+  User ||--o{ ServiceListing : "sells_3_tier"
+  ServiceListing ||--o{ ServicePackage : "tiers"
+  ServiceListing ||--o{ ServiceAddon : "extras"
+  ServiceListing ||--o{ ServiceRequirement : "prompts"
+  ServiceListing ||--o{ ServiceOrder : "fulfilled_by"
+  ServiceListing ||--o{ SavedService : "saved_by"
+  User ||--o{ CustomOffer : "sends"
+  User ||--o{ TalentInvitation : "invites"
+  User ||--o{ SavedSearch : "alerts"
+  User ||--o{ FreelanceNotification : "notifies"
+  User ||--o{ SubscriptionContract : "retains"
+  User ||--o{ ConsultationOffering : "offers_1on1"
+  ConsultationOffering ||--o{ ConsultationBooking : "books_livekit"
+  Gig ||--o| EscrowTransaction : "legacy_escrow"
 
-  Proposal {
-    uuid id PK
-    int bidAmount
-    int deliveryDays
-    uuid gigId FK
-    uuid freelancerId FK
-  }
+  %% Schema: finance
+  User ||--o{ ProviderAccount : "links_payout_kyc"
+  Milestone ||--o{ Payment : "funded_by"
+  Payment ||--o{ PaymentAttempt : "records"
+  Payment ||--o{ Transfer : "settles_to"
+  Payment ||--o{ Refund : "refunds"
+  User ||--o{ Payout : "withdraws"
+  Contract ||--o{ Invoice : "generates_gst"
+  LedgerTransaction ||--o{ LedgerEntry : "double_entry_posts"
+  LedgerAccount ||--o{ LedgerEntry : "accumulates"
+  User ||--o{ AuditLog : "audited"
+  User ||--o{ SupportTicket : "files"
+  User ||--o{ ContentReport : "flags"
 
-  EscrowTransaction {
-    uuid id PK
-    int amount
-    enum status "FUNDS_HELD | RELEASED | REFUNDED"
-    uuid gigId UK,FK
-  }
-
-  University ||--o{ Gig : scopes
-  User ||--o{ Gig : posts
-  User ||--o{ Proposal : bids
-  Gig ||--o{ Proposal : receives
-  Gig ||--o| EscrowTransaction : locks
+  %% Schema: chat
+  Community ||--o{ CommunityCategory : "organizes"
+  Community ||--o{ CommunityRole : "defines_rbac"
+  Community ||--o{ CommunityMember : "enrolls"
+  CommunityMember ||--o{ CommunityMemberRole : "assigned"
+  Community ||--o{ Channel : "contains"
+  Channel ||--o{ ChannelRoleOverride : "overrides"
+  Channel ||--o{ ChannelMember : "joins"
+  Channel ||--o{ ChatThread : "threads"
+  Channel ||--o{ ForumPost : "discusses"
+  Channel ||--o{ ChatMessage : "streams"
+  ChatMessage ||--o{ MessageReaction : "reacts"
+  ChatMessage ||--o{ PinnedMessage : "pins"
+  ChatMessage ||--o{ SavedMessage : "bookmarks"
+  ChatMessage ||--o{ MessageReadReceipt : "acknowledges"
+  ChatMessage ||--o| ChatPoll : "embeds_poll"
+  ChatPoll ||--o{ ChatPollOption : "choices"
+  ChatPoll ||--o{ ChatPollVote : "votes"
+  ChatMessage ||--o| ChatPaymentRequest : "requests_upi"
+  ChatMessage ||--o| ChatEventCard : "embeds_event"
+  ChatEventCard ||--o{ ChatEventRsvp : "rsvps"
+  Channel ||--o{ CallSession : "hosts_livekit"
+  CallSession ||--o{ CallParticipant : "tracks_quality"
+  User ||--o{ CircleStatusUpdate : "posts_24h"
+  CircleStatusUpdate ||--o{ CircleStatusView : "views"
+  User ||--o{ UserDevice : "registers"
+  User ||--o| CirclePreference : "configures"
+  User ||--o{ StoredChatFile : "fallback_blobs_bytes"

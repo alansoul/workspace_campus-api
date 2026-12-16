@@ -1,21 +1,31 @@
 flowchart LR
-  subgraph Polyrepo["GitHub Polyrepo Architecture (alansoul/*)"]
-    RepoAPI["workspace_campus-api<br/>(NestJS + Prisma + Socket.IO)<br/>CI: Vitest + Oxlint + Nest Build"]
-    RepoWeb["workspace_campus-web<br/>(Next.js 16 + React 19 + Tailwind 4)<br/>CI: ESLint + tsc + Next Build"]
-    RepoMob["workspace_campus-mobile<br/>(Flutter + Riverpod + Dio)<br/>Targets: Android .apk + Windows .exe"]
+  subgraph Polyrepo["GitHub Polyrepo Topology (alansoul/*)"]
+    RepoAPI["workspace_campus-api\nNestJS 12 + Prisma 6 + Socket.IO + LiveKit\nCI: Prisma Generate + Oxlint + Vitest + Nest Build"]
+    RepoWeb["workspace_campus-web\nNext.js 16 + React 19 + Tailwind 4 + Three.js\nCI: ESLint + tsc + Vitest + CodeQL + Next Build"]
+    RepoMob["workspace_campus-app\nFlutter 3.13 + Riverpod + Dio + Native Android/Windows\nCI: Format + Analyze + Tests + Web / APK / EXE"]
   end
 
-  subgraph Hosting["Runtime & Distribution"]
-    Render["Render Cloud<br/>workspace-campus-api-s0d3.onrender.com"]
-    Vercel["Vercel Edge & Node<br/>workspace-campus-web.vercel.app"]
-    Binaries["Release Artifacts<br/>app-release.apk & campus_mobile.exe"]
+  subgraph Hosting["Production Runtime & Distribution"]
+    Render["Render Cloud (Docker node:20-slim)\nworkspace-campus-api-s0d3.onrender.com"]
+    Vercel["Vercel Edge & Node (standalone)\nworkspace-campus-web.vercel.app"]
+    Releases["GitHub Releases & Artifacts\napp-release.apk + campus_mobile.exe"]
   end
 
-  RepoAPI -->|"Deploy"| Render
-  RepoWeb -->|"Deploy"| Vercel
-  RepoMob -->|"Build"| Binaries
+  subgraph DataLayer["Managed Databases & Media"]
+    Neon[("Neon PostgreSQL 16\n5 Schemas: iam, university, freelance, finance, chat")]
+    Upstash[("Redis / Upstash + MongoDB Atlas\nOTP, CacheService, Chat Read/Search")]
+    ObjectStore[("Cloudflare R2 / S3 or Cloudinary\nMedia, PDFs, Deliverables")]
+  end
 
-  Vercel -->|"REST + Proxy (/api/*)"| Render
-  Vercel -->|"Socket.IO + LiveKit"| Render
-  Binaries -->|"REST + Dio AuthInterceptor"| Render
-  Binaries -->|"Socket.IO + LiveKit"| Render
+  RepoAPI -->|"Deploy Container"| Render
+  RepoWeb -->|"Deploy Next.js"| Vercel
+  RepoMob -->|"Build Artifacts"| Releases
+
+  Vercel -->|"Next.js /api Rewrite + Auth Bridge"| Render
+  Vercel <-->|"Socket.IO + LiveKit WebRTC"| Render
+  Releases -->|"Dio HTTPS REST + AuthInterceptor"| Render
+  Releases <-->|"Socket.IO + LiveKit WebRTC"| Render
+
+  Render --> Neon
+  Render --> Upstash
+  Render --> ObjectStore

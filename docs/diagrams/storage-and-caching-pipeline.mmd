@@ -1,0 +1,53 @@
+flowchart LR
+  subgraph Uploaders["Client Upload Sources"]
+    WebUp["campus-web\nFiles, Folders (webkitdirectory), Images"]
+    MobUp["campus_mobile\nImagePicker (compressed), pickMedia, MainActivity ACTION_OPEN_DOCUMENT"]
+    WinUp["Windows Desktop\nPowerShell OpenFileDialog (50MB cap)"]
+    GmailSync["AcademicSyncProfileService\nGmail 30d Attachments <=15MB"]
+  end
+
+  subgraph CloudService["CloudStorageService Routing (cloud-storage.service.ts)"]
+    Classify["classifyAssetKind + resolveDomainFolder\nimage | media | document -> northstar/domain/leaf"]
+    P1{"1. R2 / S3 / MinIO\nConfigured?"}
+    P2{"2. Cloudinary\nConfigured?"}
+    P3["3. Fallback\nPostgreSQL StoredChatFile (<=2MB) or Local Disk"]
+    R2[("Cloudflare R2 / S3 / MinIO\nAWS SigV4 PUT")]
+    Cloud[("Cloudinary CDN\nSHA-1 Signed Multipart")]
+    PGBlob[("Neon Postgres\nchat.stored_chat_files (Bytes)")]
+  end
+
+  subgraph Delivery["Protected File Delivery & Client Download"]
+    Proxy["GET /api/chat/proxy-file?url=&name=&download=1\nAllowlisted Hosts + Cloudinary Signed Download Fallback"]
+    LocalRoute["GET /api/chat/files/:filename?token=...\nServes Local Disk or StoredChatFile Bytes"]
+    DriveDl["GET /api/universities/drive/files/:id/download\nStreams Google Drive Media or PDF Export"]
+    WebDl["campus-web: axiosInstance Blob Fetch\n(public CDN omits credentials)"]
+    MobDl["campus_mobile: openExternalUrlSafely / downloadCampusFileSafely\nAppends ?token= & saves to Downloads"]
+  end
+
+  subgraph CacheTier["Two-Tier Cache & Mongo Fallback"]
+    CS["CacheService.getOrSet\nSingle-Flight Inflight Coalescing"]
+    L1["L1 Memory LRU\nMax 250 Entries"]
+    L2["L2 Redis\nTCP ioredis (REDIS_URL) or Upstash REST"]
+    MongoCB["MongoService (MONGODB_URI)\nCircuit Breaker: 3 Fails / 30s + [300,1500,6000]ms Retry"]
+    MongoCols[("MongoDB\nchat_read_state & chat_messages_search")]
+  end
+
+  Uploaders --> Classify --> P1
+  P1 -->|Yes| R2
+  P1 -->|No| P2
+  P2 -->|Yes| Cloud
+  P2 -->|No| P3 --> PGBlob
+
+  R2 --> Proxy
+  Cloud --> Proxy
+  PGBlob --> LocalRoute
+  Proxy --> WebDl
+  Proxy --> MobDl
+  LocalRoute --> WebDl
+  LocalRoute --> MobDl
+  DriveDl --> WebDl
+  DriveDl --> MobDl
+
+  CS --> L1
+  CS --> L2
+  MongoCB --> MongoCols
