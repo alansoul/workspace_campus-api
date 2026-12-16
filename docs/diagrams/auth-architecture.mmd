@@ -1,0 +1,52 @@
+sequenceDiagram
+  autonumber
+  actor User as User (Student / Client / Freelancer / Admin)
+  participant Web as campus-web (Next.js Proxy + Axios)
+  participant Mob as campus_mobile (Dio QueuedInterceptor + SecureStorage)
+  participant Auth as IamModule (AuthController + AuthService)
+  participant Guard as Turnstile / Native PoW & OtpService
+  participant Mail as MailService (Brevo -> Webhook -> Resend -> SMTP)
+  participant DB as Neon Postgres (iam: User, Session, UserLinkedEmail)
+
+  User->>Web: Enter institutional or Gmail address
+  Web->>Auth: GET /api/auth/resolve-domain?email=...
+  Auth->>DB: Query UniversityDomain (allow @gmail.com or verified active university)
+  Auth-->>Web: Return INDIVIDUAL or INSTITUTIONAL options
+
+  alt Signup or OTP Login (Web Turnstile vs Native PoW)
+    Mob->>Auth: GET /api/auth/otp/challenge
+    Auth-->>Mob: Return challengeToken, nonce, difficulty (leading 000 SHA-256)
+    Mob->>Mob: Solve SHA-256 PoW locally
+    Mob->>Auth: POST /api/auth/request-otp (or Web sends cf-turnstile-response)
+    Auth->>Guard: Verify Turnstile or PoW + 25s cooldown + 10-min TTL (Redis/Upstash/Memory)
+    Auth->>Mail: Dispatch 6-digit OTP via fallback chain
+    User->>Mob: Submit 6-digit OTP (+ optional password)
+    Mob->>Auth: POST /api/auth/verify-and-register (or verify-otp)
+  else Password Login
+    User->>Web: Submit email + password
+    Web->>Auth: POST /api/auth/login
+    Auth->>DB: Verify Argon2id hash in PasswordCredential
+  end
+
+  Auth->>DB: Create Session (32-byte random refreshToken -> SHA-256 hash, 7d expiry)
+  Auth-->>Web: Set HttpOnly cookies (token, refresh_token) + return JSON
+  Auth-->>Mob: Return accessToken + refreshToken -> FlutterSecureStorage
+
+  Note over Web,DB: Every Protected Request (/api/*)
+  Web->>Web: src/proxy.ts checks JWT cookie/refresh_token + /academics & /admin gates
+  Web->>Auth: API Request (Bearer or cookie)
+  Auth->>DB: JwtAuthGuard verifies JWT + User.status=ACTIVE + University.status=ACTIVE + Session !isRevoked
+
+  alt Access Token Expired (401)
+    Web->>Auth: Concurrent 401s queued in Axios -> POST /api/auth/refresh
+    Mob->>Auth: QueuedInterceptor uses separate _refreshDio -> POST /api/auth/refresh (x-refresh-token)
+    Auth->>Auth: Check 15s refreshGraceCache; outside grace, revoke-all on token reuse
+    Auth->>DB: Rotate Session refreshTokenHash
+    Auth-->>Web: New cookies + tokens (retry queued requests)
+    Auth-->>Mob: Save tokens in SecureStorage + retry once
+  end
+
+  Note over User,DB: Multi-Email & Campus Account Linking
+  User->>Auth: POST /api/auth/campus/link/request or /linked-emails/request
+  User->>Auth: Submit OTP (/campus/link/verify or /linked-emails/verify)
+  Auth->>DB: Transactionally link UserLinkedEmail or merge inactive duplicate user (preserving financial data)

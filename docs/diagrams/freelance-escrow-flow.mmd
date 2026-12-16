@@ -1,0 +1,29 @@
+stateDiagram-v2
+  [*] --> CREATED: Proposal / ServiceOrder / CustomOffer / ChangeOrder Accepted
+  CREATED --> FUNDING_PENDING: Client calls POST /finance/milestones/:id/fund-order (Razorpay or Cashfree)
+  FUNDING_PENDING --> FUNDED: Sandbox Capture or Signed Provider Webhook (DEBIT ESCROW_ASSET / CREDIT ESCROW_LIABILITY)
+
+  FUNDED --> IN_PROGRESS: Freelancer clicks Start Work (POST /freelance/milestones/:id/start)
+  FUNDED --> SUBMITTED: Freelancer submits deliverable directly
+  IN_PROGRESS --> SUBMITTED: Freelancer calls POST /freelance/milestones/:id/deliverables (autoApproveAt = +7d)
+
+  SUBMITTED --> REVISION_REQUESTED: Client requests revision (increments revisionCount)
+  REVISION_REQUESTED --> IN_PROGRESS: Freelancer resumes work
+  REVISION_REQUESTED --> SUBMITTED: Freelancer resubmits deliverable
+
+  SUBMITTED --> APPROVED: Client approves deliverable OR POST /auto-approve after 7 days
+  APPROVED --> SETTLEMENT_PENDING: Client calls POST /finance/milestones/:id/release
+  SETTLEMENT_PENDING --> SETTLED: Transfer + GST Invoice + Ledger (90% USER_AVAILABLE + 10% PLATFORM_FEE_REVENUE)
+
+  CREATED --> DISPUTED: Participant opens Dispute
+  FUNDED --> DISPUTED: Participant opens Dispute
+  IN_PROGRESS --> DISPUTED: Participant opens Dispute
+  SUBMITTED --> DISPUTED: Participant opens Dispute
+  REVISION_REQUESTED --> DISPUTED: Participant opens Dispute
+
+  DISPUTED --> SETTLED: Admin Resolve (RELEASE_TO_FREELANCER)
+  DISPUTED --> REFUNDED: Admin Resolve (REFUND_TO_CLIENT)
+  DISPUTED --> FUNDED: Admin Resolve (CLOSE_NO_TRANSFER)
+
+  SETTLED --> [*]
+  REFUNDED --> [*]

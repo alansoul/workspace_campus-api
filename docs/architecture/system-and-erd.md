@@ -1,312 +1,121 @@
 # System Architecture & Database ERD (`campus-api`)
 
-Visual architecture and multi-schema database overview for **Campus API** (`NestJS` + `Prisma` + `PostgreSQL`).
+Complete visual and modular blueprint for **Campus API** (`NestJS 12` + `Prisma 6` + `PostgreSQL 16 (Neon)` + `Redis/Upstash` + `MongoDB` + `CloudStorageService`).
 
-- Mermaid sources: [system-architecture.mmd](../diagrams/system-architecture.mmd), [campus-api-modules.mmd](../diagrams/campus-api-modules.mmd), [database-erd.mmd](../diagrams/database-erd.mmd)
+- **All Mermaid Sources (`docs/diagrams/`):**
+  - System & Modules: [polyrepo-topology.mmd](../diagrams/polyrepo-topology.mmd), [system-architecture.mmd](../diagrams/system-architecture.mmd), [campus-api-modules.mmd](../diagrams/campus-api-modules.mmd), [deployment-and-ci.mmd](../diagrams/deployment-and-ci.mmd)
+  - Auth & Google Cloud: [auth-architecture.mmd](../diagrams/auth-architecture.mmd), [auth-sequence.mmd](../diagrams/auth-sequence.mmd), [google-cloud-integrations.mmd](../diagrams/google-cloud-integrations.mmd) · Guide: [auth-and-google-cloud.md](auth-and-google-cloud.md)
+  - Persistence & Storage: [database-erd.mmd](../diagrams/database-erd.mmd), [storage-and-caching-pipeline.mmd](../diagrams/storage-and-caching-pipeline.mmd)
+  - Domain Pipelines: [academics-sync-pipeline.mmd](../diagrams/academics-sync-pipeline.mmd), [realtime-chat-livekit.mmd](../diagrams/realtime-chat-livekit.mmd), [northstar-workflow-architecture.mmd](../diagrams/northstar-workflow-architecture.mmd), [freelance-escrow-flow.mmd](../diagrams/freelance-escrow-flow.mmd), [finance-ledger-and-payouts.mmd](../diagrams/finance-ledger-and-payouts.mmd), [ai-copilot-flow.mmd](../diagrams/ai-copilot-flow.mmd)
+
+---
 
 ## 1. End-to-End Platform Architecture
 
 ```mermaid
 flowchart TB
-  subgraph Clients["Client Applications"]
+  subgraph Clients["Cross-Platform Clients"]
     direction LR
-    Web["campus-web<br/>Next.js App Router + Edge Proxy"]
-    Mobile["campus_mobile (Android .apk)<br/>Flutter + Riverpod + Dio"]
-    Desktop["campus_mobile (Windows .exe)<br/>Flutter Desktop Runner"]
+    Web["campus-web (Next.js 16)\nEdge Proxy + 9 Feature Capsules + Mochi 3D"]
+    Android["campus_mobile (Android .apk)\nPastel Bento + MethodChannels + Deep Links"]
+    Desktop["campus_mobile (Windows .exe)\nDesktop Bento >=900px + Loopback OAuth"]
   end
 
-  subgraph Edge["Proxy & Transport"]
-    NextProxy["src/proxy.ts<br/>JWT Cookie Gate + /api Rewrite"]
-    RestHTTP["HTTPS / REST API"]
-    SocketIO["Socket.IO WebSockets"]
-    WebRTC["LiveKit SFU Media"]
+  subgraph Transport["Edge & Realtime Transport"]
+    NextProxy["Web Proxy & Rewrite\nsrc/proxy.ts + /api/* -> Render"]
+    RestAPI["HTTPS REST (/api/*)\nHelmet + CORS + ValidationPipe"]
+    WS["Socket.IO ChatGateway\nPresence, DMs, Typing, Calls, Timetable Sync"]
+    LiveKitSFU["LiveKit Cloud SFU\nWebRTC Audio, Video & Multi-ScreenShare"]
   end
 
-  subgraph Backend["campus-api (NestJS + ThrottlerGuard)"]
-    AppMod["AppModule"]
-    IAM["IamModule<br/>JWT, OTP, OAuth, Profile"]
-    Uni["UniversityModule<br/>Academics, Admin, Gmail Sync"]
-    Chat["ChatModule<br/>Channels, DMs, Uploads, Gateway"]
-    Freelance["FreelanceModule<br/>Gigs, Proposals, Escrow"]
-    AI["AiModule<br/>AI Drawer Proxy & OCR"]
-    Copilot["CopilotModule<br/>Triage Router + Daily Quota"]
-    Prisma["PrismaService<br/>Multi-Schema ORM"]
+  subgraph Backend["campus-api (NestJS 12 + UserAwareThrottlerGuard 1200 req/min)"]
+    Boot["AppModule + HealthController\n/api/health + /api/metrics + RequestLogger"]
+    IAM["IamModule (/api/auth, /api/iam)\nOTP PoW/Turnstile, Argon2id, Sessions, Google OAuth"]
+    Uni["UniversityModule (/api/university, /api/admin)\nAcademics, OCR, Gmail & Drive Sync, 10-Section Profile"]
+    Chat["ChatModule (/api/chat)\nChannels, DMs, 100MB Uploads, File Proxy"]
+    Circle["CircleModule (/api/circle)\nCommunities, Roles, Polls, UPI Cards, Calls, Status"]
+    Freelance["FreelanceModule (/api/freelance, /api/organizations)\nJobs, Services, Custom Offers, Contracts, Consultations"]
+    Finance["FinanceModule (/api/finance, /api/admin/marketplace)\nEscrow, Razorpay/Cashfree, Double-Entry Ledger, GST"]
+    AdminMod["AdminModule (/api/admin/control, /api/support)\nRBAC Governance, KYC, System Health, Tickets"]
+    AI["AiModule (/api/ai)\nDrawer Chat, BYO Key Tester, Time Grounding"]
+    Copilot["CopilotModule (/api/copilot)\n20/day Quota, DB Grounding, Multimodal Inference"]
+    MCP["McpModule (/api/mcp)\nGitHub PAT & OAuth, Gmail & Circle Tool Calls"]
   end
 
-  subgraph Data["Databases & External Services"]
+  subgraph SharedInfra["Shared Data, Cache, Storage & External Cloud"]
     direction LR
-    PG[("Neon PostgreSQL<br/>Schemas: iam, university, chat, freelance")]
-    Redis[("Upstash Redis<br/>OTP & Ephemeral Cache")]
-    Resend["Resend Email API"]
-    Gmail["Google Gmail OAuth/API"]
-    LLM["Gemini / Groq / OpenAI"]
-    LiveKitCloud["LiveKit Cloud"]
-    Disk["Local uploads/ Storage"]
+    PG[("Neon PostgreSQL (Prisma 6)\niam, university, freelance, finance, chat")]
+    Redis[("CacheService & OtpService\nL1 LRU + TCP Redis / Upstash REST")]
+    Mongo[("MongoService (Circuit Breaker)\nchat_read_state & chat_messages_search")]
+    Storage[("CloudStorageService\nR2 / S3 -> Cloudinary -> StoredChatFile")]
+    GCP["Google Cloud & Workspace\nOAuth2, Gmail v1, Drive v3, Gemini, Tenor v2"]
+    LLMs["Multi-Provider AI\nHugging Face, Groq, OpenAI, Local Ollama"]
+    Payments["Payment Gateways\nRazorpay Route & Cashfree Easy Split"]
+    MailTurnstile["Infra & Security\nBrevo/Resend/Gmail SMTP, Turnstile, Sentry"]
   end
 
-  Web --> NextProxy
-  NextProxy --> RestHTTP
-  Web --> SocketIO
-  Web --> WebRTC
+  Web --> NextProxy --> RestAPI
+  Android --> RestAPI
+  Desktop --> RestAPI
+  Web <--> WS
+  Android <--> WS
+  Desktop <--> WS
+  Web <--> LiveKitSFU
+  Android <--> LiveKitSFU
+  Desktop <--> LiveKitSFU
 
-  Mobile --> RestHTTP
-  Mobile --> SocketIO
-  Mobile --> WebRTC
+  RestAPI --> Boot
+  Boot --> IAM
+  Boot --> Uni
+  Boot --> Chat
+  Boot --> Circle
+  Boot --> Freelance
+  Boot --> Finance
+  Boot --> AdminMod
+  Boot --> AI
+  Boot --> Copilot
+  Boot --> MCP
+  WS <--> Chat
+  WS <--> Circle
 
-  Desktop --> RestHTTP
-  Desktop --> SocketIO
-  Desktop --> WebRTC
+  IAM --> PG
+  Uni --> PG
+  Chat --> PG
+  Circle --> PG
+  Freelance --> PG
+  Finance --> PG
+  AdminMod --> PG
+  Copilot --> PG
 
-  RestHTTP --> AppMod
-  SocketIO --> Chat
-  WebRTC --> LiveKitCloud
-
-  AppMod --> IAM
-  AppMod --> Uni
-  AppMod --> Chat
-  AppMod --> Freelance
-  AppMod --> AI
-  AppMod --> Copilot
-
-  IAM --> Prisma
-  Uni --> Prisma
-  Chat --> Prisma
-  Freelance --> Prisma
-  Copilot --> Prisma
-
-  Prisma --> PG
   IAM --> Redis
-  IAM --> Resend
-  Uni --> Gmail
-  Chat --> Disk
-  Chat --> LiveKitCloud
-  AI --> LLM
-  Copilot --> LLM
+  Chat --> Redis
+  Circle --> Redis
+  Chat --> Mongo
+  Chat --> Storage
+  Uni --> Storage
+  Freelance --> Storage
+  Circle --> LiveKitSFU
+  Chat --> LiveKitSFU
+
+  IAM --> GCP
+  Uni --> GCP
+  AI --> GCP
+  Copilot --> GCP
+  Circle --> GCP
+  AI --> LLMs
+  Copilot --> LLMs
+  Freelance --> LLMs
+  Finance --> Payments
+  IAM --> MailTurnstile
 ```
 
-## 2. NestJS Module Graph
+---
 
-```mermaid
-flowchart LR
-  App["AppModule<br/>(ThrottlerGuard: 50 req/min)"]
+## 2. 5-Schema Multi-Tenant Data Model
 
-  subgraph IAM["IamModule"]
-    AuthCtrl["AuthController<br/>/api/auth/*"]
-    AuthSvc["AuthService"]
-    OtpSvc["OtpService"]
-    MailSvc["MailService"]
-    PwdSvc["PasswordService"]
-    JwtGuard["JwtAuthGuard & RolesGuard"]
-    Strategies["GoogleStrategy & GitHubStrategy"]
-  end
-
-  subgraph UNI["UniversityModule"]
-    UniCtrl["UniversityController<br/>/api/university/*"]
-    AdminCtrl["AdminController<br/>/api/admin/*"]
-    UniSvc["UniversityService"]
-    GmailSvc["GoogleGmailService"]
-    SyncSvc["CampusEmailSyncService"]
-  end
-
-  subgraph CHAT["ChatModule"]
-    ChatCtrl["ChatController<br/>/api/chat/*"]
-    ChatGw["ChatGateway<br/>(Socket.IO)"]
-    ChatSvc["ChatService"]
-  end
-
-  subgraph FREELANCE["FreelanceModule"]
-    FreeCtrl["FreelanceController<br/>/api/freelance/*"]
-    FreeSvc["FreelanceService"]
-  end
-
-  subgraph AI["AiModule & CopilotModule"]
-    AiCtrl["AiController<br/>/api/ai/*"]
-    AiSvc["AiService, PromptService, EmbeddingsService"]
-    CopCtrl["CopilotController<br/>/api/copilot/chat"]
-    CopSvc["CopilotService"]
-  end
-
-  Prisma["PrismaService<br/>(PostgreSQL)"]
-
-  App --> IAM
-  App --> UNI
-  App --> CHAT
-  App --> FREELANCE
-  App --> AI
-
-  AuthCtrl --> AuthSvc
-  AuthSvc --> OtpSvc
-  AuthSvc --> MailSvc
-  AuthSvc --> PwdSvc
-  AuthCtrl --> Strategies
-  AuthSvc --> Prisma
-
-  UniCtrl --> UniSvc
-  AdminCtrl --> UniSvc
-  UniCtrl --> GmailSvc
-  UniCtrl --> SyncSvc
-  UniSvc --> Prisma
-
-  ChatCtrl --> ChatSvc
-  ChatGw --> ChatSvc
-  ChatSvc --> Prisma
-
-  FreeCtrl --> FreeSvc
-  FreeSvc --> Prisma
-
-  AiCtrl --> AiSvc
-  CopCtrl --> CopSvc
-  CopSvc --> Prisma
-```
-
-## 3. Multi-Schema PostgreSQL ERD
-
-```mermaid
-erDiagram
-  University ||--o{ UniversityDomain : "owns domains"
-  University ||--o{ User : "enrolls (SetNull)"
-  University ||--o{ Note : "hosts"
-  University ||--o{ Question : "hosts"
-  University ||--o{ Complaint : "tracks"
-  University ||--o{ Gig : "scopes"
-
-  User ||--o| PasswordCredential : "has credentials"
-  User ||--o{ Session : "holds sessions"
-  User ||--o{ Note : "authors"
-  User ||--o{ Question : "asks"
-  User ||--o{ Complaint : "files"
-  User ||--o{ Gig : "posts (ClientGigs)"
-  User ||--o{ Proposal : "submits"
-
-  CampusEvent ||--o{ EventInterest : "tracks RSVPs"
-
-  Channel ||--o{ ChannelMember : "has members"
-  Channel ||--o{ ChatMessage : "contains"
-
-  Gig ||--o{ Proposal : "receives"
-  Gig ||--o| EscrowTransaction : "locks funds"
-
-  University {
-    uuid id PK
-    string name
-    string shortCode UK
-    UniversityStatus status
-    string contactEmail
-  }
-
-  UniversityDomain {
-    uuid id PK
-    string domain UK
-    uuid universityId FK
-    boolean isPrimary
-    boolean isVerified
-  }
-
-  User {
-    uuid id PK
-    string email UK
-    string username UK
-    string fullName
-    string branch
-    int batch
-    int semester
-    float cgpa
-    Role role
-    uuid universityId FK
-    string institutionalEmail UK
-  }
-
-  Session {
-    uuid id PK
-    uuid userId FK
-    string refreshTokenHash UK
-    boolean isRevoked
-    datetime expiresAt
-  }
-
-  Timetable {
-    uuid id PK
-    string universityId
-    string branch
-    int semester
-    json schedule
-  }
-
-  AttendanceRecord {
-    uuid id PK
-    string studentId
-    string subject
-    int totalClasses
-    int attended
-    int attendancePct
-    boolean isWarning
-    string universityId
-  }
-
-  Assignment {
-    uuid id PK
-    string title
-    string subject
-    string status
-    string priority
-    string dueDate
-    string universityId
-  }
-
-  Notice {
-    uuid id PK
-    string title
-    string category
-    boolean isImportant
-    string universityId
-  }
-
-  CampusEvent {
-    uuid id PK
-    string title
-    string venue
-    string dateTimeStr
-    string universityId
-  }
-
-  UniversityIntegration {
-    uuid id PK
-    string userId
-    string provider
-    text accessToken
-    text refreshToken
-  }
-
-  Channel {
-    uuid id PK
-    string name UK
-    boolean isDirect
-    string createdById
-  }
-
-  ChatMessage {
-    uuid id PK
-    string content
-    uuid channelId FK
-    string senderId
-    string fileUrl
-    string fileType
-  }
-
-  Gig {
-    uuid id PK
-    string title
-    int budget
-    string category
-    GigStatus status
-    uuid clientId FK
-    uuid universityId FK
-  }
-
-  EscrowTransaction {
-    uuid id PK
-    int amount
-    EscrowStatus status
-    uuid gigId FK
-  }
-```
+`PrismaService` reads split schema definitions from `prisma/schema/` across five PostgreSQL schemas:
+1. **`iam`** (`iam.prisma`): `University`, `UniversityDomain`, `User`, `UserLinkedEmail`, `PasswordCredential`, `Session`, `StudentProfile`, `FreelancerProfile`, `ClientProfile`, `Organization`, `OrganizationMember`.
+2. **`university`** (`university.prisma`): `UniversityIntegration`, `SyncedExternalEvent`, `SubjectCatalog`, `Timetable`, `AttendanceRecord`, `Assignment`, `Practical`, `Exam`, `Notice`, `CampusEvent`, `EventInterest`, `Note`, `Question`, `Complaint`, `StudentTask`, `FacultyMember`, `LostFoundItem`.
+3. **`freelance`** (`freelance.prisma`): `Category`, `Skill`, `Job`, `SavedJob`, `SavedTalent`, `Proposal`, `Contract`, `Milestone`, `Deliverable`, `ProjectTask`, `TimeEntry`, `WorkSession`, `ChangeOrder`, `Review`, `Dispute`, `PortfolioProject`, `ServiceListing`, `ServicePackage`, `ServiceAddon`, `ServiceRequirement`, `ServiceOrder`, `SavedService`, `CustomOffer`, `TalentInvitation`, `SavedSearch`, `FreelanceNotification`, `SubscriptionContract`, `ConsultationOffering`, `ConsultationBooking`, `Gig`, `EscrowTransaction`.
+4. **`finance`** (`finance.prisma`): `ProviderAccount`, `Payment`, `PaymentAttempt`, `ProviderWebhookEvent`, `Transfer`, `Payout`, `Refund`, `LedgerAccount`, `LedgerTransaction`, `LedgerEntry`, `Invoice`, `ReconciliationRecord`, `AuditLog`, `PlatformSetting`, `SupportTicket`, `ContentReport`.
+5. **`chat`** (`chat.prisma`): `Community`, `CommunityCategory`, `CommunityRole`, `CommunityMember`, `CommunityMemberRole`, `Channel`, `ChannelRoleOverride`, `ChannelMember`, `ChatThread`, `ForumPost`, `ChatMessage`, `MessageReaction`, `PinnedMessage`, `SavedMessage`, `MessageReadReceipt`, `MessageDraft`, `ChatPoll`, `ChatPollOption`, `ChatPollVote`, `ChatPaymentRequest`, `ChatEventCard`, `ChatEventRsvp`, `CallSession`, `CallParticipant`, `CallLink`, `CircleStatusUpdate`, `CircleStatusView`, `CircleStatusMute`, `CircleSticker`, `UserPresence`, `UserDevice`, `CirclePreference`, `BlockedUser`, `ConversationUserState`, `StoredChatFile`.

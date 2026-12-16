@@ -1,70 +1,33 @@
-flowchart LR
-  App["AppModule<br/>(ThrottlerGuard: 50 req/min)"]
-
-  subgraph IAM["IamModule"]
-    AuthCtrl["AuthController<br/>/api/auth/*"]
-    AuthSvc["AuthService"]
-    OtpSvc["OtpService"]
-    MailSvc["MailService"]
-    PwdSvc["PasswordService"]
-    JwtGuard["JwtAuthGuard & RolesGuard"]
-    Strategies["GoogleStrategy & GitHubStrategy"]
+flowchart TB
+  subgraph Pipeline["Global Express & NestJS Middleware Pipeline (main.ts + AppModule)"]
+    Req["Incoming Request /api/*"] --> Helmet["Helmet + cookieParser + JSON 12MB RawBody"]
+    Helmet --> ReqLog["RequestLoggerMiddleware (X-Request-Id + SLOW >=1500ms)"]
+    ReqLog --> Throttle["UserAwareThrottlerGuard (1200 req/min: user -> sess -> ip)"]
+    Throttle --> Pipe["Global ValidationPipe (whitelist + forbidNonWhitelisted)"]
+    Pipe --> Guards["JwtAuthGuard (Cookie / Bearer / ?token=) + RolesGuard"]
   end
 
-  subgraph UNI["UniversityModule"]
-    UniCtrl["UniversityController<br/>/api/university/*"]
-    AdminCtrl["AdminController<br/>/api/admin/*"]
-    UniSvc["UniversityService"]
-    GmailSvc["GoogleGmailService"]
-    SyncSvc["CampusEmailSyncService"]
+  subgraph Modules["Registered Feature Modules (src/modules/*)"]
+    IAM["IamModule\nAuthController (/auth, /iam)\nGoogleStrategy, OtpService, MailService, TurnstileService"]
+    Uni["UniversityModule\nUniversityController (/university, /universities)\nAdminController (/admin)\nAcademicSyncProfileService, CampusEmailSyncService"]
+    AdminMod["AdminModule\nAdminGovernanceController (/admin/control)\nSupportIntakeController (/support)\nAdminSystemHealthService"]
+    ChatMod["ChatModule\nChatController (/chat) + ChatGateway (Socket.IO)\nChatService, ReadStateStore, MessageSearchStore"]
+    CircleMod["CircleModule\nCircleController, Calls, Commerce, Communities, Media, Status\n(/circle/*)"]
+    FreelanceMod["FreelanceModule\nFreelance, Contracts, Marketplace, Profiles,\nServicesMarketplace, WorkflowGrowth (/freelance)\nOrganizationsController (/organizations)"]
+    FinanceMod["FinanceModule\nFinanceController (/finance)\nAdminFinanceController (/admin/marketplace)\nWebhooksController (/finance/webhooks)\nRazorpayProvider, CashfreeProvider, LedgerService"]
+    AIMod["AiModule\nAiController (/ai)\nAiService, ai-time-gateway.util"]
+    CopilotMod["CopilotModule\nCopilotController (/copilot)\nCopilotService"]
+    MCPMod["McpModule\nMcpController (/mcp)\nGitHub PAT/OAuth + Gmail + Circle Actions"]
+    Health["HealthController (/health, /metrics)\n@SkipThrottle() Prometheus & Probe"]
   end
 
-  subgraph CHAT["ChatModule"]
-    ChatCtrl["ChatController<br/>/api/chat/*"]
-    ChatGw["ChatGateway<br/>(Socket.IO)"]
-    ChatSvc["ChatService"]
+  subgraph Core["@Global Infrastructure & Security"]
+    Prisma["PrismaService\n5-Retry Neon Wakeup Connect"]
+    Cache["CacheService (@Global)\nL1 LRU (250) + ioredis / Upstash REST"]
+    Mongo["MongoService (@Global)\nCircuit Breaker (3 fails / 30s) + Retry Queue"]
+    Cloud["CloudStorageService\nR2/S3 SigV4 -> Cloudinary SHA-1 -> StoredChatFile/Disk"]
+    Audit["SecurityAuditService + HttpExceptionFilter\n5m Anomaly Window -> Sentry"]
   end
 
-  subgraph FREELANCE["FreelanceModule"]
-    FreeCtrl["FreelanceController<br/>/api/freelance/*"]
-    FreeSvc["FreelanceService"]
-  end
-
-  subgraph AI["AiModule & CopilotModule"]
-    AiCtrl["AiController<br/>/api/ai/*"]
-    AiSvc["AiService, PromptService, EmbeddingsService"]
-    CopCtrl["CopilotController<br/>/api/copilot/chat"]
-    CopSvc["CopilotService"]
-  end
-
-  Prisma["PrismaService<br/>(PostgreSQL)"]
-
-  App --> IAM
-  App --> UNI
-  App --> CHAT
-  App --> FREELANCE
-  App --> AI
-
-  AuthCtrl --> AuthSvc
-  AuthSvc --> OtpSvc
-  AuthSvc --> MailSvc
-  AuthSvc --> PwdSvc
-  AuthCtrl --> Strategies
-  AuthSvc --> Prisma
-
-  UniCtrl --> UniSvc
-  AdminCtrl --> UniSvc
-  UniCtrl --> GmailSvc
-  UniCtrl --> SyncSvc
-  UniSvc --> Prisma
-
-  ChatCtrl --> ChatSvc
-  ChatGw --> ChatSvc
-  ChatSvc --> Prisma
-
-  FreeCtrl --> FreeSvc
-  FreeSvc --> Prisma
-
-  AiCtrl --> AiSvc
-  CopCtrl --> CopSvc
-  CopSvc --> Prisma
+  Guards --> Modules
+  Modules --> Core

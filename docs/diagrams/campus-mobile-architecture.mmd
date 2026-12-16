@@ -1,0 +1,41 @@
+flowchart TB
+  subgraph Boot["App Bootstrap (lib/main.dart)"]
+    Main["main() -> SentryFlutter (optional) + ProviderScope\nCampusWorkspaceApp watches authControllerProvider & appThemeProvider"]
+    Theme["AppThemeNotifier (SharedPreferences)\nLight Pastel Cream vs Dark Obsidian + 5 Accents"]
+    Login["LoginScreen (>=900px Desktop Showcase | Mobile Card)\nDomain Check, Native SHA-256 PoW OTP, Password, Google OAuth"]
+    Shell["DashboardShell (Breakpoint: width >= 900)"]
+  end
+
+  subgraph ResponsiveUI["Adaptive Layout Shells"]
+    Desktop["Desktop Bento (width >= 900px)\nCollapsible Sidebar + 4 KPIs + Workspace Mode Grid + AppBar Toggles"]
+    Mobile["Mobile Pastel Home (width < 900px)\nMode Pills, Radial Ring, Hatched Pulse Chart, FloatingPastelDock, EdgeSwitcherOverlay"]
+  end
+
+  subgraph Modules["Feature Capsules (lib/features/*)"]
+    Acad["academics/\nTimetable, 75% Attendance, Drive, Gmail/Drive Sync, 10-Section Profile + DP/Banner"]
+    Chat["chat/\nCircle Conversations, Communities, Polls, UPI, 24h Status\nAdaptiveCallOverlay + Multi-Call Hold + ScreenShare Spotlight"]
+    Free["freelance/\nCampusFreelanceScreen (Desktop 40/60 Split vs Mobile BottomSheet)\nContractRoom, 3-Tier Services, Custom Offers, Agency Splits, Sandbox Checkout"]
+    Admin["admin/\nAdminConsoleView (>=980px Rail)\nOverview, Health, Student ID Verify, Marketplace KYC & Disputes"]
+    Copilot["copilot/ & settings/\nAtlasCopilotScreen, MochiCopilotSheet, 56 Acts, WebView 3D + Painter Fallback\nAccountLinkingCard (Campus + Multi-Gmail)"]
+  end
+
+  subgraph DataLayer["Networking & Persistence (lib/core/*)"]
+    Dio["apiClientProvider (Dio 60s timeout) + AuthInterceptor (QueuedInterceptor)\nSeparate _refreshDio prevents 401 deadlock; captures set-cookie"]
+    SecStore["SecureStorageService\nAndroid EncryptedSharedPreferences & iOS Keychain"]
+    SockMob["ChatService (socket_io_client) + livekit_client (Adaptive Profiles)"]
+  end
+
+  subgraph NativeBridges["Platform-Specific Bridges"]
+    Android["Android (MainActivity.kt + AndroidManifest)\nnorthstar://auth/callback (AppLinks)\nMethodChannels: files (ACTION_OPEN_DOCUMENT 25MB), location (GPS)"]
+    Windows["Windows Desktop (runner/main.cpp + Dart IO)\nLoopback HttpServer (127.0.0.1 OAuth)\nPowerShell OpenFileDialog (50MB) + GeoCoordinateWatcher + Downloads"]
+  end
+
+  Main --> Theme --> Shell
+  Main --> Login
+  Shell --> Desktop
+  Shell --> Mobile
+  Desktop --> Modules
+  Mobile --> Modules
+  Modules --> Dio --> SecStore
+  Modules --> SockMob
+  Modules --> NativeBridges

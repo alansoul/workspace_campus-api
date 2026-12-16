@@ -1,0 +1,32 @@
+flowchart TB
+  subgraph Funding["1. Milestone Escrow Funding (Client -> Gateway)"]
+    Order["POST /api/finance/milestones/:id/fund-order\nprovider: RAZORPAY_ROUTE | CASHFREE_EASY_SPLIT\nReuses existing CREATED/PENDING order if same key"]
+    LiveWeb["Web Live Checkout\nRazorpay Checkout.js Modal (openRazorpayCheckout)"]
+    Sandbox["Sandbox Capture Mode (FINANCE_SANDBOX_MODE != false)\nPOST /api/finance/sandbox/payments/:paymentId/capture"]
+    Webhooks["Signed Webhooks (/api/finance/webhooks/*)\nHMAC verification + Deduplication via ProviderWebhookEvent"]
+    CaptureLedger["Double-Entry Deposit\nDEBIT ESCROW_ASSET:<curr> / CREDIT ESCROW_LIABILITY:<curr>\nMilestone -> FUNDED"]
+  end
+
+  subgraph Settlement["2. Escrow Release & 90/10 Commission Split"]
+    Release["POST /api/finance/milestones/:id/release\nAtomic Lock: APPROVED -> SETTLEMENT_PENDING"]
+    Split["10% Fee (commissionBps = 1000)\nplatformFeeMinor = (amount * 1000) / 10000\nnetFreelancerMinor = amount - platformFeeMinor"]
+    SettleLedger["Double-Entry Release + GST Invoice\nDEBIT ESCROW_LIABILITY\nCREDIT USER_AVAILABLE:<freelancerId>:<curr> (90%)\nCREDIT PLATFORM_FEE_REVENUE:<curr> (10%)"]
+  end
+
+  subgraph Payouts["3. Beneficiary KYC & Freelancer Withdrawals"]
+    LinkAcc["POST /api/finance/provider-accounts\nAuto-VERIFIED in Sandbox; PENDING in Live"]
+    AdminKYC["Admin Queue (/api/admin/marketplace/kyc/review)\nUnlocks providerAccount.kycStatus == VERIFIED"]
+    Withdraw["POST /api/finance/payouts/withdraw (Serializable TX)\nChecks USER_AVAILABLE >= amount -> DEBIT AVAILABLE / CREDIT WITHDRAWN"]
+    PayoutState{"isSandboxEnabled?"}
+    Settled["Sandbox: Immediate SETTLED"]
+    Processing["Live: PROCESSING -> Admin review\n(MARK_SETTLED or MARK_FAILED_REVERSE)"]
+  end
+
+  Order --> LiveWeb --> Webhooks --> CaptureLedger
+  Order --> Sandbox --> CaptureLedger
+  CaptureLedger --> Release --> Split --> SettleLedger
+
+  LinkAcc --> AdminKYC --> Withdraw
+  SettleLedger --> Withdraw --> PayoutState
+  PayoutState -->|Yes| Settled
+  PayoutState -->|No| Processing

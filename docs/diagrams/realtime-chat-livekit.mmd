@@ -1,31 +1,38 @@
-sequenceDiagram
-  autonumber
-  actor A as User A (Web / Flutter)
-  actor B as User B (Web / Flutter)
-  participant Socket as ChatGateway (Socket.IO)
-  participant HTTP as ChatController & ChatService
-  participant DB as Neon Postgres (chat)
-  participant LK as LiveKit SFU
+flowchart TB
+  subgraph Clients["Chat & Circle Clients"]
+    WebChat["campus-web (/chat)\nCircleAppShell, CommunityWorkbench, CallContext\nMochi 3D & VoiceNoteStudio"]
+    MobChat["campus_mobile (CampusChatScreen)\nNorthstarCommunitiesWorkbench, AdaptiveCallOverlay\nRecord + AudioPlayers Voice Notes"]
+  end
 
-  A->>Socket: Connect with JWT handshake
-  Socket->>Socket: Join user & channel rooms + sync presence
-  Socket-->>B: Broadcast presence:sync (online status)
+  subgraph RealtimeLayer["Socket.IO ChatGateway (chat.gateway.ts)"]
+    WSAuth["Auth via handshake.auth.token, Bearer,\nCookies, or GET /api/auth/ws-token"]
+    Events["Events: user:register, joinChannel, joinThread,\nnewMessage, message_edited/deleted,\ncircle:presence/typing/reaction/pin/poll/read/payment/event:updated,\ncall:offer, call:incoming, call:ended, circle:call:transferred"]
+  end
 
-  A->>HTTP: POST /api/chat/upload (optional attachment <= 100MB)
-  HTTP-->>A: File metadata & URL
+  subgraph BackendStores["ChatModule + CircleModule + Hybrid Persistence"]
+    PGChat[("Neon Postgres (chat schema)\nCommunity, Role, ChannelRoleOverride, Thread,\nForumPost, ChatPoll, ChatPaymentRequest, StatusUpdate")]
+    MongoRead[("MongoDB (Fallback to PG)\nchat_read_state & chat_messages_search ($text)")]
+    RedisCache[("CacheService (L1 + Redis/Upstash)\nHot Channel & Presence Lookups")]
+    Tenor["Google Tenor v2 -> Giphy Fallback\nCustom Stickers"]
+  end
 
-  A->>Socket: Emit sendMessage (channelId, content, fileUrl)
-  Socket->>DB: Persist ChatMessage
-  Socket-->>A: Deliver message event
-  Socket-->>B: Deliver message event
+  subgraph RtcPlane["LiveKit WebRTC SFU & Multi-Call Engine"]
+    CallAPI["POST /api/circle/calls/start\nGET /api/circle/calls/:id/token (fallback /chat/livekit/token)"]
+    Profiles["Adaptive Video Profiles\nAuto -> High HD (1080p) -> Balanced (720p)\n-> Low Bandwidth (216p) -> Audio Only"]
+    MultiCall["Multi-Call Hold & Cross-Device Transfer\nPOST /api/circle/calls/:id/transfer\nScreenShare Spotlight + Filmstrip + 1-on-1 PiP"]
+    P2PFallback["useWebRTCCall (Legacy Web P2P)\nGoogle STUN + OpenRelay TURN"]
+  end
 
-  Note over A,LK: Audio / Video Call Signaling
-  A->>HTTP: GET /api/chat/livekit/token?room=...
-  HTTP->>LK: Mint signed LiveKit participant token
-  HTTP-->>A: Return LiveKit JWT + room URL
-  A->>Socket: Emit call:offer / signal to Channel
-  Socket-->>B: IncomingCallModal / notification
-  B->>HTTP: GET /api/chat/livekit/token?room=...
-  HTTP-->>B: Return LiveKit JWT
-  A->>LK: Join WebRTC media room
-  B->>LK: Join WebRTC media room
+  WebChat <--> WSAuth
+  MobChat <--> WSAuth
+  WSAuth --> Events
+  Events --> PGChat
+  Events --> MongoRead
+  Events --> RedisCache
+  WebChat --> Tenor
+  MobChat --> Tenor
+
+  WebChat --> CallAPI
+  MobChat --> CallAPI
+  CallAPI --> Profiles --> MultiCall
+  WebChat -.-> P2PFallback

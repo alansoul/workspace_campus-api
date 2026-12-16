@@ -1,42 +1,38 @@
 sequenceDiagram
   autonumber
-  actor User as Student / Admin
-  participant Client as Web (Next.js) / Flutter (Mobile & Desktop)
-  participant Proxy as Next.js Proxy (Web Only)
+  actor User as User (Student / Client / Freelancer / Admin)
+  participant Client as campus-web / campus_mobile
+  participant Proxy as Next.js Edge Proxy (Web)
   participant Auth as AuthController & AuthService
+  participant Mail as MailService & OtpService
   participant DB as Neon Postgres (iam)
-  participant Cache as Upstash Redis & Resend
 
-  User->>Client: Enter institutional or personal email
+  User->>Client: Enter institutional or personal Gmail
   Client->>Auth: GET /api/auth/resolve-domain?email=...
   Auth->>DB: Query UniversityDomain
-  DB-->>Auth: Domain verification & university status
-  Auth-->>Client: Account type & login options
+  Auth-->>Client: Account type (INSTITUTIONAL or INDIVIDUAL)
 
-  alt OTP Registration / Verification
+  alt Email OTP (Turnstile on Web / SHA-256 PoW on Mobile)
     Client->>Auth: POST /api/auth/request-otp
-    Auth->>Cache: Store OTP + send via Resend
-    User->>Client: Submit OTP & credentials
+    Auth->>Mail: Store OTP (Redis/Upstash/Memory) & dispatch via Brevo/Webhook/Resend/SMTP
+    User->>Client: Submit OTP (+ optional password)
     Client->>Auth: POST /api/auth/verify-and-register
-    Auth->>DB: Create User + PasswordCredential + Session
-  else Email & Password Login
-    Client->>Auth: POST /api/auth/login
-    Auth->>DB: Verify Argon2 password & create Session
+  else Google OAuth 2.0
+    Client->>Auth: GET /api/auth/google (?redirect_uri=...)
+    Auth-->>Client: Bridge code (Web) or deep link / loopback token (Flutter)
+  else Email & Password
+    Client->>Auth: POST /api/auth/login (Argon2id verify)
   end
 
-  Auth-->>Client: Return accessToken + refreshToken + User profile
-  Client->>Client: Store tokens (HTTP cookie on Web / SecureStorage on Flutter)
+  Auth->>DB: Create Session (SHA-256 refreshTokenHash, 7d)
+  Auth-->>Client: accessToken + refreshToken (HttpOnly cookies on Web / SecureStorage on Flutter)
 
-  Note over Client,Proxy: Authenticated Workspace Requests
-  Client->>Proxy: Navigate to /academics or /admin (Web)
-  Proxy->>Proxy: Parse JWT cookie & check universityId / role
-  Client->>Auth: GET /api/auth/me (or PATCH /api/auth/me)
-  Auth->>DB: Load/Update User profile
-  Auth-->>Client: 200 OK { user }
+  Client->>Proxy: Protected navigation (/academics, /admin, /dashboard)
+  Client->>Auth: Authenticated /api/* request
+  Auth->>DB: JwtAuthGuard checks User.status, University.status, Session !isRevoked
 
   alt Access Token Expired (401)
-    Client->>Auth: POST /api/auth/refresh (x-refresh-token)
-    Auth->>DB: Validate Session & rotate tokens
-    Auth-->>Client: New accessToken
-    Client->>Auth: Retry original request transparently
+    Client->>Auth: POST /api/auth/refresh (x-refresh-token or cookie)
+    Auth->>Auth: 15s refreshGraceCache + reuse revocation guard
+    Auth-->>Client: Rotated tokens -> transparent retry
   end
