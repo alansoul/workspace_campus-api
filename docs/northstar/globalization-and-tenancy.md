@@ -13,7 +13,7 @@ flowchart TD
   Email["User Enters Institutional Email<br/>(e.g. student@ox.ac.uk, alice@mit.edu, user@iiitnr.edu.in)"] --> Resolve["GET /api/auth/resolve-domain"]
   Resolve --> Match{"Verified Domain Match?"}
   Match -->|Yes| Institutional["Tenant Provisioned:<br/>Assign universityId + Enable Academics Hub"]
-  Match -->|No (Personal Gmail / Unknown Domain)| Choice{"Account Path"}
+  Match -->|"No (Personal Gmail / Unknown Domain)"| Choice{"Account Path"}
   Choice -->|Individual Learner| Personal["INDIVIDUAL Tier:<br/>Chat, Freelance Discovery, Copilot<br/>Prompted to Link Campus Email for Academics"]
   Choice -->|Institution Admin| Claim["POST /api/universities/request-otp -> /claim<br/>Verify Institutional Domain Authority"]
   Claim --> Institutional
