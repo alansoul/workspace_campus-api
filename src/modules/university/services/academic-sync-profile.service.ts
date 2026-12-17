@@ -19,6 +19,8 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { PrismaService } from '../../../prisma.service.js';
 import { CloudStorageService } from '../../../common/storage/cloud-storage.service.js';
+import { CacheService } from '../../../common/cache/cache.service.js';
+import { UniversityNoticeSearchStore } from '../stores/university-notice-search.store.js';
 import {
   callHuggingFaceVisionOrText,
   markGeminiModelResult,
@@ -305,7 +307,30 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly cloudStorage?: CloudStorageService,
+    @Optional() private readonly cache?: CacheService,
+    @Optional() private readonly noticeSearch?: UniversityNoticeSearchStore,
   ) {}
+
+  /** Invalidates university academic feeds and admin overview counters cleanly. */
+  private async bumpUnivCache(universityId?: string | null): Promise<void> {
+    if (!this.cache || !universityId) return;
+    await Promise.all([
+      this.cache.bumpVersion?.(`univ:ver:${universityId}`, 7 * 24 * 3600) ?? Promise.resolve(),
+      this.cache.del?.(`univ:admin:overview:${universityId}`) ?? Promise.resolve(),
+    ]);
+  }
+
+  /** Invalidates student profile + IAM auth user/profile caches when avatar/banner/academic profile changes. */
+  private async invalidateStudentAndAuthCache(userId: string): Promise<void> {
+    if (!this.cache || !userId) return;
+    await Promise.all([
+      this.cache.bumpVersion?.(`acad:profile:ver:${userId}`, 7 * 24 * 3600) ?? Promise.resolve(),
+      this.cache.bumpVersion?.(`acad:user:ver:${userId}`, 7 * 24 * 3600) ?? Promise.resolve(),
+      this.cache.bumpVersion?.(`auth:profile:ver:${userId}`, 7 * 24 * 3600) ?? Promise.resolve(),
+      this.cache.del?.(`auth:user:${userId}`) ?? Promise.resolve(),
+      this.cache.del?.(`auth:optuser:${userId}`) ?? Promise.resolve(),
+    ]);
+  }
 
   /**
    * Schedules the post-boot and recurring 30-minute academic sync timers outside test runs.
@@ -395,11 +420,20 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     if (now - prev < 15 * 60 * 1000) return;
 
     this.lastUserSyncAt.set(userId, now);
-    void this.syncSingleUserIntegrations(userId, universityId).catch((err) => {
-      this.logger.warn(
-        `Background user auto-sync skipped for ${userId}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    });
+    void (async () => {
+      try {
+        if (typeof this.cache?.get === 'function') {
+          const remoteRecent = await this.cache.get<number>(`sync:bg:${userId}`);
+          if (remoteRecent) return;
+          await this.cache.set?.(`sync:bg:${userId}`, now, 900);
+        }
+        await this.syncSingleUserIntegrations(userId, universityId);
+      } catch (err) {
+        this.logger.warn(
+          `Background user auto-sync skipped for ${userId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    })();
   }
 
   /**
@@ -474,6 +508,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
 
     // Step 4: Record sync time so triggerBackgroundSyncForUser skips redundant runs.
     this.lastUserSyncAt.set(userId, Date.now());
+    await this.cache?.set?.(`sync:bg:${userId}`, Date.now(), 900);
     return { gmailSynced, driveSynced };
   }
 
@@ -873,6 +908,8 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
         createdOrUpdated.push(created);
       }
     }
+
+    await this.bumpUnivCache(universityId);
 
     return {
       success: true,
@@ -1533,6 +1570,8 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       });
     }
 
+    await this.bumpUnivCache(input.universityId);
+
     return {
       success: true,
       email: input.connectedEmail || null,
@@ -1857,6 +1896,8 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       }
     }
 
+    await this.bumpUnivCache(universityId);
+
     return {
       success: true,
       groupsProcessed: chosenGroups.map((g) => g.name),
@@ -1886,7 +1927,8 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     const semNum = Number(semester) || 1;
     const cleanBranch = (branch || 'CSE').trim().toUpperCase();
 
-    // Step 1: Fetch existing subject catalog entries for this branch and semester.
+    const loadSubjects = async () => {
+      // Step 1: Fetch existing subject catalog entries for this branch and semester.
     let catalog: any[] = await (this.prisma as any).subjectCatalog.findMany({
       where: { universityId, branch: cleanBranch, semester: semNum },
       orderBy: [{ code: 'asc' }, { name: 'asc' }],
@@ -2016,6 +2058,23 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
         nextExam: matchedExam ? `${matchedExam.title} (${matchedExam.dateStr})` : null,
       };
     });
+    };
+
+    if (
+      typeof this.cache?.getVersion === 'function' &&
+      typeof this.cache?.getOrSet === 'function'
+    ) {
+      const [univVer, userVer] = await Promise.all([
+        this.cache.getVersion(`univ:ver:${universityId}`),
+        this.cache.getVersion(`acad:user:ver:${userId}`),
+      ]);
+      return this.cache.getOrSet(
+        `acad:subjects:${universityId}:${userId}:${cleanBranch}:${semNum}:u${univVer}:s${userVer}`,
+        30,
+        loadSubjects,
+      );
+    }
+    return loadSubjects();
   }
 
   /**
@@ -2061,6 +2120,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
         syllabusTotal: dto.syllabusTotal ?? 4,
         syllabusDone: dto.syllabusDone ?? 0,
       },
+    }).then(async (saved: any) => {
+      await this.bumpUnivCache(universityId);
+      return saved;
     });
   }
 
@@ -2074,7 +2136,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     if (!existing) {
       throw new NotFoundException('Subject not found.');
     }
-    return (this.prisma as any).subjectCatalog.update({
+    const updated = await (this.prisma as any).subjectCatalog.update({
       where: { id },
       data: {
         ...(dto.name !== undefined && { name: dto.name.trim() }),
@@ -2086,6 +2148,8 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
         ...(dto.syllabusDone !== undefined && { syllabusDone: dto.syllabusDone }),
       },
     });
+    await this.bumpUnivCache(universityId);
+    return updated;
   }
 
   /**
@@ -2096,6 +2160,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       where: { id, universityId },
     });
     if (!deleted.count) throw new NotFoundException('Subject not found.');
+    await this.bumpUnivCache(universityId);
     return { deleted: true, id };
   }
 
@@ -2111,27 +2176,35 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     filters?: { status?: string; category?: string; search?: string },
   ) {
     if (!universityId) return [];
-    const where: any = { universityId };
-    if (filters?.status && filters.status !== 'All') {
-      where.status = filters.status;
-    }
-    if (filters?.category && filters.category !== 'All') {
-      where.category = filters.category;
-    }
-    if (filters?.search?.trim()) {
-      const q = filters.search.trim();
-      where.OR = [
-        { title: { contains: q, mode: 'insensitive' } },
-        { location: { contains: q, mode: 'insensitive' } },
-        { description: { contains: q, mode: 'insensitive' } },
-        { reporterName: { contains: q, mode: 'insensitive' } },
-      ];
-    }
+    const loadLostFound = () => {
+      const where: any = { universityId };
+      if (filters?.status && filters.status !== 'All') {
+        where.status = filters.status;
+      }
+      if (filters?.category && filters.category !== 'All') {
+        where.category = filters.category;
+      }
+      if (filters?.search?.trim()) {
+        const q = filters.search.trim();
+        where.OR = [
+          { title: { contains: q, mode: 'insensitive' } },
+          { location: { contains: q, mode: 'insensitive' } },
+          { description: { contains: q, mode: 'insensitive' } },
+          { reporterName: { contains: q, mode: 'insensitive' } },
+        ];
+      }
 
-    return this.prisma.lostFoundItem.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-    });
+      return this.prisma.lostFoundItem.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+      });
+    };
+
+    if (typeof this.cache?.getOrSetVersioned === 'function') {
+      const subKey = `univ:lostfound:${universityId}:${filters?.status || 'All'}:${filters?.category || 'All'}:${filters?.search?.trim() || ''}`;
+      return this.cache.getOrSetVersioned(`univ:ver:${universityId}`, subKey, 45, loadLostFound);
+    }
+    return loadLostFound();
   }
 
   /**
@@ -2158,7 +2231,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
         subBucket: 'lost-found',
         filePrefix: `lostfound-${reporterId.slice(0, 8)}`,
       })) ?? sanitizedPhoto ?? null;
-    return (this.prisma as any).lostFoundItem.create({
+    const created = await (this.prisma as any).lostFoundItem.create({
       data: {
         universityId,
         title: dto.title.trim(),
@@ -2174,6 +2247,8 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
         reporterDetails: dto.reporterDetails?.trim() || null,
       },
     });
+    await this.bumpUnivCache(universityId);
+    return created;
   }
 
   /**
@@ -2192,7 +2267,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       throw new NotFoundException('Lost & Found item not found in your university workspace.');
     }
     // Why: Stamp resolvedAt and claimant when marked Claimed, or clear resolvedAt if reopened.
-    return (this.prisma as any).lostFoundItem.update({
+    const updated = await (this.prisma as any).lostFoundItem.update({
       where: { id },
       data: {
         status,
@@ -2204,6 +2279,8 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
           : { resolvedAt: null }),
       },
     });
+    await this.bumpUnivCache(universityId);
+    return updated;
   }
 
   // ==========================================================
@@ -2323,75 +2400,87 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
    * and transitioning past-due approvals to `EXPIRED`.
    */
   async getMyStudentProfile(userId: string, universityId?: string | null) {
-    // Step 1: Load core account metadata to seed defaults and attach account summary fields.
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        fullName: true,
-        email: true,
-        avatarUrl: true,
-        role: true,
-        isEmailVerified: true,
-        universityId: true,
-        university: { select: { id: true, name: true, shortCode: true } },
-      },
-    });
-    if (!user) throw new NotFoundException('User not found.');
-
-    // Step 2: Fetch the StudentProfile row, or create a seeded baseline profile if none exists yet.
-    let profile = await (this.prisma as any).studentProfile.findUnique({
-      where: { userId },
-    });
-
-    if (!profile) {
-      profile = await (this.prisma as any).studentProfile.create({
-        data: {
-          userId,
-          universityId: universityId || user.universityId || null,
-          fullName: user.fullName || '',
-          avatarUrl: user.avatarUrl || null,
-          universityName: user.university?.name || null,
-          branch: 'CSE',
-          semester: 1,
-          languages: ['English'],
-          skills: [],
-          skillsJson: {
-            programming: [],
-            frameworks: [],
-            tools: [],
-            softSkills: [],
-          },
-          portfolioJson: [],
-          experienceJson: [],
-          achievementsJson: [],
-          socialLinksJson: {},
-          jobPreferencesJson: {},
-          completenessScore: 20,
+    const loadProfile = async () => {
+      // Step 1: Load core account metadata to seed defaults and attach account summary fields.
+      const user = await this.prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true,
+          fullName: true,
+          email: true,
+          avatarUrl: true,
+          role: true,
+          isEmailVerified: true,
+          universityId: true,
+          university: { select: { id: true, name: true, shortCode: true } },
         },
       });
-    } else if (
-      profile.verificationStatus === 'APPROVED' &&
-      profile.verificationExpiresAt &&
-      new Date(profile.verificationExpiresAt).getTime() < Date.now()
-    ) {
-      // Why: Automatically expire student verification badges once their academic validity window lapses.
-      profile = await (this.prisma as any).studentProfile.update({
-        where: { userId },
-        data: { verificationStatus: 'EXPIRED' },
-      });
-    }
+      if (!user) throw new NotFoundException('User not found.');
 
-    return {
-      ...profile,
-      account: {
-        id: user.id,
-        email: user.email,
-        role: user.role,
-        isEmailVerified: user.isEmailVerified,
-        universityShortCode: user.university?.shortCode || null,
-      },
+      // Step 2: Fetch the StudentProfile row, or create a seeded baseline profile if none exists yet.
+      let profile = await (this.prisma as any).studentProfile.findUnique({
+        where: { userId },
+      });
+
+      if (!profile) {
+        profile = await (this.prisma as any).studentProfile.create({
+          data: {
+            userId,
+            universityId: universityId || user.universityId || null,
+            fullName: user.fullName || '',
+            avatarUrl: user.avatarUrl || null,
+            universityName: user.university?.name || null,
+            branch: 'CSE',
+            semester: 1,
+            languages: ['English'],
+            skills: [],
+            skillsJson: {
+              programming: [],
+              frameworks: [],
+              tools: [],
+              softSkills: [],
+            },
+            portfolioJson: [],
+            experienceJson: [],
+            achievementsJson: [],
+            socialLinksJson: {},
+            jobPreferencesJson: {},
+            completenessScore: 20,
+          },
+        });
+      } else if (
+        profile.verificationStatus === 'APPROVED' &&
+        profile.verificationExpiresAt &&
+        new Date(profile.verificationExpiresAt).getTime() < Date.now()
+      ) {
+        // Why: Automatically expire student verification badges once their academic validity window lapses.
+        profile = await (this.prisma as any).studentProfile.update({
+          where: { userId },
+          data: { verificationStatus: 'EXPIRED' },
+        });
+      }
+
+      return {
+        ...profile,
+        account: {
+          id: user.id,
+          email: user.email,
+          role: user.role,
+          isEmailVerified: user.isEmailVerified,
+          universityShortCode: user.university?.shortCode || null,
+        },
+      };
     };
+
+    if (typeof this.cache?.getOrSetVersioned === 'function') {
+      return this.cache.getOrSetVersioned(
+        `acad:profile:ver:${userId}`,
+        `acad:me:${userId}`,
+        30,
+        loadProfile,
+      );
+    }
+    return loadProfile();
   }
 
   /**
@@ -2618,6 +2707,8 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
         },
       });
     }
+
+    await this.invalidateStudentAndAuthCache(userId);
 
     return {
       ...updated,
@@ -2853,6 +2944,7 @@ Return ONLY raw JSON (no markdown):
       },
     });
 
+    await this.invalidateStudentAndAuthCache(userId);
     return updated;
   }
 
@@ -2866,6 +2958,7 @@ Return ONLY raw JSON (no markdown):
     viewerUniversityId?: string | null,
     viewerRole?: string | null,
   ) {
+    const loadPublic = async () => {
     // Step 1: Load target profile along with minimal university membership fields.
     const profile = await (this.prisma as any).studentProfile.findUnique({
       where: { userId: targetUserId },
@@ -2961,5 +3054,20 @@ Return ONLY raw JSON (no markdown):
       completenessScore: profile.completenessScore,
       profileVisibility: profile.profileVisibility,
     };
+    };
+
+    if (typeof this.cache?.getOrSetVersioned === 'function') {
+      const scope =
+        targetUserId === viewerUserId
+          ? 'owner'
+          : `${viewerRole || 'user'}:${viewerUniversityId || 'none'}`;
+      return this.cache.getOrSetVersioned(
+        `acad:profile:ver:${targetUserId}`,
+        `acad:pub:${targetUserId}:${scope}`,
+        45,
+        loadPublic,
+      );
+    }
+    return loadPublic();
   }
 }

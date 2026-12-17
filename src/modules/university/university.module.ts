@@ -10,6 +10,7 @@ import { AdminController } from './controllers/admin.controller.js';
 import { UniversityService } from './services/university.service.js';
 import { CampusEmailSyncService } from './services/campus-email-sync.service.js';
 import { AcademicSyncProfileService } from './services/academic-sync-profile.service.js';
+import { UniversityNoticeSearchStore } from './stores/university-notice-search.store.js';
 import { PrismaService } from '../../prisma.service.js';
 import { PasswordService } from '../iam/services/password.service.js';
 import { OtpService } from '../iam/services/otp.service.js';
@@ -30,6 +31,7 @@ import { CloudStorageService } from '../../common/storage/cloud-storage.service.
   controllers: [UniversityController, AdminController],
   // Services, database client, storage helper, and IAM guards registered for DI
   providers: [
+    UniversityNoticeSearchStore,
     UniversityService,
     CampusEmailSyncService,
     AcademicSyncProfileService,
@@ -42,6 +44,11 @@ import { CloudStorageService } from '../../common/storage/cloud-storage.service.
     RolesGuard,
   ],
   // Expose university and sync services to other feature modules
-  exports: [UniversityService, CampusEmailSyncService, AcademicSyncProfileService],
+  exports: [
+    UniversityService,
+    CampusEmailSyncService,
+    AcademicSyncProfileService,
+    UniversityNoticeSearchStore,
+  ],
 })
 export class UniversityModule {}

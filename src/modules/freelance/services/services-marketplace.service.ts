@@ -13,6 +13,8 @@ import {
 import { ContractStatus, ContractType, MilestoneStatus } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service.js';
 import { ChatService } from '../../chat/chat.service.js';
+import { CacheService } from '../../../common/cache/cache.service.js';
+import { FreelanceNotificationStore } from '../stores/freelance-notification.store.js';
 
 /**
  * Recursively clones a value while converting `bigint` fields (such as minor-unit prices) to numbers for JSON responses.
@@ -45,6 +47,8 @@ export class ServicesMarketplaceService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly chatService?: ChatService,
+    @Optional() private readonly cache?: CacheService,
+    @Optional() private readonly notificationStore?: FreelanceNotificationStore,
   ) {}
 
   /**
@@ -58,9 +62,13 @@ export class ServicesMarketplaceService {
     linkHref?: string,
   ) {
     try {
-      await (this.prisma as any).freelanceNotification?.create?.({
+      const created = await (this.prisma as any).freelanceNotification?.create?.({
         data: { userId, kind, title, body, linkHref: linkHref || '/freelance' },
       });
+      if (created?.id) {
+        this.notificationStore?.upsertNotification?.(created);
+        await this.cache?.bumpVersion?.(`fl:notif:ver:${userId}`);
+      }
     } catch {
       // Non-fatal notification write
     }
@@ -166,90 +174,110 @@ export class ServicesMarketplaceService {
     sellerId?: string;
     viewerUniversityId?: string | null;
   }) {
-    // Step 1: Build Prisma filter criteria (restrict to ACTIVE listings unless inspecting a specific seller's catalog).
-    const where: Record<string, any> = {};
-    if (params.sellerId) {
-      where.sellerId = params.sellerId;
-    } else {
-      where.status = 'ACTIVE';
-    }
-    if (params.category && params.category !== 'All') {
-      where.category = { equals: params.category, mode: 'insensitive' };
-    }
-    if (params.scope === 'CAMPUS_ONLY' && params.viewerUniversityId) {
-      where.universityId = params.viewerUniversityId;
-    }
-    if (params.search?.trim()) {
-      const q = params.search.trim();
-      where.OR = [
-        { title: { contains: q, mode: 'insensitive' } },
-        { description: { contains: q, mode: 'insensitive' } },
-        { skills: { has: q } },
-      ];
-    }
+    const computeServices = async () => {
+      // Step 1: Build Prisma filter criteria (restrict to ACTIVE listings unless inspecting a specific seller's catalog).
+      const where: Record<string, any> = {};
+      if (params.sellerId) {
+        where.sellerId = params.sellerId;
+      } else {
+        where.status = 'ACTIVE';
+      }
+      if (params.category && params.category !== 'All') {
+        where.category = { equals: params.category, mode: 'insensitive' };
+      }
+      if (params.scope === 'CAMPUS_ONLY' && params.viewerUniversityId) {
+        where.universityId = params.viewerUniversityId;
+      }
+      if (params.search?.trim()) {
+        const q = params.search.trim();
+        where.OR = [
+          { title: { contains: q, mode: 'insensitive' } },
+          { description: { contains: q, mode: 'insensitive' } },
+          { skills: { has: q } },
+        ];
+      }
 
-    // Step 2: Query matching listings along with ordered packages, add-ons, and intake requirements.
-    const items = await (this.prisma as any).serviceListing.findMany({
-      where,
-      include: {
-        packages: { orderBy: { priceMinor: 'asc' } },
-        addons: true,
-        requirements: { orderBy: { sortOrder: 'asc' } },
-      },
-      orderBy: [{ orderCount: 'desc' }, { createdAt: 'desc' }],
-      take: 60,
-    });
+      // Step 2: Query matching listings along with ordered packages, add-ons, and intake requirements.
+      const items = await (this.prisma as any).serviceListing.findMany({
+        where,
+        include: {
+          packages: { orderBy: { priceMinor: 'asc' } },
+          addons: true,
+          requirements: { orderBy: { sortOrder: 'asc' } },
+        },
+        orderBy: [{ orderCount: 'desc' }, { createdAt: 'desc' }],
+        take: 60,
+      });
 
-    // Step 3: Batch-hydrate seller profiles and rating stats, then return JSON-safe objects.
-    const [sellerMap, ratingsMap] = await Promise.all([
-      this.hydrateUsersMap(items.map((i: any) => String(i.sellerId))),
-      this.hydrateRatingsMap(items.map((i: any) => ({ id: String(i.id), sellerId: String(i.sellerId) }))),
-    ]);
+      // Step 3: Batch-hydrate seller profiles and rating stats, then return JSON-safe objects.
+      const [sellerMap, ratingsMap] = await Promise.all([
+        this.hydrateUsersMap(items.map((i: any) => String(i.sellerId))),
+        this.hydrateRatingsMap(items.map((i: any) => ({ id: String(i.id), sellerId: String(i.sellerId) }))),
+      ]);
 
-    return toJsonSafe(
-      items.map((item: any) => {
-        const ratingStats = ratingsMap.get(String(item.id)) ?? { ratingAvg: 0, reviewCount: 0 };
-        return {
-          ...item,
-          ratingAvg: ratingStats.ratingAvg,
-          reviewCount: ratingStats.reviewCount,
-          seller: sellerMap.get(item.sellerId) ?? {
-            id: item.sellerId,
-            fullName: 'Northstar Specialist',
-            username: 'specialist',
-            avatarUrl: null,
-          },
-        };
-      }),
-    );
+      return toJsonSafe(
+        items.map((item: any) => {
+          const ratingStats = ratingsMap.get(String(item.id)) ?? { ratingAvg: 0, reviewCount: 0 };
+          return {
+            ...item,
+            ratingAvg: ratingStats.ratingAvg,
+            reviewCount: ratingStats.reviewCount,
+            seller: sellerMap.get(item.sellerId) ?? {
+              id: item.sellerId,
+              fullName: 'Northstar Specialist',
+              username: 'specialist',
+              avatarUrl: null,
+            },
+          };
+        }),
+      );
+    };
+
+    if (typeof this.cache?.getOrSetVersioned === 'function') {
+      const subKey = `svc:list:${params.search?.trim() || ''}:${params.category || 'All'}:${params.scope || ''}:${params.sellerId || ''}:${params.viewerUniversityId || ''}`;
+      return this.cache.getOrSetVersioned('svc:ver:global', subKey, 45, computeServices);
+    }
+    return computeServices();
   }
 
   /**
    * Fetches full details for a single service listing (packages, add-ons, requirements, seller profile, and ratings).
    */
   async getServiceDetail(serviceId: string) {
-    // Step 1: Load the service listing and its nested pricing tiers/requirements.
-    const item = await (this.prisma as any).serviceListing.findUnique({
-      where: { id: serviceId },
-      include: {
-        packages: { orderBy: { priceMinor: 'asc' } },
-        addons: true,
-        requirements: { orderBy: { sortOrder: 'asc' } },
-      },
-    });
-    if (!item) throw new NotFoundException('Service listing not found.');
-    // Step 2: Hydrate the seller profile and rating aggregates in parallel.
-    const [sellerMap, ratingsMap] = await Promise.all([
-      this.hydrateUsersMap([item.sellerId]),
-      this.hydrateRatingsMap([{ id: String(item.id), sellerId: String(item.sellerId) }]),
-    ]);
-    const ratingStats = ratingsMap.get(String(item.id)) ?? { ratingAvg: 0, reviewCount: 0 };
-    return toJsonSafe({
-      ...item,
-      ratingAvg: ratingStats.ratingAvg,
-      reviewCount: ratingStats.reviewCount,
-      seller: sellerMap.get(item.sellerId) ?? null,
-    });
+    const loadDetail = async () => {
+      // Step 1: Load the service listing and its nested pricing tiers/requirements.
+      const item = await (this.prisma as any).serviceListing.findUnique({
+        where: { id: serviceId },
+        include: {
+          packages: { orderBy: { priceMinor: 'asc' } },
+          addons: true,
+          requirements: { orderBy: { sortOrder: 'asc' } },
+        },
+      });
+      if (!item) throw new NotFoundException('Service listing not found.');
+      // Step 2: Hydrate the seller profile and rating aggregates in parallel.
+      const [sellerMap, ratingsMap] = await Promise.all([
+        this.hydrateUsersMap([item.sellerId]),
+        this.hydrateRatingsMap([{ id: String(item.id), sellerId: String(item.sellerId) }]),
+      ]);
+      const ratingStats = ratingsMap.get(String(item.id)) ?? { ratingAvg: 0, reviewCount: 0 };
+      return toJsonSafe({
+        ...item,
+        ratingAvg: ratingStats.ratingAvg,
+        reviewCount: ratingStats.reviewCount,
+        seller: sellerMap.get(item.sellerId) ?? null,
+      });
+    };
+
+    if (typeof this.cache?.getOrSetVersioned === 'function') {
+      return this.cache.getOrSetVersioned(
+        'svc:ver:global',
+        `svc:detail:${serviceId}`,
+        45,
+        loadDetail,
+      );
+    }
+    return loadDetail();
   }
 
   /**
@@ -378,6 +406,9 @@ export class ServicesMarketplaceService {
       include: { packages: true, addons: true, requirements: true },
     });
 
+    await this.cache?.bumpVersion?.('svc:ver:global');
+    this.cache?.invalidatePrefix?.('admin:overview:');
+
     return toJsonSafe(created);
   }
 
@@ -402,6 +433,7 @@ export class ServicesMarketplaceService {
       where: { id: serviceId },
       data: { status },
     });
+    await this.cache?.bumpVersion?.('svc:ver:global');
     return toJsonSafe(updated);
   }
 

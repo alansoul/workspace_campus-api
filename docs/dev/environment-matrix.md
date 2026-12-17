@@ -50,7 +50,7 @@ Authoritative audit of environment variables consumed across `campus-api/src/` a
 | Variable | Classification | Purpose |
 | :--- | :--- | :--- |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL` | OAuth Secret | Sign-in with Google SSO; production callback: `https://workspace-campus-api-s0d3.onrender.com/api/auth/google/callback` |
-| `GOOGLE_GMAIL_CLIENT_ID`, `GOOGLE_GMAIL_CLIENT_SECRET`, `GOOGLE_GMAIL_REDIRECT_URI`, `GOOGLE_REDIRECT_URI` | OAuth Secret | User-consented academic Gmail sync; production callback: `https://workspace-campus-api-s0d3.onrender.com/api/university/auth/google-gmail/callback`; `GOOGLE_REDIRECT_URI` is a legacy override if set |
+| `GOOGLE_GMAIL_CLIENT_ID`, `GOOGLE_GMAIL_CLIENT_SECRET`, `GOOGLE_GMAIL_REDIRECT_URI`, `GOOGLE_REDIRECT_URI` | OAuth Secret | User-consented academic Gmail sync; production callback: `https://workspace-campus-api-s0d3.onrender.com/api/universities/auth/google-gmail/callback`; `GOOGLE_REDIRECT_URI` is a legacy override if set |
 | `GOOGLE_DRIVE_CLIENT_ID`, `GOOGLE_DRIVE_CLIENT_SECRET`, `GOOGLE_DRIVE_REDIRECT_URI` | OAuth Secret | Google Drive sync; production callback: `https://workspace-campus-api-s0d3.onrender.com/api/university/auth/google-drive/callback` |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_REDIRECT_URI` | OAuth Secret | GitHub MCP connection; production callback: `https://workspace-campus-api-s0d3.onrender.com/api/mcp/github/callback` |
 | `GMAIL_WEBHOOK_URL`, `GMAIL_WEBHOOK_SECRET` | Integration Secret | Optional outbound HTTPS mail webhook bridge; only change its URL if that external bridge endpoint changes |

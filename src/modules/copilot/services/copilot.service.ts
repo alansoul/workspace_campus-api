@@ -6,8 +6,9 @@
  *   tracks per-user daily shared-key quota in memory, uses `ai-time-gateway.util` for live
  *   date/web/model helpers, and cascades across OpenAI, Hugging Face, Gemini, and Groq.
  */
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service.js';
+import { CacheService } from '../../../common/cache/cache.service.js';
 import {
   areAllGeminiDefaultsCooling,
   callGroqChatCompletion,
@@ -164,8 +165,11 @@ export class CopilotService {
   /** In-memory daily request count map keyed by `userId`. */
   private readonly quotaCache = new Map<string, DailyQuotaTracker>();
 
-  /** Injects PrismaService for reading verified student and campus records. */
-  constructor(private readonly prisma: PrismaService) {}
+  /** Injects PrismaService for reading verified student and campus records and optional CacheService for shared quota/suggestion caching. */
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly cache?: CacheService,
+  ) {}
 
   /**
    * Returns the static list of supported Copilot models and routing presets.
@@ -183,7 +187,12 @@ export class CopilotService {
     userId: string,
     opts?: { focus?: string; seed?: string; mode?: string },
   ): Promise<{ suggestions: CopilotSuggestionItem[]; generatedAt: string; source: string }> {
-    // Step 1: Load the authenticated student's profile and institution to tailor prompts.
+    const computeSuggestions = async (): Promise<{
+      suggestions: CopilotSuggestionItem[];
+      generatedAt: string;
+      source: string;
+    }> => {
+      // Step 1: Load the authenticated student's profile and institution to tailor prompts.
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -446,6 +455,13 @@ export class CopilotService {
           ? 'ai-synthesized'
           : 'workspace-context',
     };
+    };
+
+    if (typeof this.cache?.getOrSet === 'function') {
+      const suggKey = `copilot:sugg:${userId}:${opts?.focus || 'all'}:${opts?.mode || 'all'}:${opts?.seed || '0'}`;
+      return this.cache.getOrSet(suggKey, 45, computeSuggestions);
+    }
+    return computeSuggestions();
   }
 
   /**
@@ -484,19 +500,47 @@ export class CopilotService {
     const steps: AgentStepResult[] = [];
     const citationDetails: CopilotCitationItem[] = [];
 
-    // 1. Enforce Daily Usage Quota when using shared system key
+    // 1. Enforce Daily Usage Quota when using shared system key (Upstash Redis backed with L1 fallback)
     // Why: Shared server-key queries are capped daily per user, while BYOK or explicit providers are exempt.
+    let quotaUsed = 0;
     if (!userApiKey && provider === 'system') {
       const today = new Date().toISOString().split('T')[0];
-      const tracker = this.quotaCache.get(userId) || { count: 0, resetDate: today };
+      const quotaKey = `copilot:quota:${today}:${userId}`;
+      let exceeded = false;
 
-      // Reset counter automatically once the UTC YYYY-MM-DD date rolls over.
-      if (tracker.resetDate !== today) {
-        tracker.count = 0;
-        tracker.resetDate = today;
+      if (typeof this.cache?.get === 'function' && typeof this.cache?.incr === 'function') {
+        const existingRaw = await this.cache.get<number | string>(quotaKey);
+        const existingCount = Number(existingRaw) || 0;
+        if (existingCount >= this.defaultDailyQuota) {
+          exceeded = true;
+          quotaUsed = existingCount;
+        } else {
+          quotaUsed = await this.cache.incr(quotaKey, 86400);
+          if (quotaUsed > this.defaultDailyQuota) {
+            exceeded = true;
+          }
+        }
+        this.quotaCache.set(userId, { count: quotaUsed, resetDate: today });
+      } else {
+        const tracker = this.quotaCache.get(userId) || { count: 0, resetDate: today };
+
+        // Reset counter automatically once the UTC YYYY-MM-DD date rolls over.
+        if (tracker.resetDate !== today) {
+          tracker.count = 0;
+          tracker.resetDate = today;
+        }
+
+        if (tracker.count >= this.defaultDailyQuota) {
+          exceeded = true;
+          quotaUsed = tracker.count;
+        } else {
+          tracker.count++;
+          this.quotaCache.set(userId, tracker);
+          quotaUsed = tracker.count;
+        }
       }
 
-      if (tracker.count >= this.defaultDailyQuota) {
+      if (exceeded) {
         return {
           content: `⚠️ **Campus Daily Quota Reached (${this.defaultDailyQuota}/${this.defaultDailyQuota} queries used today)**\n\nTo ensure fair access across campus, your daily shared-key allowance is complete.\n\n* **Bring Your Own Key (Free):** Switch to **Google Gemini**, **Groq**, **OpenAI**, or **Hugging Face** in the top Model Engine selector.\n* **Local / Offline Mode:** Select **Ollama Local** to run completely on device.`,
           agentSteps: [
@@ -517,9 +561,6 @@ export class CopilotService {
           quotaRemaining: 0,
         };
       }
-
-      tracker.count++;
-      this.quotaCache.set(userId, tracker);
     }
 
     // 2. Fetch authenticated user and institution
@@ -955,7 +996,10 @@ ${dbContext}
       quotaExceeded: false,
       quotaRemaining: userApiKey
         ? 9999
-        : Math.max(0, this.defaultDailyQuota - (this.quotaCache.get(userId)?.count || 1)),
+        : Math.max(
+            0,
+            this.defaultDailyQuota - (quotaUsed || this.quotaCache.get(userId)?.count || 1),
+          ),
     };
   }
 

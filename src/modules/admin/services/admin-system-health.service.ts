@@ -136,7 +136,10 @@ export class AdminSystemHealthService {
           ),
         },
         sentryConfigured: Boolean(process.env.SENTRY_DSN?.trim()),
-        turnstileConfigured: Boolean(process.env.TURNSTILE_SECRET_KEY?.trim()),
+        turnstileConfigured: Boolean(
+          process.env.TURNSTILE_SECRET_KEY?.trim() ||
+            process.env.TURNSTILE_SECRET?.trim(),
+        ),
       },
       anomalies24h: {
         failedWebhooks24h,

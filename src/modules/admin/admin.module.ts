@@ -15,6 +15,7 @@ import {
 } from './controllers/admin-governance.controller.js';
 import { AdminGovernanceService } from './services/admin-governance.service.js';
 import { AdminSystemHealthService } from './services/admin-system-health.service.js';
+import { AdminAuditArchiveStore } from './stores/admin-audit-archive.store.js';
 
 /**
  * Bundles admin governance, platform moderation, support intake, and system health telemetry into one NestJS module.
@@ -24,12 +25,13 @@ import { AdminSystemHealthService } from './services/admin-system-health.service
   imports: [IamModule, FinanceModule],
   controllers: [AdminGovernanceController, SupportIntakeController],
   providers: [
+    AdminAuditArchiveStore,
     AdminGovernanceService,
     AdminSystemHealthService,
     CloudStorageService,
     PrismaService,
   ],
   // Exported so other modules (e.g., health or governance callers) can inject admin services if needed.
-  exports: [AdminGovernanceService, AdminSystemHealthService],
+  exports: [AdminGovernanceService, AdminSystemHealthService, AdminAuditArchiveStore],
 })
 export class AdminModule {}

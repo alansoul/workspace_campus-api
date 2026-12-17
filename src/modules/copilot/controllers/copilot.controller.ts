@@ -14,6 +14,7 @@ import {
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { CopilotService } from '../services/copilot.service.js';
 import {
   QueryCopilotDto,
@@ -41,6 +42,7 @@ export class CopilotController {
    */
   @Post('chat')
   @UseGuards(JwtAuthGuard)
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   async chat(
     @CurrentUser() user: AuthenticatedUser,

@@ -134,6 +134,94 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * Atomically increments an integer counter key in L1 and L2 Redis with a TTL in seconds.
+   * Always returns at least `1`, failing open to process memory if Redis is unreachable.
+   */
+  async incr(key: string, ttlSeconds: number): Promise<number> {
+    const ttl = Math.max(1, Math.round(ttlSeconds));
+    let remoteVal: number | null = null;
+
+    if (this.tcpRedis) {
+      try {
+        const next = await this.tcpRedis.incr(key);
+        if (next === 1) {
+          await this.tcpRedis.expire(key, ttl).catch(() => undefined);
+        }
+        remoteVal = next;
+      } catch {
+        /* fail open */
+      }
+    } else if (this.upstashRedis) {
+      try {
+        const next = await this.upstashRedis.incr(key);
+        if (next === 1) {
+          await this.upstashRedis.expire(key, ttl).catch(() => undefined);
+        }
+        remoteVal = next;
+      } catch {
+        /* fail open */
+      }
+    }
+
+    if (remoteVal !== null) {
+      this.setL1(key, remoteVal, ttl);
+      return remoteVal;
+    }
+
+    const now = Date.now();
+    const existing = this.l1.get(key);
+    const prevNum =
+      existing && existing.expiresAt > now && typeof existing.value === 'number'
+        ? existing.value
+        : 0;
+    const nextLocal = prevNum + 1;
+    this.setL1(key, nextLocal, ttl);
+    return nextLocal;
+  }
+
+  /**
+   * Reads a monotonic namespace generation counter (default `0`) used to invalidate
+   * parameterized cache keys across L1 and L2 without scanning Redis keyspaces.
+   */
+  async getVersion(nsKey: string): Promise<number> {
+    const raw = await this.get<number | string>(nsKey);
+    if (raw === null || raw === undefined) {
+      // Cache default baseline briefly in L1 so unbumped reads avoid redundant Redis GETs;
+      // bumpVersion() immediately overwrites both L2 and L1 with >= 1.
+      this.setL1(nsKey, 0, 10);
+      return 0;
+    }
+    const parsed = typeof raw === 'number' ? raw : Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
+  }
+
+  /**
+   * Bumps a namespace generation counter so all future reads compute fresh entries
+   * immediately across every L1/L2 consumer.
+   */
+  async bumpVersion(nsKey: string, ttlSeconds = 7 * 24 * 3600): Promise<number> {
+    const ver = await this.incr(nsKey, ttlSeconds);
+    // Keep L1 cache consistent with the bumped version so local readers switch immediately.
+    this.setL1(nsKey, ver, ttlSeconds);
+    return ver;
+  }
+
+  /**
+   * Cache-aside helper keyed by a namespace generation counter (`nsKey`) + `subKey`.
+   * Ensures any mutation calling `bumpVersion(nsKey)` invalidates all parameterized views.
+   */
+  async getOrSetVersioned<T>(
+    nsKey: string,
+    subKey: string,
+    ttlSeconds: number,
+    loader: () => Promise<T>,
+  ): Promise<T> {
+    const ver = await this.getVersion(nsKey);
+    const fullKey = `${subKey}:v${ver}`;
+    return this.getOrSet(fullKey, ttlSeconds, loader);
+  }
+
+  /**
    * Reads a cached value by key from L1 first, then L2 Redis/Upstash, returning null on miss or error.
    */
   async get<T>(key: string): Promise<T | null> {

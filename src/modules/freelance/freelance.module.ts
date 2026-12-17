@@ -22,6 +22,7 @@ import { MarketplaceService } from './services/marketplace.service.js';
 import { ContractsService } from './services/contracts.service.js';
 import { ServicesMarketplaceService } from './services/services-marketplace.service.js';
 import { WorkflowGrowthService } from './services/workflow-growth.service.js';
+import { FreelanceNotificationStore } from './stores/freelance-notification.store.js';
 
 /** Bundles the legacy gig endpoints, unified job/service marketplaces, contracts, profiles, organizations, and growth workflows. */
 @Module({
@@ -36,6 +37,7 @@ import { WorkflowGrowthService } from './services/workflow-growth.service.js';
     WorkflowGrowthController,
   ],
   providers: [
+    FreelanceNotificationStore,
     FreelanceService,
     ProfilesService,
     OrganizationsService,
@@ -47,6 +49,7 @@ import { WorkflowGrowthService } from './services/workflow-growth.service.js';
     PrismaService,
   ],
   exports: [
+    FreelanceNotificationStore,
     FreelanceService,
     ProfilesService,
     OrganizationsService,

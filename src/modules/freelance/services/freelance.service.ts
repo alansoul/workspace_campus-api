@@ -9,8 +9,10 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service.js';
+import { CacheService } from '../../../common/cache/cache.service.js';
 import { CreateGigDto, CreateProposalDto } from '../dto/freelance.dto.js';
 
 /**
@@ -18,31 +20,44 @@ import { CreateGigDto, CreateProposalDto } from '../dto/freelance.dto.js';
  */
 @Injectable()
 export class FreelanceService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly cache?: CacheService,
+  ) {}
 
   /**
    * Lists OPEN and IN_PROGRESS gigs inside a university workspace along with proposals and escrow status.
    */
   async getGigs(universityId: string) {
-    return this.prisma.gig.findMany({
-      where: { universityId, status: { in: ['OPEN', 'IN_PROGRESS'] } },
-      include: {
-        client: { select: { fullName: true } },
-        proposals: {
-          include: { freelancer: { select: { id: true, fullName: true } } },
-          orderBy: { createdAt: 'desc' },
+    const loadGigs = () =>
+      this.prisma.gig.findMany({
+        where: { universityId, status: { in: ['OPEN', 'IN_PROGRESS'] } },
+        include: {
+          client: { select: { fullName: true } },
+          proposals: {
+            include: { freelancer: { select: { id: true, fullName: true } } },
+            orderBy: { createdAt: 'desc' },
+          },
+          escrow: true,
         },
-        escrow: true,
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+        orderBy: { createdAt: 'desc' },
+      });
+    if (typeof this.cache?.getOrSetVersioned === 'function' && universityId) {
+      return this.cache.getOrSetVersioned(
+        `gig:ver:${universityId}`,
+        `gig:list:${universityId}`,
+        30,
+        loadGigs,
+      );
+    }
+    return loadGigs();
   }
 
   /**
    * Publishes a new gig inside the specified university workspace on behalf of a client.
    */
   async createGig(universityId: string, clientId: string, dto: CreateGigDto) {
-    return this.prisma.gig.create({
+    const created = await this.prisma.gig.create({
       data: {
         title: dto.title,
         description: dto.description,
@@ -53,6 +68,11 @@ export class FreelanceService {
       },
       include: { client: { select: { fullName: true } }, proposals: true },
     });
+    await Promise.all([
+      this.cache?.bumpVersion?.(`gig:ver:${universityId}`) ?? Promise.resolve(),
+      this.cache?.del?.(`univ:admin:overview:${universityId}`) ?? Promise.resolve(),
+    ]);
+    return created;
   }
 
   /**
@@ -74,7 +94,7 @@ export class FreelanceService {
     if (gig.clientId === freelancerId) {
       throw new BadRequestException('Cannot submit a proposal to your own gig.');
     }
-    return this.prisma.proposal.create({
+    const created = await this.prisma.proposal.create({
       data: {
         gigId,
         freelancerId,
@@ -84,6 +104,8 @@ export class FreelanceService {
       },
       include: { freelancer: { select: { id: true, fullName: true } } },
     });
+    await this.cache?.bumpVersion?.(`gig:ver:${universityId}`);
+    return created;
   }
 
   /**
@@ -117,7 +139,7 @@ export class FreelanceService {
     }
 
     // Step 2: Atomically transition the gig to IN_PROGRESS and lock the bid amount into a FUNDS_HELD escrow record.
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       await tx.gig.update({
         where: { id: gigId },
         data: { status: 'IN_PROGRESS' },
@@ -135,6 +157,8 @@ export class FreelanceService {
         },
       });
     });
+    await this.cache?.bumpVersion?.(`gig:ver:${universityId}`);
+    return result;
   }
 
   /**
@@ -173,7 +197,7 @@ export class FreelanceService {
       throw new ForbiddenException('Only the client who funded escrow can release payment.');
     }
     // Step 2: Atomically complete the gig and transition the escrow transaction to RELEASED.
-    return this.prisma.$transaction(async (tx) => {
+    const released = await this.prisma.$transaction(async (tx) => {
       await tx.gig.update({
         where: { id: escrow.gigId },
         data: { status: 'COMPLETED' },
@@ -186,5 +210,7 @@ export class FreelanceService {
         },
       });
     });
+    await this.cache?.bumpVersion?.(`gig:ver:${universityId}`);
+    return released;
   }
 }

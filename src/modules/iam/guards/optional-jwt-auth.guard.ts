@@ -3,10 +3,11 @@
  * @description Authentication guard for public endpoints that behave differently when a logged-in user is present.
  * @architecture Exported by `IamModule`; verifies optional cookie/Bearer JWTs against `PrismaService` without rejecting guests.
  */
-import { CanActivate, ExecutionContext, Injectable } from '@nestjs/common';
+import { CanActivate, ExecutionContext, Injectable, Optional } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { Request } from 'express';
 import { PrismaService } from '../../../prisma.service.js';
+import { CacheService } from '../../../common/cache/cache.service.js';
 import type { AuthenticatedUser } from './jwt-auth.guard.js';
 
 /**
@@ -15,10 +16,11 @@ import type { AuthenticatedUser } from './jwt-auth.guard.js';
  */
 @Injectable()
 export class OptionalJwtAuthGuard implements CanActivate {
-  /** Injects `JwtService` for token verification and `PrismaService` for active-user lookup. */
+  /** Injects `JwtService` for token verification, `PrismaService` for active-user lookup, and optional `CacheService` to reduce DB hits. */
   constructor(
     private readonly jwtService: JwtService,
     private readonly prisma: PrismaService,
+    @Optional() private readonly cache?: CacheService,
   ) {}
 
   /**
@@ -45,15 +47,20 @@ export class OptionalJwtAuthGuard implements CanActivate {
         return true;
       }
 
-      const user = await this.prisma.user.findUnique({
-        where: { id: payload.sub },
-        select: {
-          id: true,
-          status: true,
-          role: true,
-          universityId: true,
-        },
-      });
+      const fetchUser = () =>
+        this.prisma.user.findUnique({
+          where: { id: payload.sub },
+          select: {
+            id: true,
+            status: true,
+            role: true,
+            universityId: true,
+          },
+        });
+      const user =
+        typeof this.cache?.getOrSet === 'function'
+          ? await this.cache.getOrSet(`auth:optuser:${payload.sub}`, 25, fetchUser)
+          : await fetchUser();
 
       if (!user || user.status !== 'ACTIVE') {
         return true;

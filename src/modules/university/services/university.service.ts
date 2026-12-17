@@ -15,6 +15,8 @@ import { JwtService } from '@nestjs/jwt';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../../prisma.service.js';
 import { CloudStorageService } from '../../../common/storage/cloud-storage.service.js';
+import { CacheService } from '../../../common/cache/cache.service.js';
+import { UniversityNoticeSearchStore } from '../stores/university-notice-search.store.js';
 import { PasswordService } from '../../iam/services/password.service.js';
 import { OtpService } from '../../iam/services/otp.service.js';
 import {
@@ -92,7 +94,24 @@ export class UniversityService {
     private readonly otpService: OtpService,
     private readonly jwtService: JwtService,
     @Optional() private readonly cloudStorage?: CloudStorageService,
+    @Optional() private readonly cache?: CacheService,
+    @Optional() private readonly noticeSearch?: UniversityNoticeSearchStore,
   ) {}
+
+  /** Invalidates university-scoped cached feeds and admin overview counters cleanly. */
+  private async bumpUnivCache(universityId?: string | null): Promise<void> {
+    if (!this.cache || !universityId) return;
+    await Promise.all([
+      this.cache.bumpVersion?.(`univ:ver:${universityId}`, 7 * 24 * 3600) ?? Promise.resolve(),
+      this.cache.del?.(`univ:admin:overview:${universityId}`) ?? Promise.resolve(),
+    ]);
+  }
+
+  /** Invalidates student-scoped attendance/task/summary caches immediately after writes. */
+  private async bumpUserAcademicCache(userId?: string | null): Promise<void> {
+    if (!this.cache || !userId) return;
+    await this.cache.bumpVersion?.(`acad:user:ver:${userId}`, 7 * 24 * 3600);
+  }
 
   // ==========================================
   // AUTHENTICATION & ONBOARDING (UNTOUCHED)
@@ -314,15 +333,30 @@ export class UniversityService {
    * Fetches all campus notices for a university newest-first and strips HTML/invisible formatting noise.
    */
   async getNotices(universityId: string) {
-    const rows = await (this.prisma as any).notice.findMany({
-      where: { universityId },
-      orderBy: { createdAt: 'desc' },
-    });
-    return rows.map((row: any) => ({
-      ...row,
-      title: cleanAcademicMessageText(row.title) || row.title,
-      summary: cleanAcademicMessageText(row.summary) || row.summary,
-    }));
+    const loadNotices = async () => {
+      const rows = await (this.prisma as any).notice.findMany({
+        where: { universityId },
+        orderBy: { createdAt: 'desc' },
+      });
+      const cleaned = rows.map((row: any) => ({
+        ...row,
+        title: cleanAcademicMessageText(row.title) || row.title,
+        summary: cleanAcademicMessageText(row.summary) || row.summary,
+      }));
+      if (cleaned.length > 0) {
+        this.noticeSearch?.indexMany?.(cleaned);
+      }
+      return cleaned;
+    };
+    if (typeof this.cache?.getOrSetVersioned === 'function' && universityId) {
+      return this.cache.getOrSetVersioned(
+        `univ:ver:${universityId}`,
+        `univ:notices:${universityId}`,
+        45,
+        loadNotices,
+      );
+    }
+    return loadNotices();
   }
 
   /**
@@ -333,7 +367,7 @@ export class UniversityService {
     authorId: string,
     body: { title: string; category?: string; summary: string; isImportant?: boolean },
   ) {
-    return (this.prisma as any).notice.create({
+    const created = await (this.prisma as any).notice.create({
       data: {
         universityId,
         authorId,
@@ -345,6 +379,9 @@ export class UniversityService {
         dateStr: `${new Date().toLocaleDateString([], { month: 'short', day: 'numeric' })} · Circular`,
       },
     });
+    this.noticeSearch?.indexNotice?.(created);
+    await this.bumpUnivCache(universityId);
+    return created;
   }
 
 // ==========================================
@@ -512,44 +549,55 @@ export class UniversityService {
    * and whether `currentUserId` has registered interest.
    */
   async getEvents(universityId: string, currentUserId?: string) {
-    const events = await (this.prisma as any).campusEvent.findMany({
-      where: { universityId },
-      include: {
-        interests: true,
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    const loadEvents = async () => {
+      const events = await (this.prisma as any).campusEvent.findMany({
+        where: { universityId },
+        include: {
+          interests: true,
+        },
+        orderBy: { createdAt: 'desc' },
+      });
 
-    return events.map((evt: any) => {
-      const interests = Array.isArray(evt.interests) ? evt.interests : [];
-      // Support both native JSON arrays and legacy JSON-encoded strings stored in attendees
-      let attendees: any[] = [];
-      if (Array.isArray(evt.attendees)) {
-        attendees = evt.attendees;
-      } else if (typeof evt.attendees === 'string') {
-        try {
-          attendees = JSON.parse(evt.attendees);
-        } catch {
-          attendees = [];
+      return events.map((evt: any) => {
+        const interests = Array.isArray(evt.interests) ? evt.interests : [];
+        // Support both native JSON arrays and legacy JSON-encoded strings stored in attendees
+        let attendees: any[] = [];
+        if (Array.isArray(evt.attendees)) {
+          attendees = evt.attendees;
+        } else if (typeof evt.attendees === 'string') {
+          try {
+            attendees = JSON.parse(evt.attendees);
+          } catch {
+            attendees = [];
+          }
         }
-      }
 
-      // Count is taken from interests table or attendees array
-      const count = interests.length > 0 ? interests.length : attendees.length;
+        // Count is taken from interests table or attendees array
+        const count = interests.length > 0 ? interests.length : attendees.length;
 
-      // Check if current authenticated user has registered
-      const isInterested = currentUserId
-        ? (interests.some((i: any) => i.userId === currentUserId) ||
-           attendees.some((a: any) => a.id === currentUserId || a.email === currentUserId))
-        : Boolean(evt.isInterested);
+        // Check if current authenticated user has registered
+        const isInterested = currentUserId
+          ? (interests.some((i: any) => i.userId === currentUserId) ||
+             attendees.some((a: any) => a.id === currentUserId || a.email === currentUserId))
+          : Boolean(evt.isInterested);
 
-      return {
-        ...evt,
-        registeredCount: count,
-        attendees,
-        isInterested,
-      };
-    });
+        return {
+          ...evt,
+          registeredCount: count,
+          attendees,
+          isInterested,
+        };
+      });
+    };
+    if (typeof this.cache?.getOrSetVersioned === 'function' && universityId) {
+      return this.cache.getOrSetVersioned(
+        `univ:ver:${universityId}`,
+        `univ:events:${universityId}:${currentUserId || 'anon'}`,
+        30,
+        loadEvents,
+      );
+    }
+    return loadEvents();
   }
 
   /**
@@ -582,6 +630,8 @@ export class UniversityService {
         attendees: [],
       },
     });
+
+    await this.bumpUnivCache(universityId);
 
     return {
       ...event,
@@ -676,6 +726,8 @@ export class UniversityService {
         },
       });
 
+      await this.bumpUnivCache(existing.universityId || _universityId);
+
       return {
         ...updated,
         registeredCount: attendees.length,
@@ -696,15 +748,26 @@ export class UniversityService {
    * Fetches all assignments for a university newest-first with cleaned title and description text.
    */
   async getAssignments(universityId: string) {
-    const rows = await (this.prisma as any).assignment.findMany({
-      where: { universityId },
-      orderBy: { createdAt: 'desc' },
-    });
-    return rows.map((row: any) => ({
-      ...row,
-      title: cleanAcademicMessageText(row.title) || row.title,
-      description: cleanAcademicMessageText(row.description) || row.description,
-    }));
+    const loadAssignments = async () => {
+      const rows = await (this.prisma as any).assignment.findMany({
+        where: { universityId },
+        orderBy: { createdAt: 'desc' },
+      });
+      return rows.map((row: any) => ({
+        ...row,
+        title: cleanAcademicMessageText(row.title) || row.title,
+        description: cleanAcademicMessageText(row.description) || row.description,
+      }));
+    };
+    if (typeof this.cache?.getOrSetVersioned === 'function' && universityId) {
+      return this.cache.getOrSetVersioned(
+        `univ:ver:${universityId}`,
+        `univ:assignments:${universityId}`,
+        30,
+        loadAssignments,
+      );
+    }
+    return loadAssignments();
   }
 
   /**
@@ -726,7 +789,7 @@ export class UniversityService {
           throw new BadRequestException('Institutional university workspace required.');
         }
         // Persist default preset card scoped strictly to the student's authenticated university
-        return await (this.prisma as any).assignment.create({
+        const createdPreset = await (this.prisma as any).assignment.create({
           data: {
             id,
             universityId,
@@ -746,6 +809,8 @@ export class UniversityService {
             dueDate: 'Due soon',
           },
         });
+        await this.bumpUnivCache(universityId);
+        return createdPreset;
       }
 
       // 🛡️ Multi-Tenant Gate: Prevent cross-tenant mutation of another university's coursework
@@ -753,10 +818,12 @@ export class UniversityService {
         throw new BadRequestException('Unauthorized: Assignment belongs to a different university.');
       }
 
-      return await (this.prisma as any).assignment.update({
+      const updatedAsg = await (this.prisma as any).assignment.update({
         where: { id },
         data: { status },
       });
+      await this.bumpUnivCache(existing.universityId || universityId);
+      return updatedAsg;
     } catch (err: unknown) {
       // Re-throw validation/tenant errors; degrade gracefully on transient DB errors so UI toggles remain responsive
       if (err instanceof BadRequestException) throw err;
@@ -772,17 +839,27 @@ export class UniversityService {
    * Returns all subject attendance records for a student within their university.
    */
   async getAttendance(universityId: string, studentId: string) {
-    return (this.prisma as any).attendanceRecord.findMany({
-      where: { universityId, studentId },
-      orderBy: { updatedAt: 'desc' },
-    });
+    const loadAtt = () =>
+      (this.prisma as any).attendanceRecord.findMany({
+        where: { universityId, studentId },
+        orderBy: { updatedAt: 'desc' },
+      });
+    if (typeof this.cache?.getOrSetVersioned === 'function' && studentId) {
+      return this.cache.getOrSetVersioned(
+        `acad:user:ver:${studentId}`,
+        `acad:att:${universityId}:${studentId}`,
+        30,
+        loadAtt,
+      );
+    }
+    return loadAtt();
   }
 
   /**
    * Deletes a student's attendance records for the specified subject (case-insensitive).
    */
   async deleteAttendance(universityId: string, studentId: string, subjectName: string) {
-    return (this.prisma as any).attendanceRecord.deleteMany({
+    const deleted = await (this.prisma as any).attendanceRecord.deleteMany({
       where: {
         universityId,
         studentId,
@@ -792,6 +869,8 @@ export class UniversityService {
         },
       },
     });
+    await this.bumpUserAcademicCache(studentId);
+    return deleted;
   }
 
   /**
@@ -820,7 +899,7 @@ export class UniversityService {
       const newPct = Math.round((newAttended / newTotal) * 100);
       const isWarning = newPct < 75;
 
-      return (this.prisma as any).attendanceRecord.update({
+      const updated = await (this.prisma as any).attendanceRecord.update({
         where: { id: existing.id },
         data: {
           totalClasses: newTotal,
@@ -833,6 +912,8 @@ export class UniversityService {
             : `Current attendance: ${newPct}%. On track.`,
         },
       });
+      await this.bumpUserAcademicCache(studentId);
+      return updated;
     }
 
     // First class logged for this subject
@@ -842,7 +923,7 @@ export class UniversityService {
     const attendancePct = attended ? 100 : 0;
     const isWarning = attendancePct < 75;
 
-    return (this.prisma as any).attendanceRecord.create({
+    const created = await (this.prisma as any).attendanceRecord.create({
       data: {
         universityId,
         studentId,
@@ -857,6 +938,8 @@ export class UniversityService {
           : 'Attendance recorded: On track.',
       },
     });
+    await this.bumpUserAcademicCache(studentId);
+    return created;
   }
 
   /**
@@ -877,7 +960,7 @@ export class UniversityService {
     const pct = validTotal > 0 ? Math.round((validAttended / validTotal) * 100) : 100;
     const isWarning = pct < 75;
 
-    return (this.prisma as any).attendanceRecord.upsert({
+    const saved = await (this.prisma as any).attendanceRecord.upsert({
       where: {
         studentId_subject_universityId: {
           studentId,
@@ -909,6 +992,8 @@ export class UniversityService {
           : `Current attendance: ${pct}%. On track.`,
       },
     });
+    await this.bumpUserAcademicCache(studentId);
+    return saved;
   }
 
   // ==========================================
@@ -919,20 +1004,31 @@ export class UniversityService {
    * Lists shared study notes for a university, optionally filtered by branch and semester.
    */
   async getNotes(universityId: string, branch?: string, semester?: number) {
-    const whereClause: {
-      universityId: string;
-      branch?: string;
-      semester?: number;
-    } = { universityId };
+    const loadNotes = () => {
+      const whereClause: {
+        universityId: string;
+        branch?: string;
+        semester?: number;
+      } = { universityId };
 
-    if (branch) whereClause.branch = branch;
-    if (semester) whereClause.semester = Number(semester);
+      if (branch) whereClause.branch = branch;
+      if (semester) whereClause.semester = Number(semester);
 
-    return this.prisma.note.findMany({
-      where: whereClause,
-      include: { author: { select: { fullName: true } } },
-      orderBy: { createdAt: 'desc' },
-    });
+      return this.prisma.note.findMany({
+        where: whereClause,
+        include: { author: { select: { fullName: true } } },
+        orderBy: { createdAt: 'desc' },
+      });
+    };
+    if (typeof this.cache?.getOrSetVersioned === 'function' && universityId) {
+      return this.cache.getOrSetVersioned(
+        `univ:ver:${universityId}`,
+        `univ:notes:${universityId}:${branch || 'all'}:${semester || 'all'}`,
+        45,
+        loadNotes,
+      );
+    }
+    return loadNotes();
   }
 
   /**
@@ -947,7 +1043,7 @@ export class UniversityService {
         filePrefix: 'note',
         defaultFileName: `${(dto.title || 'note').replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`,
       })) ?? dto.fileUrl;
-    return this.prisma.note.create({
+    const created = await this.prisma.note.create({
       data: {
         title: dto.title,
         subject: dto.subject,
@@ -959,24 +1055,36 @@ export class UniversityService {
       },
       include: { author: { select: { fullName: true } } },
     });
+    await this.bumpUnivCache(universityId);
+    return created;
   }
 
   /**
    * Lists student Q&A questions for a university newest-first with author names.
    */
   async getQuestions(universityId: string) {
-    return this.prisma.question.findMany({
-      where: { universityId },
-      include: { author: { select: { fullName: true } } },
-      orderBy: { createdAt: 'desc' },
-    });
+    const loadQuestions = () =>
+      this.prisma.question.findMany({
+        where: { universityId },
+        include: { author: { select: { fullName: true } } },
+        orderBy: { createdAt: 'desc' },
+      });
+    if (typeof this.cache?.getOrSetVersioned === 'function' && universityId) {
+      return this.cache.getOrSetVersioned(
+        `univ:ver:${universityId}`,
+        `univ:questions:${universityId}`,
+        45,
+        loadQuestions,
+      );
+    }
+    return loadQuestions();
   }
 
   /**
    * Creates a new student Q&A question inside the university workspace.
    */
   async createQuestion(universityId: string, authorId: string, dto: CreateQuestionDto) {
-    return this.prisma.question.create({
+    const created = await this.prisma.question.create({
       data: {
         title: dto.title,
         subject: dto.subject,
@@ -986,23 +1094,36 @@ export class UniversityService {
       },
       include: { author: { select: { fullName: true } } },
     });
+    await this.bumpUnivCache(universityId);
+    return created;
   }
 
   /**
    * Fetches the university's faculty directory and lost-and-found items concurrently.
    */
   async getResources(universityId: string) {
-    const [faculty, lostItems] = await Promise.all([
-      this.prisma.facultyMember.findMany({
-        where: { universityId },
-        orderBy: { createdAt: 'desc' },
-      }),
-      this.prisma.lostFoundItem.findMany({
-        where: { universityId },
-        orderBy: { createdAt: 'desc' },
-      }),
-    ]);
-    return { faculty, lostItems };
+    const loadResources = async () => {
+      const [faculty, lostItems] = await Promise.all([
+        this.prisma.facultyMember.findMany({
+          where: { universityId },
+          orderBy: { createdAt: 'desc' },
+        }),
+        this.prisma.lostFoundItem.findMany({
+          where: { universityId },
+          orderBy: { createdAt: 'desc' },
+        }),
+      ]);
+      return { faculty, lostItems };
+    };
+    if (typeof this.cache?.getOrSetVersioned === 'function' && universityId) {
+      return this.cache.getOrSetVersioned(
+        `univ:ver:${universityId}`,
+        `univ:resources:${universityId}`,
+        45,
+        loadResources,
+      );
+    }
+    return loadResources();
   }
 
   /**
@@ -1019,7 +1140,7 @@ export class UniversityService {
     }>,
   ) {
     if (!facultyList.length) return { count: 0 };
-    return this.prisma.facultyMember.createMany({
+    const result = await this.prisma.facultyMember.createMany({
       data: facultyList.map((f) => ({
         universityId,
         name: f.name,
@@ -1029,6 +1150,8 @@ export class UniversityService {
         email: f.email || '',
       })),
     });
+    await this.bumpUnivCache(universityId);
+    return result;
   }
 
   // ==========================================
@@ -1050,40 +1173,48 @@ export class UniversityService {
       return { schedule: [], roomNo: '', effectiveDate: '' };
     }
 
-    // Step 1: Look up a batch-specific timetable (e.g. "CSE::B1") first
-    const batchKey = buildBatchBranchKey(branch, batch);
-    let record = await (this.prisma as any).timetable.findFirst({
-      where: {
-        branch: batchKey,
-        semester: Number(semester),
-        universityId,
-      },
-      orderBy: { updatedAt: 'desc' },
-    });
-
-    // Step 2: Fall back to the shared branch-wide timetable if no batch-specific override exists
-    if (!record && batchKey !== branch) {
-      record = await (this.prisma as any).timetable.findFirst({
+    const loadTimetable = async () => {
+      // Step 1: Look up a batch-specific timetable (e.g. "CSE::B1") first
+      const batchKey = buildBatchBranchKey(branch, batch);
+      let record = await (this.prisma as any).timetable.findFirst({
         where: {
-          branch,
+          branch: batchKey,
           semester: Number(semester),
           universityId,
         },
         orderBy: { updatedAt: 'desc' },
       });
-    }
 
-    if (!record) {
-      return { schedule: [], roomNo: '', effectiveDate: '', batch: batch || 'All' };
-    }
+      // Step 2: Fall back to the shared branch-wide timetable if no batch-specific override exists
+      if (!record && batchKey !== branch) {
+        record = await (this.prisma as any).timetable.findFirst({
+          where: {
+            branch,
+            semester: Number(semester),
+            universityId,
+          },
+          orderBy: { updatedAt: 'desc' },
+        });
+      }
 
-    // Step 3: Return the sanitized schedule with today's classes flagged
-    return {
-      ...record,
-      branch: branch,
-      batch: batch || 'All',
-      schedule: sanitizeTimetableDays(record.schedule),
+      if (!record) {
+        return { schedule: [], roomNo: '', effectiveDate: '', batch: batch || 'All' };
+      }
+
+      // Step 3: Return the sanitized schedule with today's classes flagged
+      return {
+        ...record,
+        branch: branch,
+        batch: batch || 'All',
+        schedule: sanitizeTimetableDays(record.schedule),
+      };
     };
+
+    if (typeof this.cache?.getOrSetVersioned === 'function') {
+      const subKey = `univ:tt:${universityId}:${(branch || '').trim().toUpperCase()}:${Number(semester) || 1}:${(batch || 'All').trim()}`;
+      return this.cache.getOrSetVersioned(`univ:ver:${universityId}`, subKey, 60, loadTimetable);
+    }
+    return loadTimetable();
   }
 
   /**
@@ -1247,6 +1378,8 @@ export class UniversityService {
       // Non-fatal: timetable itself already persisted cleanly
     }
 
+    await this.bumpUnivCache(universityId);
+
     return {
       ...saved,
       branch: cleanBranch,
@@ -1264,19 +1397,30 @@ export class UniversityService {
    */
   async getExams(universityId: string) {
     if (!universityId) return [];
-    try {
-      const rows = await (this.prisma as any).exam.findMany({
-        where: { universityId },
-        orderBy: { createdAt: 'desc' },
-      });
-      return rows.map((row: any) => ({
-        ...row,
-        title: cleanAcademicMessageText(row.title) || row.title,
-        syllabus: cleanAcademicMessageText(row.syllabus) || row.syllabus,
-      }));
-    } catch {
-      return [];
+    const loadExams = async () => {
+      try {
+        const rows = await (this.prisma as any).exam.findMany({
+          where: { universityId },
+          orderBy: { createdAt: 'desc' },
+        });
+        return rows.map((row: any) => ({
+          ...row,
+          title: cleanAcademicMessageText(row.title) || row.title,
+          syllabus: cleanAcademicMessageText(row.syllabus) || row.syllabus,
+        }));
+      } catch {
+        return [];
+      }
+    };
+    if (typeof this.cache?.getOrSetVersioned === 'function') {
+      return this.cache.getOrSetVersioned(
+        `univ:ver:${universityId}`,
+        `univ:exams:${universityId}`,
+        45,
+        loadExams,
+      );
     }
+    return loadExams();
   }
 
   /**
@@ -1293,7 +1437,7 @@ export class UniversityService {
         filePrefix: 'exam',
         defaultFileName: data.attachmentName || 'exam-attachment.pdf',
       })) ?? (data.attachmentUrl || null);
-    return (this.prisma as any).exam.create({
+    const created = await (this.prisma as any).exam.create({
       data: {
         universityId,
         title: data.title,
@@ -1309,6 +1453,8 @@ export class UniversityService {
         source: data.source || 'manual',
       },
     });
+    await this.bumpUnivCache(universityId);
+    return created;
   }
 
   /**
@@ -1319,6 +1465,7 @@ export class UniversityService {
       where: { id, universityId },
     });
     if (!res?.count) throw new NotFoundException('Exam not found.');
+    await this.bumpUnivCache(universityId);
     return { deleted: true, id };
   }
 
@@ -1327,14 +1474,25 @@ export class UniversityService {
    */
   async getPracticals(universityId: string) {
     if (!universityId) return [];
-    try {
-      return await (this.prisma as any).practical.findMany({
-        where: { universityId },
-        orderBy: { createdAt: 'desc' },
-      });
-    } catch {
-      return [];
+    const loadPracticals = async () => {
+      try {
+        return await (this.prisma as any).practical.findMany({
+          where: { universityId },
+          orderBy: { createdAt: 'desc' },
+        });
+      } catch {
+        return [];
+      }
+    };
+    if (typeof this.cache?.getOrSetVersioned === 'function') {
+      return this.cache.getOrSetVersioned(
+        `univ:ver:${universityId}`,
+        `univ:practicals:${universityId}`,
+        45,
+        loadPracticals,
+      );
     }
+    return loadPracticals();
   }
 
   /**
@@ -1344,7 +1502,7 @@ export class UniversityService {
     if (!universityId) {
       throw new BadRequestException('Institutional university workspace required.');
     }
-    return (this.prisma as any).practical.create({
+    const created = await (this.prisma as any).practical.create({
       data: {
         universityId,
         title: data.title,
@@ -1360,6 +1518,8 @@ export class UniversityService {
         completed: false,
       },
     });
+    await this.bumpUnivCache(universityId);
+    return created;
   }
 
   /**
@@ -1370,6 +1530,7 @@ export class UniversityService {
       where: { id, universityId },
     });
     if (!res?.count) throw new NotFoundException('Practical not found.');
+    await this.bumpUnivCache(universityId);
     return { deleted: true, id };
   }
 
@@ -1384,6 +1545,7 @@ export class UniversityService {
     if (result?.count === 0) {
       throw new NotFoundException('Practical not found in your university workspace.');
     }
+    await this.bumpUnivCache(universityId);
     return result;
   }
 
@@ -1405,7 +1567,7 @@ export class UniversityService {
         filePrefix: 'assignment',
         defaultFileName: 'assignment-attachment.pdf',
       })) ?? (dto.attachmentUrl || null);
-    return (this.prisma as any).assignment.create({
+    const created = await (this.prisma as any).assignment.create({
       data: {
         universityId,
         authorId,
@@ -1419,6 +1581,8 @@ export class UniversityService {
         attachmentUrl: resolvedAttachmentUrl || null,
       },
     });
+    await this.bumpUnivCache(universityId);
+    return created;
   }
 
   /**
@@ -1429,6 +1593,7 @@ export class UniversityService {
       where: { id, universityId },
     });
     if (!res?.count) throw new NotFoundException('Assignment not found.');
+    await this.bumpUnivCache(universityId);
     return { deleted: true, id };
   }
 
@@ -1442,11 +1607,13 @@ export class UniversityService {
     if (!existing) {
       throw new NotFoundException('Note not found in your university workspace.');
     }
-    return this.prisma.note.update({
+    const updated = await this.prisma.note.update({
       where: { id },
       data: { downloads: { increment: 1 } },
       include: { author: { select: { fullName: true } } },
     });
+    await this.bumpUnivCache(universityId);
+    return updated;
   }
 
   // ==========================================
@@ -1457,20 +1624,30 @@ export class UniversityService {
    * Lists a student's personal tasks (optionally scoped to a university), incomplete tasks first.
    */
   async getTasks(userId: string, universityId?: string) {
-    return (this.prisma as any).studentTask.findMany({
-      where: {
-        userId,
-        ...(universityId ? { universityId } : {}),
-      },
-      orderBy: [{ isCompleted: 'asc' }, { createdAt: 'desc' }],
-    });
+    const loadTasks = () =>
+      (this.prisma as any).studentTask.findMany({
+        where: {
+          userId,
+          ...(universityId ? { universityId } : {}),
+        },
+        orderBy: [{ isCompleted: 'asc' }, { createdAt: 'desc' }],
+      });
+    if (typeof this.cache?.getOrSetVersioned === 'function' && userId) {
+      return this.cache.getOrSetVersioned(
+        `acad:user:ver:${userId}`,
+        `acad:tasks:${userId}:${universityId || 'all'}`,
+        30,
+        loadTasks,
+      );
+    }
+    return loadTasks();
   }
 
   /**
    * Creates a personal task owned by `userId` (defaulting `universityId` to `'personal'` if omitted).
    */
   async createTask(userId: string, universityId: string, dto: CreateStudentTaskDto) {
-    return (this.prisma as any).studentTask.create({
+    const created = await (this.prisma as any).studentTask.create({
       data: {
         userId,
         universityId: universityId || 'personal',
@@ -1481,6 +1658,8 @@ export class UniversityService {
         isCompleted: false,
       },
     });
+    await this.bumpUserAcademicCache(userId);
+    return created;
   }
 
   /**
@@ -1497,7 +1676,7 @@ export class UniversityService {
     if (!existing) {
       throw new NotFoundException('Task not found.');
     }
-    return (this.prisma as any).studentTask.update({
+    const updated = await (this.prisma as any).studentTask.update({
       where: { id },
       data: {
         ...(patch.isCompleted !== undefined && { isCompleted: Boolean(patch.isCompleted) }),
@@ -1505,6 +1684,8 @@ export class UniversityService {
         ...(patch.priority !== undefined && { priority: patch.priority }),
       },
     });
+    await this.bumpUserAcademicCache(userId);
+    return updated;
   }
 
   /**
@@ -1517,6 +1698,7 @@ export class UniversityService {
     if (!result?.count) {
       throw new NotFoundException('Task not found.');
     }
+    await this.bumpUserAcademicCache(userId);
     return { deleted: true, id };
   }
 
@@ -1530,11 +1712,21 @@ export class UniversityService {
   async getComplaints(universityId: string, userId: string, role?: string) {
     if (!universityId) return [];
     const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
-    return this.prisma.complaint.findMany({
-      where: isAdmin ? { universityId } : { universityId, authorId: userId },
-      include: { author: { select: { fullName: true, email: true } } },
-      orderBy: { createdAt: 'desc' },
-    });
+    const loadComplaints = () =>
+      this.prisma.complaint.findMany({
+        where: isAdmin ? { universityId } : { universityId, authorId: userId },
+        include: { author: { select: { fullName: true, email: true } } },
+        orderBy: { createdAt: 'desc' },
+      });
+    if (typeof this.cache?.getOrSetVersioned === 'function') {
+      return this.cache.getOrSetVersioned(
+        `univ:ver:${universityId}`,
+        `univ:complaints:${universityId}:${isAdmin ? 'admin' : userId}`,
+        30,
+        loadComplaints,
+      );
+    }
+    return loadComplaints();
   }
 
   /**
@@ -1544,7 +1736,7 @@ export class UniversityService {
     if (!universityId) {
       throw new BadRequestException('Institutional university workspace required.');
     }
-    return this.prisma.complaint.create({
+    const created = await this.prisma.complaint.create({
       data: {
         universityId,
         authorId,
@@ -1554,6 +1746,8 @@ export class UniversityService {
       },
       include: { author: { select: { fullName: true, email: true } } },
     });
+    await this.bumpUnivCache(universityId);
+    return created;
   }
 
   /**
@@ -1570,11 +1764,13 @@ export class UniversityService {
     if (!existing) {
       throw new NotFoundException('Complaint not found in your university workspace.');
     }
-    return this.prisma.complaint.update({
+    const updated = await this.prisma.complaint.update({
       where: { id },
       data: { status },
       include: { author: { select: { fullName: true, email: true } } },
     });
+    await this.bumpUnivCache(universityId);
+    return updated;
   }
 
   // ==========================================
@@ -1588,7 +1784,7 @@ export class UniversityService {
     if (!universityId) {
       throw new BadRequestException('Institutional university workspace required.');
     }
-    return this.prisma.facultyMember.create({
+    const created = await this.prisma.facultyMember.create({
       data: {
         universityId,
         name: dto.name.trim(),
@@ -1598,6 +1794,8 @@ export class UniversityService {
         email: dto.email?.trim() || '',
       },
     });
+    await this.bumpUnivCache(universityId);
+    return created;
   }
 
   /**
@@ -1611,7 +1809,7 @@ export class UniversityService {
       month: 'short',
       day: 'numeric',
     });
-    return this.prisma.lostFoundItem.create({
+    const created = await this.prisma.lostFoundItem.create({
       data: {
         universityId,
         title: dto.title.trim(),
@@ -1620,6 +1818,8 @@ export class UniversityService {
         reportedDate: dto.reportedDate?.trim() || today,
       },
     });
+    await this.bumpUnivCache(universityId);
+    return created;
   }
 
   /**
@@ -1636,10 +1836,12 @@ export class UniversityService {
     if (!existing) {
       throw new NotFoundException('Lost & Found item not found in your university workspace.');
     }
-    return this.prisma.lostFoundItem.update({
+    const updated = await this.prisma.lostFoundItem.update({
       where: { id },
       data: { status },
     });
+    await this.bumpUnivCache(universityId);
+    return updated;
   }
 
   /**
@@ -1647,72 +1849,91 @@ export class UniversityService {
    * exams, notices, events, and open complaints) for a student.
    */
   async getStudentSummary(universityId: string, userId: string) {
-    // Personal-only fallback when the student has no institutional university workspace
-    if (!universityId) {
-      const openTasksCount = await (this.prisma as any).studentTask.count({
-        where: { userId, isCompleted: false },
-      });
+    const computeSummary = async () => {
+      // Personal-only fallback when the student has no institutional university workspace
+      if (!universityId) {
+        const openTasksCount = await (this.prisma as any).studentTask.count({
+          where: { userId, isCompleted: false },
+        });
+        return {
+          avgAttendance: 100,
+          coursesTracked: 0,
+          pendingAssignments: 0,
+          openTasks: openTasksCount,
+          upcomingExams: 0,
+          pendingPracticals: 0,
+          totalNotices: 0,
+          totalEvents: 0,
+          openComplaints: 0,
+        };
+      }
+
+      // Step 1: Query attendance records and all campus/personal counters concurrently
+      const [
+        attendance,
+        assignmentsCount,
+        openTasksCount,
+        examsCount,
+        practicalsPendingCount,
+        noticesCount,
+        eventsCount,
+        openComplaintsCount,
+      ] = await Promise.all([
+        (this.prisma as any).attendanceRecord.findMany({
+          where: { universityId, studentId: userId },
+        }),
+        (this.prisma as any).assignment.count({
+          where: { universityId, status: { not: 'Submitted' } },
+        }),
+        (this.prisma as any).studentTask.count({
+          where: { userId, isCompleted: false },
+        }),
+        (this.prisma as any).exam.count({ where: { universityId } }),
+        (this.prisma as any).practical.count({
+          where: { universityId, completed: false },
+        }),
+        (this.prisma as any).notice.count({ where: { universityId } }),
+        (this.prisma as any).campusEvent.count({ where: { universityId } }),
+        this.prisma.complaint.count({
+          where: { universityId, authorId: userId, status: { not: 'RESOLVED' } },
+        }),
+      ]);
+
+      // Step 2: Calculate aggregate attendance percentage across all tracked courses
+      const attList = Array.isArray(attendance) ? attendance : [];
+      const totalAttended = attList.reduce((acc, r) => acc + (r.attended || 0), 0);
+      const totalClasses = attList.reduce((acc, r) => acc + (r.totalClasses || 0), 0);
+      const avgAttendance =
+        totalClasses > 0 ? Math.round((totalAttended / totalClasses) * 100) : 100;
+
       return {
-        avgAttendance: 100,
-        coursesTracked: 0,
-        pendingAssignments: 0,
+        avgAttendance,
+        coursesTracked: attList.length,
+        pendingAssignments: assignmentsCount,
         openTasks: openTasksCount,
-        upcomingExams: 0,
-        pendingPracticals: 0,
-        totalNotices: 0,
-        totalEvents: 0,
-        openComplaints: 0,
+        upcomingExams: examsCount,
+        pendingPracticals: practicalsPendingCount,
+        totalNotices: noticesCount,
+        totalEvents: eventsCount,
+        openComplaints: openComplaintsCount,
       };
-    }
-
-    // Step 1: Query attendance records and all campus/personal counters concurrently
-    const [
-      attendance,
-      assignmentsCount,
-      openTasksCount,
-      examsCount,
-      practicalsPendingCount,
-      noticesCount,
-      eventsCount,
-      openComplaintsCount,
-    ] = await Promise.all([
-      (this.prisma as any).attendanceRecord.findMany({
-        where: { universityId, studentId: userId },
-      }),
-      (this.prisma as any).assignment.count({
-        where: { universityId, status: { not: 'Submitted' } },
-      }),
-      (this.prisma as any).studentTask.count({
-        where: { userId, isCompleted: false },
-      }),
-      (this.prisma as any).exam.count({ where: { universityId } }),
-      (this.prisma as any).practical.count({
-        where: { universityId, completed: false },
-      }),
-      (this.prisma as any).notice.count({ where: { universityId } }),
-      (this.prisma as any).campusEvent.count({ where: { universityId } }),
-      this.prisma.complaint.count({
-        where: { universityId, authorId: userId, status: { not: 'RESOLVED' } },
-      }),
-    ]);
-
-    // Step 2: Calculate aggregate attendance percentage across all tracked courses
-    const attList = Array.isArray(attendance) ? attendance : [];
-    const totalAttended = attList.reduce((acc, r) => acc + (r.attended || 0), 0);
-    const totalClasses = attList.reduce((acc, r) => acc + (r.totalClasses || 0), 0);
-    const avgAttendance =
-      totalClasses > 0 ? Math.round((totalAttended / totalClasses) * 100) : 100;
-
-    return {
-      avgAttendance,
-      coursesTracked: attList.length,
-      pendingAssignments: assignmentsCount,
-      openTasks: openTasksCount,
-      upcomingExams: examsCount,
-      pendingPracticals: practicalsPendingCount,
-      totalNotices: noticesCount,
-      totalEvents: eventsCount,
-      openComplaints: openComplaintsCount,
     };
+
+    if (
+      typeof this.cache?.getVersion === 'function' &&
+      typeof this.cache?.getOrSet === 'function' &&
+      userId
+    ) {
+      const [univVer, userVer] = await Promise.all([
+        universityId ? this.cache.getVersion(`univ:ver:${universityId}`) : Promise.resolve(1),
+        this.cache.getVersion(`acad:user:ver:${userId}`),
+      ]);
+      return this.cache.getOrSet(
+        `acad:summary:${universityId || 'personal'}:${userId}:u${univVer}:s${userVer}`,
+        30,
+        computeSummary,
+      );
+    }
+    return computeSummary();
   }
 }

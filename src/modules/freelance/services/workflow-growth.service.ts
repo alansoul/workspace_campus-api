@@ -13,6 +13,8 @@ import {
 import { MilestoneStatus } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service.js';
 import { ChatService } from '../../chat/chat.service.js';
+import { CacheService } from '../../../common/cache/cache.service.js';
+import { FreelanceNotificationStore } from '../stores/freelance-notification.store.js';
 import { sanitizeSafeHttpUrl } from '../utils/profile-sanitizer.js';
 
 /**
@@ -59,6 +61,8 @@ export class WorkflowGrowthService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly chatService?: ChatService,
+    @Optional() private readonly cache?: CacheService,
+    @Optional() private readonly notificationStore?: FreelanceNotificationStore,
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -237,13 +241,31 @@ export class WorkflowGrowthService {
    * Lists the 40 most recent freelance notifications for a user along with the unread count.
    */
   async listNotifications(userId: string) {
-    const items = await (this.prisma as any).freelanceNotification.findMany({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-      take: 40,
-    });
-    const unreadCount = items.filter((n: any) => !n.isRead).length;
-    return toJsonSafe({ items, unreadCount });
+    const loadNotifications = async () => {
+      if (typeof this.notificationStore?.listUserNotifications === 'function') {
+        const archived = await this.notificationStore.listUserNotifications(userId);
+        if (archived) {
+          return toJsonSafe(archived);
+        }
+      }
+      const items = await (this.prisma as any).freelanceNotification.findMany({
+        where: { userId },
+        orderBy: { createdAt: 'desc' },
+        take: 40,
+      });
+      this.notificationStore?.backfillUserNotifications?.(userId, items);
+      const unreadCount = items.filter((n: any) => !n.isRead).length;
+      return toJsonSafe({ items, unreadCount });
+    };
+    if (typeof this.cache?.getOrSetVersioned === 'function' && userId) {
+      return this.cache.getOrSetVersioned(
+        `fl:notif:ver:${userId}`,
+        `fl:notif:${userId}`,
+        20,
+        loadNotifications,
+      );
+    }
+    return loadNotifications();
   }
 
   /**
@@ -254,6 +276,8 @@ export class WorkflowGrowthService {
       where: { userId, isRead: false },
       data: { isRead: true },
     });
+    this.notificationStore?.markAllRead?.(userId);
+    await this.cache?.bumpVersion?.(`fl:notif:ver:${userId}`);
     return { ok: true };
   }
 
@@ -343,7 +367,7 @@ export class WorkflowGrowthService {
     });
     // Step 2: Send an in-app alert without failing the request if notification creation throws.
     try {
-      await (this.prisma as any).freelanceNotification?.create?.({
+      const createdNotif = await (this.prisma as any).freelanceNotification?.create?.({
         data: {
           userId: body.freelancerId,
           kind: 'TALENT_INVITATION',
@@ -352,6 +376,10 @@ export class WorkflowGrowthService {
           linkHref: '/freelance',
         },
       });
+      if (createdNotif?.id) {
+        this.notificationStore?.upsertNotification?.(createdNotif);
+        await this.cache?.bumpVersion?.(`fl:notif:ver:${body.freelancerId}`);
+      }
     } catch {
       // Non-fatal
     }

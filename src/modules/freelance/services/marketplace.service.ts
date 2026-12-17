@@ -10,6 +10,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import {
   JobStatus,
@@ -22,6 +23,7 @@ import {
 import { PrismaService } from '../../../prisma.service.js';
 import { toJsonSafe, toMinorBigInt } from '../../../common/utils/bigint-json.util.js';
 import { MatchingService } from './matching.service.js';
+import { CacheService } from '../../../common/cache/cache.service.js';
 import {
   CreateJobDto,
   ListJobsQueryDto,
@@ -130,6 +132,7 @@ export class MarketplaceService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly matchingService: MatchingService,
+    @Optional() private readonly cache?: CacheService,
   ) {}
 
   /**
@@ -163,40 +166,46 @@ export class MarketplaceService {
    * Returns marketplace categories and skills taxonomy, seeding any missing canonical entries across professions.
    */
   async listCategories() {
-    let existing = await this.prisma.category.findMany({
-      include: { skills: { orderBy: { name: 'asc' } } },
-      orderBy: { name: 'asc' },
-    });
-
-    // Step 1: Identify any canonical default categories not yet present and upsert them idempotently with their starter skills.
-    const existingSlugs = new Set(existing.map((c) => c.slug));
-    const missing = DEFAULT_CATEGORIES.filter((c) => !existingSlugs.has(c.slug));
-
-    if (missing.length > 0) {
-      for (const cat of missing) {
-        await this.prisma.category.upsert({
-          where: { slug: cat.slug },
-          create: {
-            name: cat.name,
-            slug: cat.slug,
-            description: cat.description,
-            skills: {
-              connectOrCreate: cat.skills.map((skill) => ({
-                where: { name: skill },
-                create: { name: skill },
-              })),
-            },
-          },
-          update: {},
-        });
-      }
-      existing = await this.prisma.category.findMany({
+    const loadCategories = async () => {
+      let existing = await this.prisma.category.findMany({
         include: { skills: { orderBy: { name: 'asc' } } },
         orderBy: { name: 'asc' },
       });
-    }
 
-    return toJsonSafe(existing);
+      // Step 1: Identify any canonical default categories not yet present and upsert them idempotently with their starter skills.
+      const existingSlugs = new Set(existing.map((c) => c.slug));
+      const missing = DEFAULT_CATEGORIES.filter((c) => !existingSlugs.has(c.slug));
+
+      if (missing.length > 0) {
+        for (const cat of missing) {
+          await this.prisma.category.upsert({
+            where: { slug: cat.slug },
+            create: {
+              name: cat.name,
+              slug: cat.slug,
+              description: cat.description,
+              skills: {
+                connectOrCreate: cat.skills.map((skill) => ({
+                  where: { name: skill },
+                  create: { name: skill },
+                })),
+              },
+            },
+            update: {},
+          });
+        }
+        existing = await this.prisma.category.findMany({
+          include: { skills: { orderBy: { name: 'asc' } } },
+          orderBy: { name: 'asc' },
+        });
+      }
+
+      return toJsonSafe(existing);
+    };
+    if (typeof this.cache?.getOrSet === 'function') {
+      return this.cache.getOrSet('mkt:cat:all', 300, loadCategories);
+    }
+    return loadCategories();
   }
 
   /**
@@ -268,6 +277,9 @@ export class MarketplaceService {
       },
     });
 
+    await this.cache?.bumpVersion?.('mkt:ver:global');
+    this.cache?.invalidatePrefix?.('admin:overview:');
+
     return toJsonSafe(created);
   }
 
@@ -328,6 +340,7 @@ export class MarketplaceService {
       },
     });
 
+    await this.cache?.bumpVersion?.('mkt:ver:global');
     return toJsonSafe(updated);
   }
 
@@ -363,6 +376,8 @@ export class MarketplaceService {
         ],
       };
     }
+
+    const computeJobs = async () => {
 
     // Step 2: Combine visibility filter with search, category, skill, and budget range filters (excluding moderated jobs).
     const where: Prisma.JobWhereInput = {
@@ -472,6 +487,13 @@ export class MarketplaceService {
       page,
       limit,
     };
+    };
+
+    if (typeof this.cache?.getOrSetVersioned === 'function') {
+      const subKey = `mkt:jobs:${viewer?.sub || 'anon'}:${viewerUniId || 'none'}:${query.scope || 'ALL'}:${query.status || ''}:${query.category || ''}:${query.contractType || ''}:${query.experienceLevel || ''}:${query.skill || ''}:${query.organizationId || ''}:${query.budgetMinMinor ?? ''}:${query.budgetMaxMinor ?? ''}:${search || ''}:${query.sortBy || ''}:${query.mine ? 1 : 0}:${page}:${limit}`;
+      return this.cache.getOrSetVersioned('mkt:ver:global', subKey, 30, computeJobs);
+    }
+    return computeJobs();
   }
 
   /**
@@ -672,6 +694,7 @@ export class MarketplaceService {
       return created;
     });
 
+    await this.cache?.bumpVersion?.('mkt:ver:global');
     return toJsonSafe(proposal);
   }
 
@@ -846,6 +869,7 @@ export class MarketplaceService {
         });
         return updatedProposal;
       });
+      await this.cache?.bumpVersion?.('mkt:ver:global');
       return toJsonSafe(submitted);
     } else {
       throw new BadRequestException(
@@ -858,6 +882,7 @@ export class MarketplaceService {
       data: { status: dto.status },
     });
 
+    await this.cache?.bumpVersion?.('mkt:ver:global');
     return toJsonSafe(updated);
   }
 }

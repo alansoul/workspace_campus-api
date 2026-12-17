@@ -7,11 +7,13 @@ import {
   Injectable,
   CanActivate,
   ExecutionContext,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { Request } from 'express';
 import { PrismaService } from '../../../prisma.service.js';
+import { CacheService } from '../../../common/cache/cache.service.js';
 
 /**
  * Shape of the verified JWT payload attached to `request.user` and returned by `@CurrentUser()`.
@@ -37,10 +39,11 @@ export interface AuthenticatedUser {
  */
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
-  /** Injects `JwtService` to verify token signatures and `PrismaService` for live status checks. */
+  /** Injects `JwtService` to verify token signatures, `PrismaService` for live status checks, and optional `CacheService` to shield Neon on hot per-request checks. */
   constructor(
     private readonly jwtService: JwtService,
     private readonly prisma: PrismaService,
+    @Optional() private readonly cache?: CacheService,
   ) {}
 
   /**
@@ -85,16 +88,21 @@ export class JwtAuthGuard implements CanActivate {
 
     // Step 3: Check live user and campus status in DB so suspensions take effect immediately (not after JWT expiry).
     // Real-time account and institutional security check against database
-    const user = await this.prisma.user.findUnique({
-      where: { id: payload.sub },
-      select: {
-        id: true,
-        status: true,
-        role: true,
-        universityId: true,
-        university: { select: { status: true } },
-      },
-    });
+    const fetchUser = () =>
+      this.prisma.user.findUnique({
+        where: { id: payload.sub },
+        select: {
+          id: true,
+          status: true,
+          role: true,
+          universityId: true,
+          university: { select: { status: true } },
+        },
+      });
+    const user =
+      typeof this.cache?.getOrSet === 'function'
+        ? await this.cache.getOrSet(`auth:user:${payload.sub}`, 25, fetchUser)
+        : await fetchUser();
 
     if (!user || user.status !== 'ACTIVE') {
       throw new UnauthorizedException('Your account has been deactivated or suspended.');
@@ -110,11 +118,30 @@ export class JwtAuthGuard implements CanActivate {
     const sessionDelegate = (this.prisma as { session?: { findUnique?: unknown } } | undefined)
       ?.session;
     if (payload.sid && typeof sessionDelegate?.findUnique === 'function') {
-      const session = await this.prisma.session.findUnique({
-        where: { id: payload.sid },
-        select: { isRevoked: true, expiresAt: true },
-      });
-      if (!session || session.isRevoked || session.expiresAt < new Date()) {
+      const fetchSession = async () => {
+        const record = await this.prisma.session.findUnique({
+          where: { id: payload.sid },
+          select: { isRevoked: true, expiresAt: true },
+        });
+        if (!record) return null;
+        const expiresAtMs =
+          record.expiresAt instanceof Date
+            ? record.expiresAt.getTime()
+            : new Date(record.expiresAt).getTime();
+        return { isRevoked: record.isRevoked, expiresAtMs };
+      };
+      const session =
+        typeof this.cache?.getOrSetVersioned === 'function'
+          ? await this.cache.getOrSetVersioned(
+              `auth:sessver:${payload.sub}`,
+              `auth:sess:${payload.sid}`,
+              25,
+              fetchSession,
+            )
+          : typeof this.cache?.getOrSet === 'function'
+            ? await this.cache.getOrSet(`auth:sess:${payload.sid}`, 25, fetchSession)
+            : await fetchSession();
+      if (!session || session.isRevoked || session.expiresAtMs < Date.now()) {
         throw new UnauthorizedException('Session has been revoked or expired.');
       }
     }

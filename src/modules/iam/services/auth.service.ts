@@ -10,6 +10,7 @@ import {
   Injectable,
   InternalServerErrorException,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 /**
@@ -43,6 +44,7 @@ import { PasswordService } from './password.service.js';
  * @architecture Injected into `AuthController` and exported by `IamModule`; persists users, sessions, and linked emails in PostgreSQL via `PrismaService`, hashes passwords with `PasswordService`, and manages OTP/challenge state via `OtpService`.
  */
 import { OtpService } from './otp.service.js';
+import { CacheService } from '../../../common/cache/cache.service.js';
 /**
  * @file auth.service.ts
  * @description Core Identity & Access Management (IAM) service for domain resolution, OTP/password/OAuth login, account linking, session rotation, and workspace switching.
@@ -143,7 +145,35 @@ export class AuthService {
     private readonly passwordService: PasswordService,
     private readonly otpService: OtpService,
     private readonly jwtService: JwtService,
+    @Optional() private readonly cache?: CacheService,
   ) {}
+
+  /**
+   * Invalidates cached user/profile/session entries across L1 and Redis immediately
+   * whenever credentials, sessions, profile fields, or permissions change.
+   */
+  async invalidateUserAuthCache(
+    userId: string,
+    sessionId?: string,
+    invalidateSessions = false,
+  ): Promise<void> {
+    if (!this.cache) return;
+    await Promise.all([
+      typeof this.cache.del === 'function' ? this.cache.del(`auth:user:${userId}`) : Promise.resolve(),
+      typeof this.cache.del === 'function'
+        ? this.cache.del(`auth:optuser:${userId}`)
+        : Promise.resolve(),
+      typeof this.cache.bumpVersion === 'function'
+        ? this.cache.bumpVersion(`auth:profile:ver:${userId}`, 7 * 24 * 3600)
+        : Promise.resolve(),
+      (invalidateSessions || sessionId) && typeof this.cache.bumpVersion === 'function'
+        ? this.cache.bumpVersion(`auth:sessver:${userId}`, 7 * 24 * 3600)
+        : Promise.resolve(),
+      sessionId && typeof this.cache.del === 'function'
+        ? this.cache.del(`auth:sess:${sessionId}`)
+        : Promise.resolve(),
+    ]);
+  }
 
   /**
    * Converts a database user record into the sanitized client payload, preserving the active login email
@@ -919,6 +949,7 @@ export class AuthService {
         { email: updated.email },
         { email: normalized, kind: 'INSTITUTIONAL' },
       ]);
+      await this.invalidateUserAuthCache(updated.id);
 
       const { accessToken, refreshToken } = await this.issueAuthSession(
         updated.id,
@@ -1037,6 +1068,13 @@ export class AuthService {
 
       return updatedTarget;
     });
+
+    await Promise.all([
+      this.invalidateUserAuthCache(mergedUser.id),
+      sourceUser.id !== mergedUser.id
+        ? this.invalidateUserAuthCache(sourceUser.id)
+        : Promise.resolve(),
+    ]);
 
     const activeLoginEmail = me.email;
     const { accessToken, refreshToken } = await this.issueAuthSession(
@@ -1196,80 +1234,88 @@ export class AuthService {
    * Loads the authenticated user's profile, academic metadata, and linked sign-in emails for `GET /auth/me`.
    */
   async getProfile(userId: string, sessionEmail?: string) {
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        email: true,
-        username: true,
-        fullName: true,
-        avatarUrl: true,
-        bio: true,
-        phone: true,
-        branch: true,
-        batch: true,
-        rollNumber: true,
-        semester: true,
-        section: true,
-        cgpa: true,
-        skills: true,
-        githubUrl: true,
-        linkedinUrl: true,
-        role: true,
-        activeWorkspaceMode: true,
-        activeOrganizationId: true,
-        isClientEnabled: true,
-        isFreelancerEnabled: true,
-        isTwoFactorEnabled: true,
-        universityId: true,
-        institutionalEmail: true,
-        isEmailVerified: true,
-        university: { select: { id: true, name: true, shortCode: true } },
-      },
-    });
+    const loadProfile = async () => {
+      const user = await this.prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true,
+          email: true,
+          username: true,
+          fullName: true,
+          avatarUrl: true,
+          bio: true,
+          phone: true,
+          branch: true,
+          batch: true,
+          rollNumber: true,
+          semester: true,
+          section: true,
+          cgpa: true,
+          skills: true,
+          githubUrl: true,
+          linkedinUrl: true,
+          role: true,
+          activeWorkspaceMode: true,
+          activeOrganizationId: true,
+          isClientEnabled: true,
+          isFreelancerEnabled: true,
+          isTwoFactorEnabled: true,
+          universityId: true,
+          institutionalEmail: true,
+          isEmailVerified: true,
+          university: { select: { id: true, name: true, shortCode: true } },
+        },
+      });
 
-    if (!user) throw new UnauthorizedException('User no longer exists.');
+      if (!user) throw new UnauthorizedException('User no longer exists.');
 
-    // Step 1: Safely load linked email aliases (returns empty array on legacy mocks without `userLinkedEmail`).
-    let linkedEmails: Array<{ id: string; email: string; kind: string; createdAt: Date }> = [];
-    try {
-      const repo = (this.prisma as any).userLinkedEmail;
-      if (repo?.findMany) {
-        linkedEmails = await repo.findMany({
-          where: { userId },
-          select: { id: true, email: true, kind: true, createdAt: true },
-          orderBy: { createdAt: 'asc' },
-        });
+      // Step 1: Safely load linked email aliases (returns empty array on legacy mocks without `userLinkedEmail`).
+      let linkedEmails: Array<{ id: string; email: string; kind: string; createdAt: Date }> = [];
+      try {
+        const repo = (this.prisma as any).userLinkedEmail;
+        if (repo?.findMany) {
+          linkedEmails = await repo.findMany({
+            where: { userId },
+            select: { id: true, email: true, kind: true, createdAt: true },
+            orderBy: { createdAt: 'asc' },
+          });
+        }
+      } catch {
+        linkedEmails = [];
       }
-    } catch {
-      linkedEmails = [];
-    }
 
-    // Step 2: Keep displaying whichever verified alias the user logged in with on this session.
-    // Preserve the email used for the current login session (primary, campus, or linked Gmail alias).
-    const activeLoginEmail =
-      sessionEmail &&
-      (sessionEmail === user.email ||
-        sessionEmail === user.institutionalEmail ||
-        linkedEmails.some((le) => le.email === sessionEmail))
-        ? sessionEmail
-        : user.email;
+      // Step 2: Keep displaying whichever verified alias the user logged in with on this session.
+      // Preserve the email used for the current login session (primary, campus, or linked Gmail alias).
+      const activeLoginEmail =
+        sessionEmail &&
+        (sessionEmail === user.email ||
+          sessionEmail === user.institutionalEmail ||
+          linkedEmails.some((le) => le.email === sessionEmail))
+          ? sessionEmail
+          : user.email;
 
-    return {
-      ...this.serializeAuthUser(user, activeLoginEmail),
-      primaryEmail: user.email,
-      linkedEmails,
-      bio: user.bio,
-      phone: user.phone,
-      batch: user.batch,
-      rollNumber: user.rollNumber,
-      semester: user.semester,
-      section: user.section,
-      cgpa: user.cgpa,
-      skills: user.skills,
-      githubUrl: user.githubUrl,
-      linkedinUrl: user.linkedinUrl,
+      return {
+        ...this.serializeAuthUser(user, activeLoginEmail),
+        primaryEmail: user.email,
+        linkedEmails,
+        bio: user.bio,
+        phone: user.phone,
+        batch: user.batch,
+        rollNumber: user.rollNumber,
+        semester: user.semester,
+        section: user.section,
+        cgpa: user.cgpa,
+        skills: user.skills,
+        githubUrl: user.githubUrl,
+        linkedinUrl: user.linkedinUrl,
+      };
     };
+
+    if (typeof this.cache?.getOrSetVersioned === 'function') {
+      const subKey = `auth:profile:${userId}:${(sessionEmail || 'primary').toLowerCase().trim()}`;
+      return this.cache.getOrSetVersioned(`auth:profile:ver:${userId}`, subKey, 20, loadProfile);
+    }
+    return loadProfile();
   }
 
   /**
@@ -1348,6 +1394,8 @@ export class AuthService {
     data,
   });
 
+  await this.invalidateUserAuthCache(userId);
+
   // Return the updated profile using the same response structure as GET /me.
   return this.getProfile(userId, sessionEmail);
 }
@@ -1383,6 +1431,7 @@ export class AuthService {
     }
 
     // Step 2: Issue fresh tokens with `universityId: null` so subsequent requests immediately drop campus claims.
+    await this.invalidateUserAuthCache(userId);
     const { accessToken, refreshToken } = await this.issueAuthSession(
       updated.id,
       updated.email,
@@ -1550,6 +1599,13 @@ export class AuthService {
       ]);
     }
 
+    await Promise.all([
+      this.invalidateUserAuthCache(userId),
+      existingOwner && existingOwner.id !== userId
+        ? this.invalidateUserAuthCache(existingOwner.id)
+        : Promise.resolve(),
+    ]);
+
     return {
       message: `${normalized} connected! You can now sign in with this Gmail across Web, Mobile, and Desktop.`,
       ...(await this.listLinkedEmails(userId)),
@@ -1582,6 +1638,7 @@ export class AuthService {
     }
 
     await repo.delete({ where: { id: emailId } });
+    await this.invalidateUserAuthCache(userId);
     return {
       message: `Removed ${record.email} from linked sign-in emails.`,
       ...(await this.listLinkedEmails(userId)),
@@ -1963,8 +2020,31 @@ export class AuthService {
       return cached.sessionPromise;
     }
 
-    // Step 3: Perform atomic DB lookup, token-reuse detection, revocation, and new session creation.
+    // Step 3: Check Redis shared grace cache (survives Render restarts/cold starts) before DB lookup,
+    // then perform atomic DB lookup, token-reuse detection, revocation, and new session creation.
     const sessionPromise = (async () => {
+      if (typeof this.cache?.get === 'function') {
+        const remoteGrace = await this.cache.get<{
+          userId?: string;
+          accessToken: string;
+          refreshToken: string;
+          sessionId?: string;
+          rotatedAt?: number;
+        }>(`auth:grace:${incomingHash}`);
+        if (remoteGrace?.accessToken && remoteGrace?.refreshToken) {
+          const revokedAllAt = remoteGrace.userId
+            ? await this.cache.get<number>(`auth:revoked_all:${remoteGrace.userId}`)
+            : null;
+          if (!revokedAllAt || (remoteGrace.rotatedAt ?? 0) > revokedAllAt) {
+            return {
+              accessToken: remoteGrace.accessToken,
+              refreshToken: remoteGrace.refreshToken,
+              sessionId: remoteGrace.sessionId || '',
+            };
+          }
+        }
+      }
+
       const existingSession = await this.prisma.session.findUnique({
         where: { refreshTokenHash: incomingHash },
         include: {
@@ -1984,13 +2064,20 @@ export class AuthService {
         throw new UnauthorizedException('Invalid or expired refresh session');
       }
 
-      if (existingSession.isRevoked || existingSession.expiresAt < new Date()) {
-        // Security Incident: Only triggered outside the 15s multi-tab grace window
+      const expiresAtMs =
+        existingSession.expiresAt instanceof Date
+          ? existingSession.expiresAt.getTime()
+          : new Date(existingSession.expiresAt).getTime();
+
+      if (existingSession.isRevoked || expiresAtMs < Date.now()) {
+        // Security Incident: Only triggered outside the 20s multi-tab/restart grace window
         // Why: Reuse of an already-rotated token suggests theft, so revoke ALL sessions for that user.
         await this.prisma.session.updateMany({
           where: { userId: existingSession.userId },
           data: { isRevoked: true },
         });
+        await this.cache?.set?.(`auth:revoked_all:${existingSession.userId}`, Date.now(), 30);
+        await this.invalidateUserAuthCache(existingSession.userId, existingSession.id);
         throw new UnauthorizedException('Session revoked due to token reuse detection');
       }
 
@@ -1998,8 +2085,9 @@ export class AuthService {
         where: { id: existingSession.id },
         data: { isRevoked: true },
       });
+      await this.invalidateUserAuthCache(existingSession.userId, existingSession.id);
 
-      return this.createSession(
+      const issued = await this.createSession(
         existingSession.user.id,
         existingSession.user.email,
         existingSession.user.role,
@@ -2008,11 +2096,27 @@ export class AuthService {
         deviceInfo,
         ipAddress,
       );
+
+      if (typeof this.cache?.set === 'function') {
+        await this.cache.set(
+          `auth:grace:${incomingHash}`,
+          {
+            userId: existingSession.userId,
+            accessToken: issued.accessToken,
+            refreshToken: issued.refreshToken,
+            sessionId: issued.sessionId,
+            rotatedAt: Date.now(),
+          },
+          20,
+        );
+      }
+
+      return issued;
     })();
 
-    // Step 4: Cache the in-flight rotation for 15 seconds; evict immediately if rotation fails.
+    // Step 4: Cache the in-flight rotation for 20 seconds; evict immediately if rotation fails.
     AuthService.refreshGraceCache.set(incomingHash, {
-      expiresAt: now + 15_000,
+      expiresAt: now + 20_000,
       sessionPromise,
     });
 
@@ -2036,20 +2140,55 @@ export class AuthService {
       .update(rawRefreshToken)
       .digest('hex');
 
+    AuthService.refreshGraceCache.delete(hash);
+    await this.cache?.del?.(`auth:grace:${hash}`);
+
+    const sessionRepo = (this.prisma as any).session;
+    const existing =
+      typeof sessionRepo?.findUnique === 'function'
+        ? await sessionRepo
+            .findUnique({
+              where: { refreshTokenHash: hash },
+              select: { id: true, userId: true },
+            })
+            .catch(() => null)
+        : null;
+
     await this.prisma.session.updateMany({
       where: { refreshTokenHash: hash },
       data: { isRevoked: true },
     });
+
+    if (existing?.userId) {
+      await this.invalidateUserAuthCache(existing.userId, existing.id);
+    }
   }
 
   /**
    * Revokes all active sessions across all devices for an account.
    */
   async revokeAllUserSessions(userId: string) {
+    const sessionRepo = (this.prisma as any).session;
+    const activeSessions: Array<{ id: string }> =
+      typeof sessionRepo?.findMany === 'function'
+        ? await sessionRepo
+            .findMany({
+              where: { userId, isRevoked: false },
+              select: { id: true },
+            })
+            .catch(() => [])
+        : [];
+
     await this.prisma.session.updateMany({
       where: { userId },
       data: { isRevoked: true },
     });
+
+    await this.cache?.set?.(`auth:revoked_all:${userId}`, Date.now(), 30);
+    await Promise.all([
+      this.invalidateUserAuthCache(userId, undefined, true),
+      ...activeSessions.map((s) => this.cache?.del?.(`auth:sess:${s.id}`) ?? Promise.resolve()),
+    ]);
   }
 
   /**
@@ -2139,6 +2278,8 @@ export class AuthService {
       },
     });
 
+    await this.invalidateUserAuthCache(userId);
+
     return {
       activeWorkspaceMode: updated.activeWorkspaceMode,
       activeOrganizationId: updated.activeOrganizationId ?? null,
@@ -2189,6 +2330,8 @@ export class AuthService {
         data: { isRevoked: true },
       });
     }
+
+    await this.invalidateUserAuthCache(userId, sessionId);
 
     return { revoked: true, sessionId };
   }

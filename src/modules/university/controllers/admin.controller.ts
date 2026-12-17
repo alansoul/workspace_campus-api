@@ -8,6 +8,7 @@ import {
   Body,
   Controller,
   Get,
+  Optional,
   Param,
   Patch,
   UseGuards,
@@ -18,6 +19,7 @@ import { Roles } from '../../iam/decorators/roles.decorator.js';
 import { CurrentUser } from '../../iam/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../../iam/guards/jwt-auth.guard.js';
 import { PrismaService } from '../../../prisma.service.js';
+import { CacheService } from '../../../common/cache/cache.service.js';
 
 /**
  * Controller handling university-scoped administrative operations.
@@ -26,8 +28,11 @@ import { PrismaService } from '../../../prisma.service.js';
 @Controller('admin')
 @UseGuards(JwtAuthGuard, RolesGuard)
 export class AdminController {
-  /** Injects PrismaService for direct tenant-scoped database queries. */
-  constructor(private readonly prisma: PrismaService) {}
+  /** Injects PrismaService for direct tenant-scoped database queries and optional CacheService to reduce Neon hits. */
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly cache?: CacheService,
+  ) {}
 
   /**
    * Fetches the university profile, verified domains, and high-level activity counts
@@ -36,53 +41,64 @@ export class AdminController {
   @Get('overview')
   @Roles('ADMIN', 'SUPER_ADMIN')
   async getOverview(@CurrentUser() user: AuthenticatedUser) {
-    // Step 1: Run all tenant-scoped profile and count queries concurrently to minimize response latency.
-    const [
-      university,
-      studentCount,
-      noteCount,
-      gigCount,
-      noticeCount,
-      eventCount,
-      pendingComplaintsCount,
-    ] = await Promise.all([
-      this.prisma.university.findUnique({
-        where: { id: user.universityId },
-        include: { domains: true },
-      }),
-      this.prisma.user.count({
-        where: { universityId: user.universityId, role: 'STUDENT' },
-      }),
-      this.prisma.note.count({
-        where: { universityId: user.universityId },
-      }),
-      this.prisma.gig.count({
-        where: { universityId: user.universityId },
-      }),
-      // Why: Cast prisma to any for models accessed via dynamic Prisma delegate names.
-      (this.prisma as any).notice.count({
-        where: { universityId: user.universityId },
-      }),
-      (this.prisma as any).campusEvent.count({
-        where: { universityId: user.universityId },
-      }),
-      this.prisma.complaint.count({
-        where: { universityId: user.universityId, status: { not: 'RESOLVED' } },
-      }),
-    ]);
+    const computeOverview = async () => {
+      // Step 1: Run all tenant-scoped profile and count queries concurrently to minimize response latency.
+      const [
+        university,
+        studentCount,
+        noteCount,
+        gigCount,
+        noticeCount,
+        eventCount,
+        pendingComplaintsCount,
+      ] = await Promise.all([
+        this.prisma.university.findUnique({
+          where: { id: user.universityId },
+          include: { domains: true },
+        }),
+        this.prisma.user.count({
+          where: { universityId: user.universityId, role: 'STUDENT' },
+        }),
+        this.prisma.note.count({
+          where: { universityId: user.universityId },
+        }),
+        this.prisma.gig.count({
+          where: { universityId: user.universityId },
+        }),
+        // Why: Cast prisma to any for models accessed via dynamic Prisma delegate names.
+        (this.prisma as any).notice.count({
+          where: { universityId: user.universityId },
+        }),
+        (this.prisma as any).campusEvent.count({
+          where: { universityId: user.universityId },
+        }),
+        this.prisma.complaint.count({
+          where: { universityId: user.universityId, status: { not: 'RESOLVED' } },
+        }),
+      ]);
 
-    // Step 2: Return the university info alongside aggregated dashboard metrics.
-    return {
-      university,
-      metrics: {
-        totalStudents: studentCount,
-        totalNotes: noteCount,
-        totalGigs: gigCount,
-        totalNotices: noticeCount,
-        totalEvents: eventCount,
-        pendingComplaints: pendingComplaintsCount,
-      },
+      // Step 2: Return the university info alongside aggregated dashboard metrics.
+      return {
+        university,
+        metrics: {
+          totalStudents: studentCount,
+          totalNotes: noteCount,
+          totalGigs: gigCount,
+          totalNotices: noticeCount,
+          totalEvents: eventCount,
+          pendingComplaints: pendingComplaintsCount,
+        },
+      };
     };
+
+    if (typeof this.cache?.getOrSet === 'function') {
+      return this.cache.getOrSet(
+        `univ:admin:overview:${user.universityId}`,
+        20,
+        computeOverview,
+      );
+    }
+    return computeOverview();
   }
 
   /**
@@ -131,11 +147,22 @@ export class AdminController {
       throw new BadRequestException('User not found in your university.');
     }
     // Step 3: Persist the updated status and return safe account fields.
-    return this.prisma.user.update({
+    const updated = await this.prisma.user.update({
       where: { id },
       data: { status: body.status },
       select: { id: true, fullName: true, email: true, role: true, status: true },
     });
+    if (this.cache) {
+      await Promise.all([
+        this.cache.del?.(`auth:user:${id}`) ?? Promise.resolve(),
+        this.cache.del?.(`auth:optuser:${id}`) ?? Promise.resolve(),
+        this.cache.bumpVersion?.(`auth:profile:ver:${id}`) ?? Promise.resolve(),
+        this.cache.bumpVersion?.(`auth:sessver:${id}`) ?? Promise.resolve(),
+        this.cache.del?.(`univ:admin:overview:${user.universityId}`) ?? Promise.resolve(),
+      ]);
+      this.cache.invalidatePrefix?.('admin:overview:');
+    }
+    return updated;
   }
 
   /**
@@ -156,9 +183,16 @@ export class AdminController {
       throw new BadRequestException('Complaint not found in your university.');
     }
     // Step 2: Apply the new resolution status.
-    return this.prisma.complaint.update({
+    const updated = await this.prisma.complaint.update({
       where: { id },
       data: { status: body.status },
     });
+    if (this.cache) {
+      await Promise.all([
+        this.cache.del?.(`univ:admin:overview:${user.universityId}`) ?? Promise.resolve(),
+        this.cache.bumpVersion?.(`univ:ver:${user.universityId}`) ?? Promise.resolve(),
+      ]);
+    }
+    return updated;
   }
 }

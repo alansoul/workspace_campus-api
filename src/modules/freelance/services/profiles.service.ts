@@ -10,10 +10,12 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service.js';
 import { toJsonSafe } from '../../../common/utils/bigint-json.util.js';
+import { CacheService } from '../../../common/cache/cache.service.js';
 import {
   ListTalentQueryDto,
   PublishFreelancerProfileDto,
@@ -108,7 +110,21 @@ const PUBLIC_TALENT_USER_SELECT = {
  */
 @Injectable()
 export class ProfilesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly cache?: CacheService,
+  ) {}
+
+  /** Invalidates IAM user/profile and student profile caches when avatar/bio/capabilities update. */
+  private async invalidateProfileCaches(userId: string): Promise<void> {
+    if (!this.cache) return;
+    await Promise.all([
+      this.cache.del?.(`auth:user:${userId}`) ?? Promise.resolve(),
+      this.cache.del?.(`auth:optuser:${userId}`) ?? Promise.resolve(),
+      this.cache.bumpVersion?.(`auth:profile:ver:${userId}`, 7 * 24 * 3600) ?? Promise.resolve(),
+      this.cache.bumpVersion?.(`acad:profile:ver:${userId}`, 7 * 24 * 3600) ?? Promise.resolve(),
+    ]);
+  }
 
   /**
    * Returns unified Client + Freelancer profile details for the signed-in account.
@@ -463,6 +479,8 @@ export class ProfilesService {
       },
     });
 
+    await this.invalidateProfileCaches(userId);
+
     return toJsonSafe({
       ...profile,
       completeness,
@@ -516,6 +534,8 @@ export class ProfilesService {
       where: { id: userId },
       data: { isClientEnabled: true },
     });
+
+    await this.invalidateProfileCaches(userId);
 
     return toJsonSafe(profile);
   }

@@ -11,6 +11,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import {
   AccountStatus,
@@ -26,7 +27,9 @@ import { PrismaService } from '../../../prisma.service.js';
 import { toJsonSafe } from '../../../common/utils/bigint-json.util.js';
 import { LedgerService } from '../../finance/services/ledger.service.js';
 import type { AuthenticatedUser } from '../../iam/guards/jwt-auth.guard.js';
+import { CacheService } from '../../../common/cache/cache.service.js';
 import { AdminSystemHealthService } from './admin-system-health.service.js';
+import { AdminAuditArchiveStore } from '../stores/admin-audit-archive.store.js';
 import {
   AddUniversityDomainDto,
   AssignStaffRoleDto,
@@ -108,12 +111,100 @@ function sanitizeSlug(input: string): string {
  */
 @Injectable()
 export class AdminGovernanceService {
-  /** Injects Prisma for database queries/transactions, LedgerService for escrow/fee balances, and system health probes. */
+  private auditBackfillStarted = false;
+
+  /** Injects Prisma for database queries/transactions, LedgerService for escrow/fee balances, system health probes, and optional Redis/Mongo accelerators. */
   constructor(
     private readonly prisma: PrismaService,
     private readonly ledgerService: LedgerService,
     private readonly systemHealthService: AdminSystemHealthService,
+    @Optional() private readonly cache?: CacheService,
+    @Optional() private readonly auditArchive?: AdminAuditArchiveStore,
   ) {}
+
+  /** Invalidates cached IAM user, profile, and optional session keys immediately on governance changes. */
+  private async invalidateAuthUserCache(
+    userId: string,
+    sessionIds?: string[],
+    markRevokedAll = false,
+  ): Promise<void> {
+    if (!this.cache) return;
+    await Promise.all([
+      this.cache.del?.(`auth:user:${userId}`) ?? Promise.resolve(),
+      this.cache.del?.(`auth:optuser:${userId}`) ?? Promise.resolve(),
+      this.cache.bumpVersion?.(`auth:profile:ver:${userId}`, 7 * 24 * 3600) ?? Promise.resolve(),
+      markRevokedAll
+        ? (this.cache.set?.(`auth:revoked_all:${userId}`, Date.now(), 30) ?? Promise.resolve())
+        : Promise.resolve(),
+      markRevokedAll || (sessionIds && sessionIds.length > 0)
+        ? (this.cache.bumpVersion?.(`auth:sessver:${userId}`, 7 * 24 * 3600) ?? Promise.resolve())
+        : Promise.resolve(),
+      ...(sessionIds ?? []).map((sid) => this.cache?.del?.(`auth:sess:${sid}`) ?? Promise.resolve()),
+    ]);
+  }
+
+  /** Mirrors committed audit log entries to MongoDB asynchronously and invalidates cached overview/audit views. */
+  private async onAuditCommitted(log: any): Promise<void> {
+    if (log?.id && typeof this.auditArchive?.recordLog === 'function') {
+      this.auditArchive.recordLog({
+        id: log.id,
+        actorId: log.actorId ?? null,
+        action: log.action,
+        targetType: log.targetType,
+        targetId: log.targetId,
+        metadata: (log.metadata as Record<string, unknown> | null) ?? null,
+        createdAt: log.createdAt,
+      });
+    }
+    this.cache?.invalidatePrefix?.('admin:overview:');
+    this.cache?.invalidatePrefix?.('univ:admin:overview:');
+    if (typeof this.cache?.bumpVersion === 'function') {
+      await this.cache.bumpVersion('admin:audit:ver', 7 * 24 * 3600);
+    }
+  }
+
+  /** Performs a one-time non-blocking backfill of historical Postgres AuditLog rows into MongoDB. */
+  private triggerAuditBackfillIfNeeded(): void {
+    if (
+      this.auditBackfillStarted ||
+      typeof this.auditArchive?.backfillLogs !== 'function' ||
+      typeof this.auditArchive?.hasSyncedArchive !== 'function'
+    ) {
+      return;
+    }
+    this.auditBackfillStarted = true;
+    void (async () => {
+      try {
+        const synced = await this.auditArchive!.hasSyncedArchive();
+        if (synced) return;
+        const [total, rows] = await Promise.all([
+          this.prisma.auditLog.count(),
+          this.prisma.auditLog.findMany({
+            orderBy: { createdAt: 'desc' },
+            take: 1000,
+            include: {
+              actor: { select: { id: true, fullName: true, email: true, role: true } },
+            },
+          }),
+        ]);
+        await this.auditArchive!.backfillLogs(
+          rows.map((r) => ({
+            id: r.id,
+            actorId: r.actorId,
+            action: r.action,
+            targetType: r.targetType,
+            targetId: r.targetId,
+            metadata: (r.metadata as Record<string, unknown> | null) ?? null,
+            actor: r.actor ?? null,
+            createdAt: r.createdAt,
+          })),
+          total <= 1000,
+        );
+      } catch {
+        /* fail open */
+      }
+    })();
+  }
 
   /**
    * Returns the actor's university ID when they are a `CAMPUS_ADMIN`, or `null` for global platform roles.
@@ -174,6 +265,7 @@ export class AdminGovernanceService {
   async getPlatformOverview(actor: AuthenticatedUser) {
     // Step 1: Determine campus isolation scope and 30-day lookback window for active users.
     const scopedUniId = this.assertCampusScope(actor);
+    const computeOverview = async () => {
     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
     const userScopeWhere: Prisma.UserWhereInput = scopedUniId
@@ -418,6 +510,16 @@ export class AdminGovernanceService {
       activityFeed,
       systemHealth,
     });
+    };
+
+    if (typeof this.cache?.getOrSet === 'function') {
+      return this.cache.getOrSet(
+        `admin:overview:${scopedUniId || 'global'}`,
+        15,
+        computeOverview,
+      );
+    }
+    return computeOverview();
   }
 
   /**
@@ -658,7 +760,20 @@ export class AdminGovernanceService {
       throw new BadRequestException('You cannot suspend or ban your own active admin account.');
     }
 
+    const shouldRevokeSessions =
+      dto.status === AccountStatus.SUSPENDED ||
+      dto.status === AccountStatus.BANNED ||
+      dto.status === AccountStatus.DEACTIVATED;
+
+    const existingSessions: Array<{ id: string }> =
+      shouldRevokeSessions && typeof (this.prisma as any).session?.findMany === 'function'
+        ? await (this.prisma as any).session
+            .findMany({ where: { userId, isRevoked: false }, select: { id: true } })
+            .catch(() => [])
+        : [];
+
     // Step 2: Persist governance changes, revoke active sessions if suspended/banned/deactivated, and log the action.
+    let auditEntry: any = null;
     const updated = await this.prisma.$transaction(async (tx) => {
       const next = await tx.user.update({
         where: { id: userId },
@@ -688,11 +803,6 @@ export class AdminGovernanceService {
         },
       });
 
-      const shouldRevokeSessions =
-        dto.status === AccountStatus.SUSPENDED ||
-        dto.status === AccountStatus.BANNED ||
-        dto.status === AccountStatus.DEACTIVATED;
-
       if (shouldRevokeSessions) {
         await tx.session.updateMany({
           where: { userId, isRevoked: false },
@@ -700,7 +810,7 @@ export class AdminGovernanceService {
         });
       }
 
-      await tx.auditLog.create({
+      auditEntry = await tx.auditLog.create({
         data: {
           actorId: actor.sub,
           action: 'USER_GOVERNANCE_UPDATED',
@@ -720,6 +830,15 @@ export class AdminGovernanceService {
 
       return next;
     });
+
+    await Promise.all([
+      this.invalidateAuthUserCache(
+        userId,
+        existingSessions.map((s) => s.id),
+        shouldRevokeSessions,
+      ),
+      this.onAuditCommitted(auditEntry),
+    ]);
 
     return toJsonSafe(updated);
   }
@@ -743,6 +862,7 @@ export class AdminGovernanceService {
     this.assertCanModifyTargetUser(actor, target);
 
     // Step 2: Update verification flag and record audit event in a single transaction.
+    let auditEntry: any = null;
     const updated = await this.prisma.$transaction(async (tx) => {
       const next = await tx.user.update({
         where: { id: userId },
@@ -750,7 +870,7 @@ export class AdminGovernanceService {
         select: { id: true, fullName: true, email: true, isEmailVerified: true },
       });
 
-      await tx.auditLog.create({
+      auditEntry = await tx.auditLog.create({
         data: {
           actorId: actor.sub,
           action: dto.verified ? 'STUDENT_VERIFIED' : 'STUDENT_VERIFICATION_REVOKED',
@@ -761,6 +881,11 @@ export class AdminGovernanceService {
       });
       return next;
     });
+
+    await Promise.all([
+      this.invalidateAuthUserCache(userId),
+      this.onAuditCommitted(auditEntry),
+    ]);
 
     return toJsonSafe(updated);
   }
@@ -782,8 +907,17 @@ export class AdminGovernanceService {
     }
     this.assertCanModifyTargetUser(actor, target);
 
+    const targetSessions: Array<{ id: string }> = sessionId
+      ? [{ id: sessionId }]
+      : typeof (this.prisma as any).session?.findMany === 'function'
+        ? await (this.prisma as any).session
+            .findMany({ where: { userId, isRevoked: false }, select: { id: true } })
+            .catch(() => [])
+        : [];
+
     // Step 1: Mark matching unrevoked sessions as revoked and record an audit log entry.
-    return this.prisma.$transaction(async (tx) => {
+    let auditEntry: any = null;
+    const result = await this.prisma.$transaction(async (tx) => {
       const res = await tx.session.updateMany({
         where: {
           userId,
@@ -793,7 +927,7 @@ export class AdminGovernanceService {
         data: { isRevoked: true },
       });
 
-      await tx.auditLog.create({
+      auditEntry = await tx.auditLog.create({
         data: {
           actorId: actor.sub,
           action: 'SESSION_REVOKED_BY_ADMIN',
@@ -805,6 +939,17 @@ export class AdminGovernanceService {
 
       return { revokedCount: res.count };
     });
+
+    await Promise.all([
+      this.invalidateAuthUserCache(
+        userId,
+        targetSessions.map((s) => s.id),
+        !sessionId,
+      ),
+      this.onAuditCommitted(auditEntry),
+    ]);
+
+    return result;
   }
 
   /**
@@ -871,6 +1016,7 @@ export class AdminGovernanceService {
     }
 
     // Step 2: Update the student profile (defaulting approval validity to 365 days), sync user flag, and audit.
+    let auditEntry: any = null;
     const updated = await this.prisma.$transaction(async (tx) => {
       const nextProfile = await (tx as any).studentProfile.update({
         where: { userId },
@@ -896,7 +1042,7 @@ export class AdminGovernanceService {
         data: { isEmailVerified: dto.status === 'APPROVED' },
       });
 
-      await tx.auditLog.create({
+      auditEntry = await tx.auditLog.create({
         data: {
           actorId: actor.sub,
           action: `STUDENT_ID_${dto.status}`,
@@ -908,6 +1054,15 @@ export class AdminGovernanceService {
 
       return nextProfile;
     });
+
+    await Promise.all([
+      this.invalidateAuthUserCache(userId),
+      this.onAuditCommitted(auditEntry),
+      updated?.universityId
+        ? (this.cache?.bumpVersion?.(`univ:ver:${updated.universityId}`) ?? Promise.resolve())
+        : Promise.resolve(),
+      this.cache?.bumpVersion?.(`acad:user:ver:${userId}`) ?? Promise.resolve(),
+    ]);
 
     return toJsonSafe(updated);
   }
@@ -959,6 +1114,7 @@ export class AdminGovernanceService {
     }
 
     // Step 4: Persist the new role and audit the change atomically.
+    let auditEntry: any = null;
     const updated = await this.prisma.$transaction(async (tx) => {
       const next = await tx.user.update({
         where: { id: userId },
@@ -975,7 +1131,7 @@ export class AdminGovernanceService {
         },
       });
 
-      await tx.auditLog.create({
+      auditEntry = await tx.auditLog.create({
         data: {
           actorId: actor.sub,
           action: 'STAFF_ROLE_UPDATED',
@@ -991,6 +1147,11 @@ export class AdminGovernanceService {
 
       return next;
     });
+
+    await Promise.all([
+      this.invalidateAuthUserCache(userId),
+      this.onAuditCommitted(auditEntry),
+    ]);
 
     return toJsonSafe(updated);
   }
@@ -1039,12 +1200,13 @@ export class AdminGovernanceService {
     if (!existing) throw new NotFoundException('Agency organization not found.');
 
     // Atomically update verification state and record an immutable audit entry.
-    return this.prisma.$transaction(async (tx) => {
+    let auditEntry: any = null;
+    const saved = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.organization.update({
         where: { id: orgId },
         data: { isVerified: verified },
       });
-      await tx.auditLog.create({
+      auditEntry = await tx.auditLog.create({
         data: {
           actorId: actor.sub,
           action: verified ? 'AGENCY_VERIFIED' : 'AGENCY_UNVERIFIED',
@@ -1054,6 +1216,8 @@ export class AdminGovernanceService {
       });
       return toJsonSafe(updated);
     });
+    await this.onAuditCommitted(auditEntry);
+    return saved;
   }
 
   /**
@@ -1087,12 +1251,13 @@ export class AdminGovernanceService {
     if (!uni) throw new NotFoundException('University not found.');
 
     // Atomically change status and preserve previous/next values in the audit metadata.
-    return this.prisma.$transaction(async (tx) => {
+    let auditEntry: any = null;
+    const saved = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.university.update({
         where: { id: universityId },
         data: { status: dto.status },
       });
-      await tx.auditLog.create({
+      auditEntry = await tx.auditLog.create({
         data: {
           actorId: actor.sub,
           action: 'UNIVERSITY_STATUS_UPDATED',
@@ -1103,6 +1268,8 @@ export class AdminGovernanceService {
       });
       return toJsonSafe(updated);
     });
+    await this.onAuditCommitted(auditEntry);
+    return saved;
   }
 
   /**
@@ -1122,7 +1289,8 @@ export class AdminGovernanceService {
     if (existing) throw new ConflictException('Domain is already registered.');
 
     // Step 2: Create the domain record and audit entry together.
-    return this.prisma.$transaction(async (tx) => {
+    let auditEntry: any = null;
+    const saved = await this.prisma.$transaction(async (tx) => {
       const created = await tx.universityDomain.create({
         data: {
           universityId,
@@ -1130,7 +1298,7 @@ export class AdminGovernanceService {
           isVerified: dto.isVerified ?? true,
         },
       });
-      await tx.auditLog.create({
+      auditEntry = await tx.auditLog.create({
         data: {
           actorId: actor.sub,
           action: 'UNIVERSITY_DOMAIN_ADDED',
@@ -1141,6 +1309,8 @@ export class AdminGovernanceService {
       });
       return toJsonSafe(created);
     });
+    await this.onAuditCommitted(auditEntry);
+    return saved;
   }
 
   // ---------------------------------------------------------------------------
@@ -1274,7 +1444,8 @@ export class AdminGovernanceService {
     dto: ModerateMarketplaceEntityDto,
   ) {
     const moderated = dto.action === 'MODERATE';
-    return this.prisma.$transaction(async (tx) => {
+    let auditEntry: any = null;
+    const saved = await this.prisma.$transaction(async (tx) => {
       let updated: unknown;
 
       // Step 1: Apply moderation state to the matching entity table (enforcing campus isolation on jobs/services).
@@ -1342,7 +1513,7 @@ export class AdminGovernanceService {
       }
 
       // Step 3: Append an immutable moderation audit entry before committing.
-      await tx.auditLog.create({
+      auditEntry = await tx.auditLog.create({
         data: {
           actorId: actor.sub,
           action: `MARKETPLACE_${dto.entityType}_${dto.action}`,
@@ -1354,20 +1525,32 @@ export class AdminGovernanceService {
 
       return toJsonSafe(updated);
     });
+    await Promise.all([
+      this.onAuditCommitted(auditEntry),
+      this.cache?.bumpVersion?.('mkt:ver:global') ?? Promise.resolve(),
+      this.cache?.bumpVersion?.('svc:ver:global') ?? Promise.resolve(),
+    ]);
+    return saved;
   }
 
   /**
    * Lists all marketplace categories ordered alphabetically along with their linked skills and job counts.
    */
   async listCategories() {
-    const items = await this.prisma.category.findMany({
-      orderBy: { name: 'asc' },
-      include: {
-        skills: { orderBy: { name: 'asc' } },
-        _count: { select: { jobs: true } },
-      },
-    });
-    return toJsonSafe(items);
+    const loadCategories = async () => {
+      const items = await this.prisma.category.findMany({
+        orderBy: { name: 'asc' },
+        include: {
+          skills: { orderBy: { name: 'asc' } },
+          _count: { select: { jobs: true } },
+        },
+      });
+      return toJsonSafe(items);
+    };
+    if (typeof this.cache?.getOrSet === 'function') {
+      return this.cache.getOrSet('mkt:cat:all', 300, loadCategories);
+    }
+    return loadCategories();
   }
 
   /**
@@ -1382,7 +1565,8 @@ export class AdminGovernanceService {
     if (!slug) throw new BadRequestException('Valid category name or slug required.');
 
     // Step 2: Update by ID or upsert by slug, attach skills, log the change, and return the hydrated category.
-    return this.prisma.$transaction(async (tx) => {
+    let auditEntry: any = null;
+    const saved = await this.prisma.$transaction(async (tx) => {
       const category = dto.id
         ? await tx.category.update({
             where: { id: dto.id },
@@ -1406,7 +1590,7 @@ export class AdminGovernanceService {
         }
       }
 
-      await tx.auditLog.create({
+      auditEntry = await tx.auditLog.create({
         data: {
           actorId: actor.sub,
           action: dto.id ? 'CATEGORY_UPDATED' : 'CATEGORY_CREATED',
@@ -1421,6 +1605,11 @@ export class AdminGovernanceService {
         include: { skills: true, _count: { select: { jobs: true } } },
       });
     });
+    await Promise.all([
+      this.onAuditCommitted(auditEntry),
+      this.cache?.del?.('mkt:cat:all') ?? Promise.resolve(),
+    ]);
+    return saved;
   }
 
   // ---------------------------------------------------------------------------
@@ -1587,7 +1776,8 @@ export class AdminGovernanceService {
     }
 
     // Step 2: Update ticket fields (setting or clearing resolvedAt based on terminal status) and write audit log.
-    return this.prisma.$transaction(async (tx) => {
+    let auditEntry: any = null;
+    const saved = await this.prisma.$transaction(async (tx) => {
       const nextStatus = dto.status ?? existing.status;
       const updated = await tx.supportTicket.update({
         where: { id: ticketId },
@@ -1602,7 +1792,7 @@ export class AdminGovernanceService {
               : null,
         },
       });
-      await tx.auditLog.create({
+      auditEntry = await tx.auditLog.create({
         data: {
           actorId: actor.sub,
           action: 'SUPPORT_TICKET_UPDATED',
@@ -1613,6 +1803,8 @@ export class AdminGovernanceService {
       });
       return toJsonSafe(updated);
     });
+    await this.onAuditCommitted(auditEntry);
+    return saved;
   }
 
   /**
@@ -1672,7 +1864,8 @@ export class AdminGovernanceService {
     if (!existing) throw new NotFoundException('Content report not found.');
 
     // Record reviewer identity, resolution status/note, and audit trail atomically.
-    return this.prisma.$transaction(async (tx) => {
+    let auditEntry: any = null;
+    const saved = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.contentReport.update({
         where: { id: reportId },
         data: {
@@ -1681,7 +1874,7 @@ export class AdminGovernanceService {
           resolutionNote: dto.resolutionNote.trim(),
         },
       });
-      await tx.auditLog.create({
+      auditEntry = await tx.auditLog.create({
         data: {
           actorId: actor.sub,
           action: 'CONTENT_REPORT_REVIEWED',
@@ -1697,6 +1890,8 @@ export class AdminGovernanceService {
       });
       return toJsonSafe(updated);
     });
+    await this.onAuditCommitted(auditEntry);
+    return saved;
   }
 
   // ---------------------------------------------------------------------------
@@ -1819,38 +2014,45 @@ export class AdminGovernanceService {
       throw new ForbiddenException('Global platform settings require platform administrator access.');
     }
 
-    // Step 1: Load saved overrides from PostgreSQL and index them by key.
-    const stored = await this.prisma.platformSetting.findMany({
-      orderBy: { key: 'asc' },
-    });
-    const storedMap = new Map(stored.map((s) => [s.key, s]));
+    const computeSettings = async () => {
+      // Step 1: Load saved overrides from PostgreSQL and index them by key.
+      const stored = await this.prisma.platformSetting.findMany({
+        orderBy: { key: 'asc' },
+      });
+      const storedMap = new Map(stored.map((s) => [s.key, s]));
 
-    // Step 2: Merge built-in defaults with any stored overrides.
-    const merged = Object.entries(DEFAULT_PLATFORM_SETTINGS).map(([key, def]) => {
-      const row = storedMap.get(key);
-      return {
-        key,
-        category: row?.category ?? def.category,
-        valueJson: (row?.valueJson as Record<string, unknown> | undefined) ?? def.valueJson,
-        updatedById: row?.updatedById ?? null,
-        updatedAt: row?.updatedAt ?? null,
-      };
-    });
+      // Step 2: Merge built-in defaults with any stored overrides.
+      const merged = Object.entries(DEFAULT_PLATFORM_SETTINGS).map(([key, def]) => {
+        const row = storedMap.get(key);
+        return {
+          key,
+          category: row?.category ?? def.category,
+          valueJson: (row?.valueJson as Record<string, unknown> | undefined) ?? def.valueJson,
+          updatedById: row?.updatedById ?? null,
+          updatedAt: row?.updatedAt ?? null,
+        };
+      });
 
-    // Step 3: Append any custom database-only setting keys not defined in DEFAULT_PLATFORM_SETTINGS.
-    for (const row of stored) {
-      if (!DEFAULT_PLATFORM_SETTINGS[row.key]) {
-        merged.push({
-          key: row.key,
-          category: row.category,
-          valueJson: row.valueJson as Record<string, unknown>,
-          updatedById: row.updatedById,
-          updatedAt: row.updatedAt,
-        });
+      // Step 3: Append any custom database-only setting keys not defined in DEFAULT_PLATFORM_SETTINGS.
+      for (const row of stored) {
+        if (!DEFAULT_PLATFORM_SETTINGS[row.key]) {
+          merged.push({
+            key: row.key,
+            category: row.category,
+            valueJson: row.valueJson as Record<string, unknown>,
+            updatedById: row.updatedById,
+            updatedAt: row.updatedAt,
+          });
+        }
       }
-    }
 
-    return toJsonSafe(merged);
+      return toJsonSafe(merged);
+    };
+
+    if (typeof this.cache?.getOrSet === 'function') {
+      return this.cache.getOrSet('admin:settings:all', 300, computeSettings);
+    }
+    return computeSettings();
   }
 
   /**
@@ -1872,8 +2074,9 @@ export class AdminGovernanceService {
     }
 
     // Step 3: Upsert the setting row and append an audit entry atomically.
-    return this.prisma.$transaction(async (tx) => {
-      const saved = await tx.platformSetting.upsert({
+    let auditEntry: any = null;
+    const saved = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.platformSetting.upsert({
         where: { key: cleanKey },
         update: {
           valueJson: dto.valueJson as Prisma.InputJsonValue,
@@ -1888,21 +2091,27 @@ export class AdminGovernanceService {
         },
       });
 
-      await tx.auditLog.create({
+      auditEntry = await tx.auditLog.create({
         data: {
           actorId: actor.sub,
           action: 'PLATFORM_SETTING_UPDATED',
           targetType: 'PlatformSetting',
           targetId: cleanKey,
           metadata: {
-            category: saved.category,
+            category: row.category,
             reason: dto.reason?.trim() || null,
           },
         },
       });
 
-      return toJsonSafe(saved);
+      return toJsonSafe(row);
     });
+
+    await Promise.all([
+      this.cache?.del?.('admin:settings:all') ?? Promise.resolve(),
+      this.onAuditCommitted(auditEntry),
+    ]);
+    return saved;
   }
 
   /**
@@ -1918,36 +2127,59 @@ export class AdminGovernanceService {
     const limit = Math.min(100, Math.max(1, Number(query.limit || 40)));
     const skip = (page - 1) * limit;
 
-    // Step 2: Assemble dynamic filters for action, targetType, and case-insensitive search.
-    const where: Prisma.AuditLogWhereInput = {};
-    if (query.action?.trim()) {
-      where.action = { contains: query.action.trim(), mode: 'insensitive' };
-    }
-    if (query.targetType?.trim() && query.targetType !== 'ALL') {
-      where.targetType = query.targetType.trim();
-    }
-    if (query.search?.trim()) {
-      const q = query.search.trim();
-      where.OR = [
-        { action: { contains: q, mode: 'insensitive' } },
-        { targetType: { contains: q, mode: 'insensitive' } },
-        { targetId: { contains: q, mode: 'insensitive' } },
-      ];
-    }
+    const loadAuditPage = async () => {
+      if (typeof this.auditArchive?.listLogs === 'function') {
+        const archived = await this.auditArchive.listLogs({
+          action: query.action,
+          targetType: query.targetType,
+          search: query.search,
+          skip,
+          take: limit,
+        });
+        if (archived) {
+          return toJsonSafe({ items: archived.logs, total: archived.total, page, limit });
+        }
+      }
 
-    const [items, total] = await Promise.all([
-      this.prisma.auditLog.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-        skip,
-        take: limit,
-        include: {
-          actor: { select: { id: true, fullName: true, email: true, role: true } },
-        },
-      }),
-      this.prisma.auditLog.count({ where }),
-    ]);
+      // Step 2: Assemble dynamic filters for action, targetType, and case-insensitive search.
+      const where: Prisma.AuditLogWhereInput = {};
+      if (query.action?.trim()) {
+        where.action = { contains: query.action.trim(), mode: 'insensitive' };
+      }
+      if (query.targetType?.trim() && query.targetType !== 'ALL') {
+        where.targetType = query.targetType.trim();
+      }
+      if (query.search?.trim()) {
+        const q = query.search.trim();
+        where.OR = [
+          { action: { contains: q, mode: 'insensitive' } },
+          { targetType: { contains: q, mode: 'insensitive' } },
+          { targetId: { contains: q, mode: 'insensitive' } },
+        ];
+      }
 
-    return toJsonSafe({ items, total, page, limit });
+      const [items, total] = await Promise.all([
+        this.prisma.auditLog.findMany({
+          where,
+          orderBy: { createdAt: 'desc' },
+          skip,
+          take: limit,
+          include: {
+            actor: { select: { id: true, fullName: true, email: true, role: true } },
+          },
+        }),
+        this.prisma.auditLog.count({ where }),
+      ]);
+
+      this.triggerAuditBackfillIfNeeded();
+
+      return toJsonSafe({ items, total, page, limit });
+    };
+
+    if (typeof this.cache?.getOrSetVersioned === 'function') {
+      const subKey = `admin:audit:${query.action || ''}:${query.targetType || 'ALL'}:${query.search || ''}:${page}:${limit}`;
+      return this.cache.getOrSetVersioned('admin:audit:ver', subKey, 15, loadAuditPage);
+    }
+    return loadAuditPage();
   }
 }
