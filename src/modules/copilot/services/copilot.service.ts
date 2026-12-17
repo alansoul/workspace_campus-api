@@ -1,3 +1,11 @@
+/**
+ * @file copilot.service.ts
+ * @description Core orchestration service for Northstar Campus AI Copilot chat, dynamic
+ *   starter prompt suggestions, multi-provider LLM routing, and multimodal handling.
+ * @architecture Called by CopilotController; reads student/campus records via PrismaService,
+ *   tracks per-user daily shared-key quota in memory, uses `ai-time-gateway.util` for live
+ *   date/web/model helpers, and cascades across OpenAI, Hugging Face, Gemini, and Groq.
+ */
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service.js';
 import {
@@ -25,11 +33,17 @@ import {
   QueryCopilotDto,
 } from '../dto/copilot.dto.js';
 
+/**
+ * In-memory per-user request counter used to enforce the daily shared-key limit.
+ */
 interface DailyQuotaTracker {
   count: number;
   resetDate: string;
 }
 
+/**
+ * Static catalog of selectable AI engines and models returned by `GET /copilot/models`.
+ */
 const COPILOT_MODEL_CATALOG: CopilotModelCatalogItem[] = [
   {
     id: 'auto',
@@ -137,22 +151,39 @@ const COPILOT_MODEL_CATALOG: CopilotModelCatalogItem[] = [
   },
 ];
 
+/**
+ * Orchestrates Copilot prompt enrichment, domain triage, daily shared-key quota enforcement,
+ * multi-provider AI routing, citation assembly, and fallback handling.
+ */
 @Injectable()
 export class CopilotService {
+  /** NestJS logger scoped to CopilotService. */
   private readonly logger = new Logger(CopilotService.name);
+  /** Maximum shared-key queries allowed per user per UTC day before requesting BYOK/Ollama. */
   private readonly defaultDailyQuota = 20;
+  /** In-memory daily request count map keyed by `userId`. */
   private readonly quotaCache = new Map<string, DailyQuotaTracker>();
 
+  /** Injects PrismaService for reading verified student and campus records. */
   constructor(private readonly prisma: PrismaService) {}
 
+  /**
+   * Returns the static list of supported Copilot models and routing presets.
+   */
   getModelCatalog(): CopilotModelCatalogItem[] {
     return COPILOT_MODEL_CATALOG;
   }
 
+  /**
+   * Generates 4 personalized starter prompt suggestions by blending live campus telemetry
+   * (attendance, timetable, assignments, exams, notices, tasks, gigs, notes), optional AI
+   * synthesis, and skill-based fallbacks rotated by `seed`.
+   */
   async getDynamicSuggestions(
     userId: string,
     opts?: { focus?: string; seed?: string; mode?: string },
   ): Promise<{ suggestions: CopilotSuggestionItem[]; generatedAt: string; source: string }> {
+    // Step 1: Load the authenticated student's profile and institution to tailor prompts.
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -171,11 +202,14 @@ export class CopilotService {
       throw new BadRequestException('Authenticated user not found.');
     }
 
+    // Step 2: Turn the optional refresh seed into an offset so reloads rotate through records.
     const seedOffset = this.parseSeedOffset(opts?.seed);
     const focus = (opts?.focus || '').trim();
     const candidates: CopilotSuggestionItem[] = [];
 
     if (user.universityId) {
+      // Step 3: Query 8 campus tables in parallel via allSettled so one failing/empty query
+      // never blocks suggestions built from the remaining campus records.
       const [attRes, ttRes, asgRes, examRes, noticeRes, taskRes, gigRes, noteRes] =
         await Promise.allSettled([
           this.prisma.attendanceRecord.findMany({
@@ -230,8 +264,10 @@ export class CopilotService {
           }),
         ]);
 
+      // Step 4: Convert each fulfilled dataset into at most one tailored suggestion item.
       const attendance = attRes.status === 'fulfilled' ? attRes.value : [];
       if (attendance.length > 0) {
+        // Prioritize surfacing any subject below the 75% attendance safety threshold.
         const risk = attendance.find((a) => a.attendancePct < 75) || attendance[0];
         candidates.push({
           id: `att-${risk.subject}`,
@@ -348,6 +384,7 @@ export class CopilotService {
         seedOffset,
       }).catch(() => []);
 
+      // Why: Skip AI-synthesized prompts that duplicate existing database telemetry items.
       for (const item of aiPrompts) {
         if (!candidates.some((c) => c.text.toLowerCase() === item.text.toLowerCase())) {
           candidates.push(item);
@@ -388,11 +425,13 @@ export class CopilotService {
       },
     ];
 
+    // Step 5: Cap total candidates at 8 using skill/branch topics so new accounts always have suggestions.
     for (const item of dynamicTopics) {
       if (candidates.length >= 8) break;
       candidates.push(item);
     }
 
+    // Step 6: Rotate a 4-item window using seedOffset so consecutive refreshes surface fresh chips.
     const rotated =
       candidates.length > 4
         ? Array.from({ length: 4 }, (_, idx) => candidates[(idx + seedOffset) % candidates.length])
@@ -409,10 +448,16 @@ export class CopilotService {
     };
   }
 
+  /**
+   * Executes the full Copilot chat pipeline for a user query: validates payload, enforces daily
+   * shared-key quota, classifies domain intent, fetches verified campus records, runs the LLM
+   * provider cascade (with clock/web/workspace fallbacks), extracts follow-ups, and scrubs emails.
+   */
   async processCopilotQuery(
     userId: string,
     dto: QueryCopilotDto,
   ): Promise<CopilotResponseDto> {
+    // Step 1: Validate that a text prompt or at least one attachment is present, then unpack options.
     const rawText = (dto.message ?? dto.prompt ?? '').trim();
     const attachments: CopilotAttachmentDto[] = dto.options?.attachments ?? [];
     if (!rawText && attachments.length === 0) {
@@ -440,10 +485,12 @@ export class CopilotService {
     const citationDetails: CopilotCitationItem[] = [];
 
     // 1. Enforce Daily Usage Quota when using shared system key
+    // Why: Shared server-key queries are capped daily per user, while BYOK or explicit providers are exempt.
     if (!userApiKey && provider === 'system') {
       const today = new Date().toISOString().split('T')[0];
       const tracker = this.quotaCache.get(userId) || { count: 0, resetDate: today };
 
+      // Reset counter automatically once the UTC YYYY-MM-DD date rolls over.
       if (tracker.resetDate !== today) {
         tracker.count = 0;
         tracker.resetDate = today;
@@ -524,6 +571,7 @@ export class CopilotService {
       ].join('\n'),
     ];
 
+    // Include any pinned UI academic snapshot (capped at 3,000 chars) and cite it for non-greetings.
     if (attachedContext) {
       contextSections.push(`Student Attached Context:\n${attachedContext.slice(0, 3000)}`);
       if (citationsEnabled && domain !== 'GREETING') {
@@ -537,6 +585,7 @@ export class CopilotService {
       }
     }
 
+    // Summarize uploaded files/media (plus up to 6,000 chars of extracted text each) and cite them.
     if (attachments.length > 0) {
       const attachmentSummary = attachments
         .map((att, idx) => {
@@ -561,7 +610,9 @@ export class CopilotService {
       }
     }
 
+    // Query only the campus tables matching the user's intent (and skip DB lookups for casual greetings).
     if (user.universityId && domain !== 'GREETING') {
+      // Why: Intent flags keep both prompt context and returned citations scoped to relevant modules.
       const wantsAttendance =
         domain === 'ACADEMICS' || domain === 'CAMPUS_GENERAL' || /\b(attendance|75|bunk|absent|summary|overview)\b/i.test(userPrompt);
       const wantsTimetable =
@@ -643,6 +694,7 @@ export class CopilotService {
             : Promise.resolve([]),
         ]);
 
+      // Step 4b: Append non-empty DB records to contextSections and register matching UI citations.
       const attendanceRecords = attRes.status === 'fulfilled' ? attRes.value : [];
       if (attendanceRecords.length > 0) {
         const totalClasses = attendanceRecords.reduce((sum, r) => sum + r.totalClasses, 0);
@@ -754,6 +806,7 @@ export class CopilotService {
         : 'Conversational context ready',
     });
 
+    // Step 5: Assemble the grounded system prompt with live IST time, formatting rules, and follow-up marker.
     const liveDateMeta = await getLiveCurrentDateContext();
     const clarityDirective = this.getClarityDirective(writingStyle);
     const systemPrompt = `
@@ -780,6 +833,7 @@ Verified Context:
 ${dbContext}
 `;
 
+    // Step 6: Decide whether live web search applies, resolve API key (BYOK > provider env > server cascade), and call LLM.
     let rawCompletion = '';
     let activeModelUsed = requestedModel || 'auto';
     const enableGoogleSearch =
@@ -793,6 +847,7 @@ ${dbContext}
           ? provider
           : 'system';
 
+      // Prefer user-supplied BYOK key; otherwise pick the matching provider env var or first available server key.
       const resolvedKey = userApiKey
         ? userApiKey
         : requestedProvider === 'huggingface'
@@ -833,6 +888,7 @@ ${dbContext}
         }
       }
     } catch (err: unknown) {
+      // Step 7: Graceful fallback cascade when AI providers fail: direct clock reply -> live web search -> workspace snapshot.
       const errMsg = err instanceof Error ? err.message : String(err);
       this.logger.error(`AI execution failed: ${errMsg}`);
       const isDateQuery = /\b(today'?s date|current date|what date|what day|today is|time now)\b/i.test(
@@ -867,6 +923,7 @@ ${dbContext}
       }
     }
 
+    // Step 8: Parse and strip the trailing <<<FOLLOWUPS>>> JSON array (with rule-based fallback).
     const { cleanContent, followUps } = this.extractFollowUps(
       rawCompletion,
       userPrompt,
@@ -902,6 +959,9 @@ ${dbContext}
     };
   }
 
+  /**
+   * Maps the requested `writingStyle` preset to formatting instructions appended to the system prompt.
+   */
   private getClarityDirective(style: string): string {
     switch (style) {
       case 'concise':
@@ -920,8 +980,13 @@ ${dbContext}
     }
   }
 
+  /**
+   * Classifies a prompt into a domain (`GREETING`, `ACADEMICS`, `TIMETABLE`, `EXAMS`,
+   * `FREELANCE`, `CODING`, `MULTIMODAL`, or `CAMPUS_GENERAL`) using keyword/regex heuristics.
+   */
   private classifyDomain(text: string, hasAttachments = false): string {
     const q = text.trim().toLowerCase();
+    // Why: Only classify as GREETING when no files are attached so "hi" + file still runs multimodal analysis.
     if (!hasAttachments && /^(hi|hello|hey|yo|hola|namaste|good morning|good afternoon|good evening|hii+)[\s!.,?]*$/i.test(q)) {
       return 'GREETING';
     }
@@ -944,7 +1009,11 @@ ${dbContext}
     return 'CAMPUS_GENERAL';
   }
 
+  /**
+   * Parses an optional suggestion seed into a deterministic non-negative integer rotation offset.
+   */
   private parseSeedOffset(seed?: string): number {
+    // Why: Without a seed, rotate through 7 buckets based on the current second so reloads vary.
     if (!seed) return Math.floor(Date.now() / 1000) % 7;
     const numeric = Number(seed);
     if (!Number.isNaN(numeric)) return Math.abs(Math.floor(numeric));
@@ -955,12 +1024,17 @@ ${dbContext}
     return Math.abs(hash);
   }
 
+  /**
+   * Strips the trailing `<<<FOLLOWUPS>>>` JSON array from the LLM output and validates up to 3
+   * follow-up prompts, falling back to `deriveContextualFollowUps` if missing or malformed.
+   */
   private extractFollowUps(
     raw: string,
     userPrompt: string,
     domain: string,
     attachments: CopilotAttachmentDto[],
   ): { cleanContent: string; followUps: string[] } {
+    // Use lastIndexOf so any earlier literal occurrence of the marker in prose or code blocks is preserved.
     const markerIndex = raw.lastIndexOf('<<<FOLLOWUPS>>>');
     if (markerIndex !== -1) {
       const contentBefore = raw.slice(0, markerIndex).trim();
@@ -994,6 +1068,9 @@ ${dbContext}
     };
   }
 
+  /**
+   * Produces deterministic fallback follow-up chips tailored to attachments, domain, or code output.
+   */
   private deriveContextualFollowUps(
     userPrompt: string,
     replyContent: string,
@@ -1052,6 +1129,9 @@ ${dbContext}
     ];
   }
 
+  /**
+   * Uses Groq (preferred) or Gemini to synthesize 4 concise, profile-tailored starter prompt items.
+   */
   private async generateAiSuggestionBatch(ctx: {
     branch: string;
     semester: number;
@@ -1109,6 +1189,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
       }
     }
 
+    // Extract the JSON array even if the model wraps it in markdown fences or extra text.
     const match = text.match(/\[[\s\S]*\]/);
     if (!match) return [];
     const parsed = JSON.parse(match[0]);
@@ -1125,6 +1206,11 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
       }));
   }
 
+  /**
+   * Routes a chat completion across OpenAI, Hugging Face, Groq, and Gemini based on explicit
+   * provider selection, API key prefixes (`sk-`, `gsk_`, `hf_`), binary media attachments,
+   * and system auto-cascade fallback rules.
+   */
   private async executeLlm(opts: {
     provider: string;
     requestedModel?: string;
@@ -1140,6 +1226,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
     webCitations?: Array<{ title: string; url: string }>;
   }> {
     const key = opts.apiKey?.trim();
+    // Check whether any attachment carries binary media requiring multimodal vision/document APIs.
     const hasBinaryMedia = (opts.attachments || []).some(
       (a) =>
         Boolean(a.dataUrlOrBase64) &&
@@ -1149,6 +1236,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
           a.mimeType.startsWith('video/')),
     );
 
+    // Keep the last 8 non-empty turns and normalize Gemini's 'model' role to OpenAI's 'assistant'.
     const historyMessages = (opts.history || [])
       .slice(-8)
       .filter((m) => m.content?.trim())
@@ -1157,6 +1245,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
         content: m.content.trim(),
       }));
 
+    // Lazily fetch live web search snippets once per query for non-Gemini routes (Gemini uses native grounding).
     let cachedSearchContext: { summary: string; citations: Array<{ title: string; url: string }> } | null = null;
     const getWebSystemPrompt = async () => {
       if (!opts.enableGoogleSearch) {
@@ -1178,6 +1267,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
     };
 
     // 1. OpenAI
+    // Route explicit OpenAI requests or 'sk-' keys, attaching up to 4 images as data URLs.
     if (opts.provider === 'openai' || key?.startsWith('sk-')) {
       const model =
         opts.requestedModel && (opts.requestedModel.startsWith('gpt-') || opts.requestedModel.startsWith('o'))
@@ -1235,6 +1325,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
 
     // Prefer Hugging Face Vision / PDF extraction first when HUGGINGFACE_API_KEY is configured,
     // falling back to Gemini when HF is unset or fails
+    // Why: Bypass Hugging Face here only when Gemini is configured as primary and not cooling down.
     if (opts.provider === 'system' && hasBinaryMedia) {
       const firstBinary = (opts.attachments || []).find(
         (a) =>
@@ -1296,6 +1387,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
     }
 
     // 2. Groq Cloud
+    // Route explicit Groq requests or 'gsk_' keys; iterate candidate models on deprecation errors, then fall back to Gemini.
     if (
       opts.provider === 'groq' ||
       (opts.provider === 'system' && key?.startsWith('gsk_'))
@@ -1338,6 +1430,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
           if (text) return { text, modelUsed: model, webCitations: webGrounded.citations };
         } catch (err: unknown) {
           lastGroqError = err instanceof Error ? err : new Error(String(err));
+          // Retry the next candidate only if this model ID is unavailable/decommissioned; otherwise fail over.
           if (
             lastGroqError.message.includes('not found') ||
             lastGroqError.message.includes('does not exist') ||
@@ -1367,6 +1460,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
     }
 
     // 3. Hugging Face Inference Router
+    // Route explicit Hugging Face requests or 'hf_' keys (using multimodal handler first if binary media is attached).
     if (opts.provider === 'huggingface' || key?.startsWith('hf_')) {
       const hfModels = await fetchAvailableHuggingFaceModels(key, {
         visionOnly: false,
@@ -1458,6 +1552,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
     // (or requestedModel uses HuggingFace org/model format), falling back to Gemini -> Groq.
     const geminiKey = key || process.env.GEMINI_API_KEY || '';
     const systemHfKey = process.env.HUGGINGFACE_API_KEY?.trim();
+    // Step 4a: Try Hugging Face Router first when configured unless Gemini is primary and healthy.
     if (
       opts.provider === 'system' &&
       systemHfKey &&
@@ -1492,6 +1587,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
       }
     }
 
+    // Step 4b: Try Google Gemini; rethrow immediately if caller explicitly requested 'gemini' instead of 'system'.
     if (geminiKey) {
       try {
         return await this.executeGemini(
@@ -1513,6 +1609,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
       }
     }
 
+    // Step 4c: Secondary Hugging Face pass in system mode if Gemini was primary and failed.
     if (opts.provider === 'system' && systemHfKey) {
       const webGrounded = await getWebSystemPrompt();
       const hfRes = await callHuggingFaceChatCompletion({
@@ -1534,6 +1631,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
       };
     }
 
+    // Step 4d: Final server fallback to Groq Cloud in system mode.
     const fallbackGroqKey = process.env.GROQ_API_KEY?.trim();
     if (opts.provider === 'system' && fallbackGroqKey) {
       const webGrounded = await getWebSystemPrompt();
@@ -1559,6 +1657,10 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
     throw new Error('No AI provider API key found. Please configure a key in the Model Engine panel.');
   }
 
+  /**
+   * Calls the Google Gemini `generateContent` REST API with model fallback, inline multimodal
+   * attachments (`inlineData`), optional Google Search grounding, and failure cooldown tracking.
+   */
   private async executeGemini(
     apiKey: string,
     systemPrompt: string,
@@ -1572,6 +1674,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
     modelUsed: string;
     webCitations?: Array<{ title: string; url: string }>;
   }> {
+    // Step 1: Load ordered Gemini candidate models and prepare up to 4 inline multimodal attachments.
     const candidateModels = getCachedOrDefaultGeminiModels(apiKey, requestedModel);
     const triedModels = new Set<string>();
 
@@ -1602,6 +1705,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
       }
     }
 
+    // Step 2: Build Gemini conversation contents (system instructions + history + prompt/media parts).
     const geminiContents: Array<{
       role: 'user' | 'model';
       parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
@@ -1622,6 +1726,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
 
     let lastError: Error | null = null;
 
+    // Step 3: Try each unique candidate model, optionally attempting Google Search grounding first.
     for (let i = 0; i < candidateModels.length; i += 1) {
       const model = candidateModels[i];
       if (triedModels.has(model)) continue;
@@ -1630,9 +1735,11 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
         contents: geminiContents,
         generationConfig: {
           maxOutputTokens: 1600,
+          // Omit explicit temperature when the model is 'gemini-4-argon'.
           ...(model !== 'gemini-4-argon' ? { temperature: 0.25 } : {}),
         },
       };
+      // Try with native google_search grounding first, then fall back to ungrounded baseBody if rejected.
       const payloads = enableGoogleSearch
         ? [{ ...baseBody, tools: [{ google_search: {} }] }, baseBody]
         : [baseBody];
@@ -1651,13 +1758,16 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
             const errorData = await response.json().catch(() => null);
             const errorMessage = errorData?.error?.message || response.statusText;
             lastError = new Error(`Gemini (${model}): ${errorMessage}`);
+            // Auth/permission errors apply to the API key itself, so stop rather than retrying other models.
             if (response.status === 401 || response.status === 403) {
               throw lastError;
             }
             this.logger.warn(lastError.message);
+            // Retry the same model without google_search tools if a 400 indicates tool rejection.
             if ('tools' in bodyPayload && response.status === 400) {
               continue;
             }
+            // Mark model failure for cooldown; after the first failure, dynamically discover extra enabled models.
             markGeminiModelResult(apiKey, model, false, response.status);
             if (triedModels.size === 1) {
               const discovered = await fetchAvailableGeminiModels(apiKey).catch(() => []);
@@ -1676,6 +1786,7 @@ Return ONLY a valid JSON array of objects with keys: text, category, domain. Dom
 
           if (generatedText) {
             markGeminiModelResult(apiKey, model, true, response.status);
+            // Extract up to 4 grounded web citation links when Gemini returns groundingChunks.
             const rawChunks =
               data.candidates?.[0]?.groundingMetadata?.groundingChunks;
             const webCitations = Array.isArray(rawChunks)

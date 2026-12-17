@@ -1,9 +1,16 @@
+/**
+ * @file chat-message-search.store.ts
+ * @description Stores and queries a MongoDB full-text search index of chat messages for fast message lookup.
+ * @architecture CQRS read-model projection invoked by `ChatService` via optional `MongoService`; callers fall back to PostgreSQL when MongoDB is unavailable.
+ */
 import { Injectable, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import type { Collection, Db, Document } from 'mongodb';
 import { MongoService } from '../../common/mongo/mongo.service.js';
 
+/** Name of the MongoDB collection holding searchable chat message projections. */
 export const CHAT_MESSAGE_SEARCH_COLLECTION = 'chat_messages_search';
 
+/** Shape of a single chat message projection document stored in MongoDB for text search. */
 export interface SearchableMessageDoc extends Document {
   _id: string; // Matches PostgreSQL ChatMessage.id for idempotent upserts
   channelId: string;
@@ -40,23 +47,28 @@ export class ChatMessageSearchStore implements OnModuleInit {
 
   constructor(@Optional() private readonly mongo?: MongoService) {}
 
+  /** Returns true when MongoDB is configured and currently connected for search queries. */
   isEnabled(): boolean {
     return Boolean(this.mongo?.isAvailable());
   }
 
+  /** NestJS lifecycle hook: kicks off background index creation if MongoDB is configured. */
   onModuleInit() {
     if (!this.mongo?.isConfigured()) return;
     void this.ensureIndexes();
   }
 
+  /** Returns the typed MongoDB collection handle for chat search documents. */
   private col(db: Db): Collection<SearchableMessageDoc> {
     return db.collection<SearchableMessageDoc>(CHAT_MESSAGE_SEARCH_COLLECTION);
   }
 
+  /** Ensures weighted full-text and channel-timeline indexes exist (idempotent on startup). */
   private async ensureIndexes() {
     await this.mongo?.run(async (db) => {
       const collection = this.col(db);
       try {
+        // Step 1: Build weighted text index prioritizing message body over file names and sender names.
         await collection.createIndex(
           { content: 'text', fileName: 'text', senderName: 'text' },
           {
@@ -65,6 +77,7 @@ export class ChatMessageSearchStore implements OnModuleInit {
             default_language: 'english',
           },
         );
+        // Step 2: Build compound index for filtering non-deleted messages within allowed channels.
         await collection.createIndex(
           { channelId: 1, isDeleted: 1, createdAt: -1 },
           { name: 'chat_messages_channel_timeline_v1' },
@@ -91,6 +104,7 @@ export class ChatMessageSearchStore implements OnModuleInit {
   }): void {
     if (!this.mongo?.isConfigured() || !msg?.id || !msg?.channelId) return;
     const createdAt = msg.createdAt ? new Date(msg.createdAt) : new Date();
+    // Why: Upsert by PostgreSQL message ID so repeated create/edit projections stay idempotent.
     this.mongo.fireAndForget('chat_messages_search.upsert', async (db) => {
       await this.col(db).updateOne(
         { _id: msg.id },
@@ -120,8 +134,10 @@ export class ChatMessageSearchStore implements OnModuleInit {
     if (!this.mongo?.isConfigured() || !messageId) return;
     this.mongo.fireAndForget('chat_messages_search.delete', async (db) => {
       if (hard) {
+        // Hard delete removes the document completely from the search projection.
         await this.col(db).deleteOne({ _id: messageId });
       } else {
+        // Soft delete scrubs text/file URL while marking the projection deleted so it stays excluded.
         await this.col(db).updateOne(
           { _id: messageId },
           {
@@ -149,7 +165,9 @@ export class ChatMessageSearchStore implements OnModuleInit {
     if (!this.isEnabled() || channelIds.length === 0 || !query.trim()) {
       return null;
     }
+    // Clamp result size to [1, 50] to keep search queries bounded.
     const safeLimit = Math.min(Math.max(limit, 1), 50);
+    // Query only the caller's authorized channels and sort by MongoDB text relevance score, then recency.
     return this.mongo!.run(async (db) => {
       return this.col(db)
         .find(

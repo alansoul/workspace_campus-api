@@ -1,3 +1,9 @@
+/**
+ * @file freelance.service.ts
+ * @description Handles campus-scoped freelance gigs, proposals, and single-escrow transactions within a university workspace.
+ * @architecture Service in the Freelance module (`campus-api/src/modules/freelance`); reads and writes `Gig`, `Proposal`, and `EscrowTransaction` records via `PrismaService`.
+ */
+
 import {
   BadRequestException,
   ForbiddenException,
@@ -7,10 +13,16 @@ import {
 import { PrismaService } from '../../../prisma.service.js';
 import { CreateGigDto, CreateProposalDto } from '../dto/freelance.dto.js';
 
+/**
+ * Manages campus-scoped gig listings, freelancer proposals, and atomic escrow creation and release flows.
+ */
 @Injectable()
 export class FreelanceService {
   constructor(private readonly prisma: PrismaService) {}
 
+  /**
+   * Lists OPEN and IN_PROGRESS gigs inside a university workspace along with proposals and escrow status.
+   */
   async getGigs(universityId: string) {
     return this.prisma.gig.findMany({
       where: { universityId, status: { in: ['OPEN', 'IN_PROGRESS'] } },
@@ -26,6 +38,9 @@ export class FreelanceService {
     });
   }
 
+  /**
+   * Publishes a new gig inside the specified university workspace on behalf of a client.
+   */
   async createGig(universityId: string, clientId: string, dto: CreateGigDto) {
     return this.prisma.gig.create({
       data: {
@@ -40,12 +55,16 @@ export class FreelanceService {
     });
   }
 
+  /**
+   * Submits a freelancer proposal on a campus gig after verifying workspace membership and preventing self-bidding.
+   */
   async submitProposal(
     gigId: string,
     universityId: string,
     freelancerId: string,
     dto: CreateProposalDto,
   ) {
+    // Step 1: Verify the gig exists within the caller's university and block self-bidding.
     const gig = await this.prisma.gig.findFirst({
       where: { id: gigId, universityId },
     });
@@ -67,12 +86,16 @@ export class FreelanceService {
     });
   }
 
+  /**
+   * Accepts a proposal for a gig and atomically marks the gig IN_PROGRESS while locking funds into escrow.
+   */
   async acceptProposal(
     gigId: string,
     proposalId: string,
     universityId: string,
     userId: string,
   ) {
+    // Step 1: Verify gig existence, client ownership, absence of an existing escrow record, and proposal membership.
     const gig = await this.prisma.gig.findFirst({
       where: { id: gigId, universityId },
       include: { escrow: true },
@@ -93,6 +116,7 @@ export class FreelanceService {
       throw new NotFoundException('Proposal not found for this gig.');
     }
 
+    // Step 2: Atomically transition the gig to IN_PROGRESS and lock the bid amount into a FUNDS_HELD escrow record.
     return this.prisma.$transaction(async (tx) => {
       await tx.gig.update({
         where: { id: gigId },
@@ -113,6 +137,9 @@ export class FreelanceService {
     });
   }
 
+  /**
+   * Lists all escrow-backed gig contracts scoped to a university workspace.
+   */
   async getContracts(universityId: string) {
     return this.prisma.escrowTransaction.findMany({
       where: { gig: { universityId } },
@@ -130,7 +157,11 @@ export class FreelanceService {
     });
   }
 
+  /**
+   * Releases held escrow funds to the freelancer and atomically marks the parent gig COMPLETED.
+   */
   async releaseEscrow(escrowId: string, universityId: string, userId: string) {
+    // Step 1: Verify the escrow transaction belongs to the university and only the funding client can release it.
     const escrow = await this.prisma.escrowTransaction.findFirst({
       where: { id: escrowId, gig: { universityId } },
       include: { gig: true },
@@ -141,6 +172,7 @@ export class FreelanceService {
     if (escrow.gig.clientId !== userId) {
       throw new ForbiddenException('Only the client who funded escrow can release payment.');
     }
+    // Step 2: Atomically complete the gig and transition the escrow transaction to RELEASED.
     return this.prisma.$transaction(async (tx) => {
       await tx.gig.update({
         where: { id: escrow.gigId },

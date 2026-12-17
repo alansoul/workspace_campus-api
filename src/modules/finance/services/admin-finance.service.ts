@@ -1,3 +1,8 @@
+/**
+ * @file admin-finance.service.ts
+ * @description Administrative finance and marketplace operations service handling dashboard metrics, KYC reviews, dispute adjudication, settlement reconciliation, payout reviews, refunds, webhook logs, and moderation.
+ * @architecture Invoked by `AdminFinanceController`; coordinates `PrismaService`, `LedgerService`, and `RazorpayProvider`/`CashfreeProvider` with `AuditLog` tracking on mutating actions.
+ */
 import {
   BadRequestException,
   ConflictException,
@@ -33,6 +38,9 @@ import {
   ReviewKycDto,
 } from '../dto/admin-finance.dto.js';
 
+/**
+ * Executes privileged marketplace finance, compliance, dispute, reconciliation, and moderation operations.
+ */
 @Injectable()
 export class AdminFinanceService {
   constructor(
@@ -42,6 +50,9 @@ export class AdminFinanceService {
     private readonly cashfreeProvider: CashfreeProvider,
   ) {}
 
+  /**
+   * Resolves the payment gateway adapter (`RazorpayProvider` or `CashfreeProvider`) for a given provider type.
+   */
   private getProviderAdapter(provider: PaymentProviderType): PaymentProvider {
     return provider === PaymentProviderType.RAZORPAY_ROUTE
       ? this.razorpayProvider
@@ -206,6 +217,9 @@ export class AdminFinanceService {
     });
   }
 
+  /**
+   * Lists the 50 most recent disputes, optionally filtered by `DisputeStatus`.
+   */
   async listDisputes(status?: DisputeStatus) {
     const disputes = await this.prisma.dispute.findMany({
       where: status ? { status } : undefined,
@@ -241,6 +255,7 @@ export class AdminFinanceService {
    * and an immutable AuditLog entry. Blocks duplicate adjudication of closed disputes.
    */
   async resolveDispute(disputeId: string, adminId: string, dto: ResolveDisputeDto) {
+    // Step 1: Load the dispute, contract, and latest CAPTURED milestone payment, ensuring it is still OPEN or UNDER_REVIEW.
     const dispute = await this.prisma.dispute.findUnique({
       where: { id: disputeId },
       include: {
@@ -273,6 +288,7 @@ export class AdminFinanceService {
     const milestone = dispute.milestone;
     const capturedPayment = milestone?.payments?.[0] ?? null;
 
+    // Step 2A: Handle REFUND_TO_CLIENT — lock milestone, trigger gateway refund, update statuses, balance ledger, and audit.
     if (dto.decision === 'REFUND_TO_CLIENT') {
       if (!milestone || !capturedPayment) {
         throw new BadRequestException(
@@ -295,6 +311,7 @@ export class AdminFinanceService {
         );
       }
 
+      // Why: Claim SETTLEMENT_PENDING before calling the external gateway so concurrent refund/release requests conflict cleanly.
       const claim = await this.prisma.milestone.updateMany({
         where: {
           id: milestone.id,
@@ -322,6 +339,7 @@ export class AdminFinanceService {
           reason: dto.resolutionNotes,
         });
       } catch (err) {
+        // Why: Restore the milestone's prior status if the external refund call fails before DB finalization.
         await this.prisma.milestone
           .updateMany({
             where: { id: milestone.id, status: MilestoneStatus.SETTLEMENT_PENDING },
@@ -332,6 +350,7 @@ export class AdminFinanceService {
       }
 
       const resolved = await this.prisma.$transaction(async (tx) => {
+        // Why: Atomically claim OPEN/UNDER_REVIEW inside the transaction to prevent double resolution on concurrent admin clicks.
         const disputeClaim = await tx.dispute.updateMany({
           where: {
             id: dispute.id,
@@ -366,6 +385,7 @@ export class AdminFinanceService {
           data: { status: MilestoneStatus.REFUNDED },
         });
 
+        // Why: Recompute parent contract status from any other open disputes and active vs. settled milestones.
         const [openDisputes, remainingActive, settledCount] = await Promise.all([
           tx.dispute.count({
             where: {
@@ -460,6 +480,7 @@ export class AdminFinanceService {
       return toJsonSafe(resolved);
     }
 
+    // Step 2B: Handle RELEASE_TO_FREELANCER — settle milestone, split commission, create Invoice, balance ledger, and audit.
     if (dto.decision === 'RELEASE_TO_FREELANCER') {
       if (!milestone || !capturedPayment) {
         throw new BadRequestException(
@@ -636,6 +657,7 @@ export class AdminFinanceService {
       return toJsonSafe(resolved);
     }
 
+    // Step 2C: Handle CLOSE_NO_TRANSFER — close dispute without moving funds and restore disputed milestone/contract status.
     const closed = await this.prisma.$transaction(async (tx) => {
       const disputeClaim = await tx.dispute.updateMany({
         where: {
@@ -693,6 +715,7 @@ export class AdminFinanceService {
    * Compares captured provider payments for a settlement window against gateway settlement totals.
    */
   async reconcileDailySettlement(adminId: string, dto: ReconcileSettlementDto) {
+    // Step 1: Construct a UTC 24-hour [start, end) window and sum all captured payments for that provider and currency.
     const start = new Date(dto.settlementDate);
     start.setUTCHours(0, 0, 0, 0);
     const end = new Date(start);
@@ -709,6 +732,7 @@ export class AdminFinanceService {
       select: { amountMinor: true },
     });
 
+    // Step 2: Calculate discrepancy against the gateway's reported total and persist ReconciliationRecord + AuditLog.
     const ledgerTotalMinor = capturedPayments.reduce((sum, p) => sum + p.amountMinor, 0n);
     const providerTotalMinor = toMinorBigInt(dto.providerTotalMinor, 'providerTotalMinor');
     const discrepancyMinor = providerTotalMinor - ledgerTotalMinor;
@@ -746,6 +770,9 @@ export class AdminFinanceService {
     return toJsonSafe(record);
   }
 
+  /**
+   * Moderates (hides/suspends) or restores a Job, Review, or User inside a transaction with an AuditLog record.
+   */
   async moderateEntity(adminId: string, dto: ModerateEntityDto) {
     const moderated = dto.action === 'MODERATE';
     return this.prisma.$transaction(async (tx) => {
@@ -767,6 +794,7 @@ export class AdminFinanceService {
           where: { id: dto.entityId },
           data: { isModerated: moderated },
         });
+        // Why: Recalculate the reviewed user's averageRating immediately whenever a review is hidden or restored.
         const agg = await tx.review.aggregate({
           where: { targetUserId: existing.targetUserId, isModerated: false },
           _avg: { rating: true },
@@ -804,6 +832,9 @@ export class AdminFinanceService {
     });
   }
 
+  /**
+   * Returns the 100 most recent administrative AuditLog entries with actor metadata.
+   */
   async listAuditLogs() {
     const logs = await this.prisma.auditLog.findMany({
       orderBy: { createdAt: 'desc' },
@@ -815,6 +846,9 @@ export class AdminFinanceService {
     return toJsonSafe(logs);
   }
 
+  /**
+   * Lists up to 60 escrow payments (filterable by status and client/order search) plus global escrow and fee totals.
+   */
   async listEscrowAndPayments(status?: string, search?: string) {
     const where: Prisma.PaymentWhereInput = {};
     if (
@@ -878,6 +912,9 @@ export class AdminFinanceService {
     });
   }
 
+  /**
+   * Lists the 60 most recent payout requests, optionally filtered by `PayoutStatus`.
+   */
   async listPayouts(status?: string) {
     const where: Prisma.PayoutWhereInput = {};
     if (status && status !== 'ALL' && Object.values(PayoutStatus).includes(status as PayoutStatus)) {
@@ -905,6 +942,7 @@ export class AdminFinanceService {
     payoutId: string,
     payload: { action: 'MARK_SETTLED' | 'MARK_FAILED_REVERSE'; reason: string; providerPayoutId?: string },
   ) {
+    // Step 1: Verify the payout exists and is still in a mutable in-flight state (REQUESTED or PROCESSING).
     const payout = await this.prisma.payout.findUnique({
       where: { id: payoutId },
     });
@@ -917,6 +955,7 @@ export class AdminFinanceService {
       );
     }
 
+    // Step 2: Atomically update status, reverse the ledger hold if failed, and append an AuditLog entry.
     return this.prisma.$transaction(async (tx) => {
       const claim = await tx.payout.updateMany({
         where: {
@@ -940,6 +979,7 @@ export class AdminFinanceService {
       }
 
       if (payload.action === 'MARK_FAILED_REVERSE') {
+        // Why: Return reserved funds from USER_WITHDRAWN back to USER_AVAILABLE so the freelancer can retry later.
         await this.ledgerService.recordBalancedTransaction(tx, {
           idempotencyKey: `admin_payout_reversal:${payout.id}`,
           referenceType: 'PAYOUT_REVERSAL',
@@ -986,6 +1026,9 @@ export class AdminFinanceService {
     });
   }
 
+  /**
+   * Lists the 60 most recent refunds along with linked payment, client, milestone, and contract metadata.
+   */
   async listRefunds() {
     const items = await this.prisma.refund.findMany({
       orderBy: { createdAt: 'desc' },
@@ -1015,6 +1058,7 @@ export class AdminFinanceService {
    * Issues an administrative refund for an unsettled captured milestone payment with ledger balancing & AuditLog.
    */
   async issueEscrowRefund(adminId: string, paymentId: string, reason: string) {
+    // Step 1: Verify payment is CAPTURED and its milestone has not already been settled, refunded, or locked.
     const payment = await this.prisma.payment.findUnique({
       where: { id: paymentId },
       include: {
@@ -1041,6 +1085,7 @@ export class AdminFinanceService {
       );
     }
 
+    // Step 2: Optimistically lock the milestone as SETTLEMENT_PENDING before calling the gateway refund API.
     const claim = await this.prisma.milestone.updateMany({
       where: {
         id: milestone.id,
@@ -1068,6 +1113,7 @@ export class AdminFinanceService {
         reason: reason.trim(),
       });
     } catch (err) {
+      // Why: Revert SETTLEMENT_PENDING if the gateway call errors so the milestone is not left stuck.
       await this.prisma.milestone
         .updateMany({
           where: { id: milestone.id, status: MilestoneStatus.SETTLEMENT_PENDING },
@@ -1077,6 +1123,7 @@ export class AdminFinanceService {
       throw err;
     }
 
+    // Step 3: Record Refund, mark Payment/Milestone REFUNDED, balance ESCROW_LIABILITY via ledger, and write AuditLog.
     return this.prisma.$transaction(async (tx) => {
       const refund = await tx.refund.create({
         data: {
@@ -1140,6 +1187,9 @@ export class AdminFinanceService {
     });
   }
 
+  /**
+   * Lists the 60 most recent ProviderWebhookEvent audit records, optionally filtered by processing state.
+   */
   async listWebhookEvents(state?: string) {
     const items = await this.prisma.providerWebhookEvent.findMany({
       where: state && state !== 'ALL' ? { processingState: state as any } : undefined,
@@ -1161,6 +1211,9 @@ export class AdminFinanceService {
     return toJsonSafe(items);
   }
 
+  /**
+   * Lists the 60 most recent invoices alongside aggregated platform fee totals and ledger fee revenue.
+   */
   async listInvoicesAndCommissions() {
     const [invoices, platformFeeRevenueMinor, invoiceAgg] = await Promise.all([
       this.prisma.invoice.findMany({

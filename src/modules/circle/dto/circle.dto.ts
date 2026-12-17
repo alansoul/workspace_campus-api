@@ -1,3 +1,8 @@
+/**
+ * @file circle.dto.ts
+ * @description Request-body and query-parameter Data Transfer Objects (DTOs) with class-validator rules for all Circle endpoints.
+ * @architecture Used by NestJS ValidationPipe across CircleController, CircleStatusController, CircleCallsController, CircleCommerceController, CircleCommunitiesController, and CircleMediaController.
+ */
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
@@ -20,9 +25,13 @@ import {
   COMMUNITY_VISIBILITIES,
 } from '../circle-permissions.js';
 
+/** Allowed audience scopes for profile/presence privacy settings. */
 export const VISIBILITY_OPTIONS = ['EVERYONE', 'CONTACTS', 'NOBODY'] as const;
+/** Supported client device platforms for multi-device registration and call handoff. */
 export const DEVICE_PLATFORMS = ['WEB', 'ANDROID', 'IOS', 'WINDOWS', 'MACOS', 'LINUX'] as const;
+/** Supported Circle voice/video call room topologies. */
 export const CALL_MODES = ['DIRECT_ONE_TO_ONE', 'GROUP_CALL', 'HUDDLE', 'STAGE'] as const;
+/** Network quality presets clients can request when joining or updating a call. */
 export const CALL_NETWORK_PROFILES = [
   'AUTO',
   'HIGH_HD',
@@ -31,8 +40,12 @@ export const CALL_NETWORK_PROFILES = [
   'AUDIO_ONLY',
 ] as const;
 
+/** Union type of valid call quality preset strings. */
 export type CallNetworkProfile = (typeof CALL_NETWORK_PROFILES)[number];
 
+/**
+ * Payload for updating the signed-in user's Circle display profile, avatar, and live presence status.
+ */
 export class UpdateCircleProfileDto {
   @IsOptional()
   @IsString()
@@ -45,6 +58,7 @@ export class UpdateCircleProfileDto {
   @MaxLength(500)
   bio?: string;
 
+  /** Accepts an HTTPS/relative image URL or a base64 image data URI (hence the 150 KB cap). */
   @IsOptional()
   @IsString()
   @MaxLength(150000)
@@ -66,6 +80,9 @@ export class UpdateCircleProfileDto {
   customEmoji?: string | null;
 }
 
+/**
+ * Payload for updating privacy, notification, AI assist, and quiet-hours preferences.
+ */
 export class UpdateCirclePreferencesDto {
   @IsOptional()
   @IsString()
@@ -111,18 +128,24 @@ export class UpdateCirclePreferencesDto {
   @IsBoolean()
   privateNotificationPreview?: boolean;
 
+  /** Optional 24h start time string (e.g. "22:00") for silencing notifications. */
   @IsOptional()
   @IsString()
   @MaxLength(10)
   quietHoursStart?: string | null;
 
+  /** Optional 24h end time string (e.g. "07:00") for silencing notifications. */
   @IsOptional()
   @IsString()
   @MaxLength(10)
   quietHoursEnd?: string | null;
 }
 
+/**
+ * Payload for registering or refreshing a user's active device and push notification token.
+ */
 export class RegisterCircleDeviceDto {
+  /** Stable client-generated identifier used to deduplicate this device across logins. */
   @IsString()
   @IsNotEmpty()
   @MaxLength(128)
@@ -149,6 +172,9 @@ export class RegisterCircleDeviceDto {
   appVersion?: string;
 }
 
+/**
+ * Optional reason payload when blocking another user in Circle.
+ */
 export class BlockUserDto {
   @IsOptional()
   @IsString()
@@ -156,7 +182,11 @@ export class BlockUserDto {
   reason?: string;
 }
 
+/**
+ * Query parameters for cursor-based message pagination in a conversation.
+ */
 export class CursorMessagesQueryDto {
+  /** Message ID to load older messages strictly before this anchor. */
   @IsOptional()
   @IsString()
   cursor?: string;
@@ -169,6 +199,9 @@ export class CursorMessagesQueryDto {
   limit?: number;
 }
 
+/**
+ * Query parameters for searching messages or users across Circle.
+ */
 export class SearchCircleQueryDto {
   @IsOptional()
   @IsString()
@@ -187,6 +220,7 @@ export class SearchCircleQueryDto {
   limit?: number;
 }
 
+/** Canonical message kinds supported in Circle conversations. */
 export const CIRCLE_MESSAGE_TYPES = [
   'TEXT',
   'IMAGE',
@@ -202,8 +236,12 @@ export const CIRCLE_MESSAGE_TYPES = [
   'EVENT',
 ] as const;
 
+/** Union type of supported Circle message kinds. */
 export type CircleMessageType = (typeof CIRCLE_MESSAGE_TYPES)[number];
 
+/**
+ * Payload for sending a new message (text, attachment, sticker, location, etc.) to a channel.
+ */
 export class SendCircleMessageDto {
   @IsOptional()
   @IsString()
@@ -215,10 +253,12 @@ export class SendCircleMessageDto {
   @IsIn(CIRCLE_MESSAGE_TYPES)
   messageType?: CircleMessageType;
 
+  /** Structured payload for rich messages (e.g. location coordinates, poll, or payment card). */
   @IsOptional()
   @IsObject()
   metadata?: Record<string, unknown>;
 
+  /** Client-side idempotency key so retries or socket echoes do not create duplicate messages. */
   @IsOptional()
   @IsString()
   @MaxLength(128)
@@ -250,6 +290,9 @@ export class SendCircleMessageDto {
   fileSize?: number;
 }
 
+/**
+ * Payload for adding a custom sticker to the user's or campus sticker library.
+ */
 export class CreateStickerDto {
   @IsString()
   @IsNotEmpty()
@@ -272,6 +315,9 @@ export class CreateStickerDto {
   imageUrl!: string;
 }
 
+/**
+ * Payload for creating an interactive poll inside a conversation.
+ */
 export class CreatePollDto {
   @IsString()
   @IsNotEmpty()
@@ -289,12 +335,18 @@ export class CreatePollDto {
   allowMultiple?: boolean;
 }
 
+/**
+ * Payload for casting or toggling a vote on a specific poll option.
+ */
 export class VotePollDto {
   @IsString()
   @IsNotEmpty()
   optionId!: string;
 }
 
+/**
+ * Query parameters for searching the GIF catalog.
+ */
 export class GifSearchQueryDto {
   @IsOptional()
   @IsString()
@@ -309,6 +361,9 @@ export class GifSearchQueryDto {
   limit?: number;
 }
 
+/**
+ * Payload for adding or removing an emoji reaction on a message.
+ */
 export class ToggleReactionDto {
   @IsString()
   @IsNotEmpty()
@@ -316,6 +371,9 @@ export class ToggleReactionDto {
   emoji!: string;
 }
 
+/**
+ * Optional personal note attached when bookmarking a message to Saved Messages.
+ */
 export class SaveMessageDto {
   @IsOptional()
   @IsString()
@@ -323,18 +381,27 @@ export class SaveMessageDto {
   note?: string;
 }
 
+/**
+ * Payload specifying the destination channel when forwarding an existing message.
+ */
 export class ForwardMessageDto {
   @IsString()
   @IsNotEmpty()
   targetChannelId!: string;
 }
 
+/**
+ * Payload identifying the latest message ID read by the user in a channel.
+ */
 export class MarkReadDto {
   @IsString()
   @IsNotEmpty()
   messageId!: string;
 }
 
+/**
+ * Payload for saving or clearing an unsent message draft in a conversation.
+ */
 export class UpsertDraftDto {
   @IsString()
   @MaxLength(8000)
@@ -345,6 +412,9 @@ export class UpsertDraftDto {
   replyToId?: string | null;
 }
 
+/**
+ * Payload for initiating or joining an active voice/video call in a channel.
+ */
 export class StartCallDto {
   @IsString()
   @IsNotEmpty()
@@ -379,6 +449,9 @@ export class StartCallDto {
   targetUserId?: string;
 }
 
+/**
+ * Query parameters used when requesting a LiveKit/WebRTC call join token.
+ */
 export class CallTokenQueryDto {
   @IsOptional()
   @IsString()
@@ -396,6 +469,9 @@ export class CallTokenQueryDto {
   networkProfile?: CallNetworkProfile;
 }
 
+/**
+ * Payload for updating the current user's media/network state while in a call.
+ */
 export class UpdateCallParticipantDto {
   @IsOptional()
   @IsString()
@@ -424,6 +500,9 @@ export class UpdateCallParticipantDto {
   isOnHold?: boolean;
 }
 
+/**
+ * Payload for transferring an ongoing call seamlessly to another logged-in device.
+ */
 export class TransferCallDto {
   @IsString()
   @IsNotEmpty()
@@ -441,6 +520,9 @@ export class TransferCallDto {
   platform?: (typeof DEVICE_PLATFORMS)[number];
 }
 
+/**
+ * Payload for leaving a call on one device or ending the call for every participant.
+ */
 export class LeaveCallDto {
   @IsOptional()
   @IsString()
@@ -456,6 +538,9 @@ export class LeaveCallDto {
 // Phase 3: Communities, Categories, 8 Channel Types, Roles, Overrides, Threads & Forums
 // -----------------------------------------------------------------------------
 
+/**
+ * Payload for creating a new campus community (server/space).
+ */
 export class CreateCommunityDto {
   @IsString()
   @IsNotEmpty()
@@ -478,6 +563,9 @@ export class CreateCommunityDto {
   iconUrl?: string;
 }
 
+/**
+ * Payload for creating a channel category group inside a community.
+ */
 export class CreateCategoryDto {
   @IsString()
   @IsNotEmpty()
@@ -491,6 +579,9 @@ export class CreateCategoryDto {
   position?: number;
 }
 
+/**
+ * Payload for creating a new channel within a community.
+ */
 export class CreateCommunityChannelDto {
   @IsString()
   @IsNotEmpty()
@@ -520,6 +611,7 @@ export class CreateCommunityChannelDto {
   @IsBoolean()
   isPrivate?: boolean;
 
+  /** Minimum cooldown (in seconds) between consecutive messages per member (0 disables slow mode). */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
@@ -528,6 +620,9 @@ export class CreateCommunityChannelDto {
   slowModeSeconds?: number;
 }
 
+/**
+ * Payload for updating an existing community channel's name, topic, lock, or slow-mode settings.
+ */
 export class UpdateChannelSettingsDto {
   @IsOptional()
   @IsString()
@@ -560,6 +655,9 @@ export class UpdateChannelSettingsDto {
   slowModeSeconds?: number;
 }
 
+/**
+ * Payload for defining a custom permission role inside a community.
+ */
 export class CreateCommunityRoleDto {
   @IsString()
   @IsNotEmpty()
@@ -583,6 +681,9 @@ export class CreateCommunityRoleDto {
   permissions!: string[];
 }
 
+/**
+ * Payload for partially updating a community role's display properties or permission list.
+ */
 export class UpdateCommunityRoleDto {
   @IsOptional()
   @IsString()
@@ -601,12 +702,18 @@ export class UpdateCommunityRoleDto {
   permissions?: string[];
 }
 
+/**
+ * Payload for assigning the full set of roles held by a community member.
+ */
 export class AssignMemberRolesDto {
   @IsArray()
   @IsString({ each: true })
   roleIds!: string[];
 }
 
+/**
+ * Payload for setting per-channel permission allow/deny overrides for a role or member.
+ */
 export class UpsertChannelOverrideDto {
   @IsArray()
   @IsString({ each: true })
@@ -617,6 +724,9 @@ export class UpsertChannelOverrideDto {
   deny!: string[];
 }
 
+/**
+ * Optional expiration and usage cap settings when generating a community invite link.
+ */
 export class CreateCommunityInviteDto {
   @IsOptional()
   @Type(() => Number)
@@ -633,6 +743,9 @@ export class CreateCommunityInviteDto {
   maxUses?: number;
 }
 
+/**
+ * Payload for moderation actions (kick/ban) targeting a specific community member.
+ */
 export class ModerateCommunityMemberDto {
   @IsString()
   @IsNotEmpty()
@@ -644,11 +757,15 @@ export class ModerateCommunityMemberDto {
   reason?: string;
 }
 
+/**
+ * Payload for temporarily muting (timeout) a community member for a number of minutes.
+ */
 export class MuteCommunityMemberDto {
   @IsString()
   @IsNotEmpty()
   targetUserId!: string;
 
+  /** Timeout length in minutes (0 clears an active mute; max 30 days = 43,200 minutes). */
   @Type(() => Number)
   @IsInt()
   @Min(0)
@@ -656,6 +773,9 @@ export class MuteCommunityMemberDto {
   durationMinutes!: number;
 }
 
+/**
+ * Payload for starting a discussion thread off a channel or specific parent message.
+ */
 export class CreateThreadDto {
   @IsString()
   @IsNotEmpty()
@@ -672,6 +792,9 @@ export class CreateThreadDto {
   initialMessage?: string;
 }
 
+/**
+ * Payload for posting a reply inside an existing thread.
+ */
 export class SendThreadMessageDto {
   @IsString()
   @IsNotEmpty()
@@ -684,6 +807,9 @@ export class SendThreadMessageDto {
   clientMessageId?: string;
 }
 
+/**
+ * Payload for locking or archiving a thread.
+ */
 export class UpdateThreadDto {
   @IsOptional()
   @IsBoolean()
@@ -694,6 +820,9 @@ export class UpdateThreadDto {
   isArchived?: boolean;
 }
 
+/**
+ * Payload for publishing a structured topic post in a community forum channel.
+ */
 export class CreateForumPostDto {
   @IsString()
   @IsNotEmpty()
@@ -711,6 +840,9 @@ export class CreateForumPostDto {
   tags?: string[];
 }
 
+/**
+ * Payload for pinning or locking a community forum post.
+ */
 export class UpdateForumPostDto {
   @IsOptional()
   @IsBoolean()
@@ -721,10 +853,16 @@ export class UpdateForumPostDto {
   isLocked?: boolean;
 }
 
+/** Allowed filter tabs for the user's call history endpoint. */
 export const CALL_HISTORY_FILTERS = ['all', 'missed', 'incoming', 'outgoing'] as const;
+/** Media formats supported for 24-hour ephemeral Circle status updates. */
 export const STATUS_MEDIA_TYPES = ['TEXT', 'IMAGE', 'VIDEO'] as const;
+/** Audience visibility options for an individual Circle status update. */
 export const STATUS_PRIVACY_OPTIONS = ['EVERYONE', 'CONTACTS', 'ONLY_ME'] as const;
 
+/**
+ * Query parameters for filtering call history records.
+ */
 export class CallHistoryQueryDto {
   @IsOptional()
   @IsString()
@@ -732,6 +870,9 @@ export class CallHistoryQueryDto {
   filter?: (typeof CALL_HISTORY_FILTERS)[number];
 }
 
+/**
+ * Payload for creating a shareable call link (instant or scheduled).
+ */
 export class CreateCallLinkDto {
   @IsString()
   @IsNotEmpty()
@@ -753,6 +894,9 @@ export class CreateCallLinkDto {
   scheduledFor?: string;
 }
 
+/**
+ * Payload for posting a new 24-hour Circle status story.
+ */
 export class CreateCircleStatusDto {
   @IsOptional()
   @IsString()
@@ -780,6 +924,9 @@ export class CreateCircleStatusDto {
   privacy?: (typeof STATUS_PRIVACY_OPTIONS)[number];
 }
 
+/**
+ * Payload for editing the text, background color, or privacy of an existing status update.
+ */
 export class UpdateCircleStatusDto {
   @IsOptional()
   @IsString()
@@ -797,6 +944,9 @@ export class UpdateCircleStatusDto {
   privacy?: (typeof STATUS_PRIVACY_OPTIONS)[number];
 }
 
+/**
+ * Payload for updating the text content of a previously sent Circle message.
+ */
 export class EditCircleMessageDto {
   @IsString()
   @IsNotEmpty()
@@ -804,6 +954,9 @@ export class EditCircleMessageDto {
   content!: string;
 }
 
+/**
+ * Query parameters for listing shared files/media across accessible channels.
+ */
 export class FilesQueryDto {
   @IsOptional()
   @IsString()
@@ -823,9 +976,14 @@ export class FilesQueryDto {
   limit?: number;
 }
 
+/** Built-in visual theme identifiers available per conversation. */
 export const CHAT_THEME_IDS = ['default', 'midnight', 'emerald', 'indigo', 'sunset'] as const;
+/** Allowed RSVP statuses for an in-chat event card. */
 export const EVENT_RSVP_RESPONSES = ['GOING', 'MAYBE', 'DECLINED'] as const;
 
+/**
+ * Payload for creating an in-chat UPI or gateway-backed payment request card.
+ */
 export class CreatePaymentRequestDto {
   @IsString()
   @IsNotEmpty()
@@ -837,6 +995,7 @@ export class CreatePaymentRequestDto {
   @MaxLength(120)
   payeeName!: string;
 
+  /** Amount in paise (100 = ₹1) to avoid floating-point rounding errors; capped at ₹500,000. */
   @Type(() => Number)
   @IsInt()
   @Min(100)
@@ -848,12 +1007,16 @@ export class CreatePaymentRequestDto {
   @MaxLength(200)
   note?: string;
 
+  /** Optional freelance escrow contract ID to link this chat payment to. */
   @IsOptional()
   @IsString()
   @MaxLength(120)
   escrowContractId?: string;
 }
 
+/**
+ * Payload for submitting a UPI Transaction Reference (UTR) to confirm a manual payment.
+ */
 export class SubmitPaymentUtrDto {
   @IsString()
   @IsNotEmpty()
@@ -861,6 +1024,9 @@ export class SubmitPaymentUtrDto {
   utrNumber!: string;
 }
 
+/**
+ * Payload for creating a payment gateway checkout order for an in-chat payment request.
+ */
 export class CreateChatGatewayOrderDto {
   @IsOptional()
   @IsString()
@@ -868,6 +1034,9 @@ export class CreateChatGatewayOrderDto {
   provider?: 'RAZORPAY_ROUTE' | 'CASHFREE_EASY_SPLIT';
 }
 
+/**
+ * Payload for scheduling an event card inside a Circle conversation.
+ */
 export class CreateChatEventDto {
   @IsString()
   @IsNotEmpty()
@@ -895,12 +1064,18 @@ export class CreateChatEventDto {
   endsAt?: string;
 }
 
+/**
+ * Payload for recording a user's RSVP response to an in-chat event.
+ */
 export class RsvpChatEventDto {
   @IsString()
   @IsIn(EVENT_RSVP_RESPONSES)
   response!: (typeof EVENT_RSVP_RESPONSES)[number];
 }
 
+/**
+ * Payload for toggling per-user conversation flags (pin, favorite, archive, mute, theme).
+ */
 export class UpdateConversationStateDto {
   @IsOptional()
   @IsBoolean()
@@ -924,6 +1099,9 @@ export class UpdateConversationStateDto {
   chatTheme?: (typeof CHAT_THEME_IDS)[number];
 }
 
+/**
+ * Query parameters for searching campus landmarks, addresses, or coordinate/map URLs.
+ */
 export class SearchLocationQueryDto {
   @IsOptional()
   @IsString()
@@ -938,6 +1116,9 @@ export class SearchLocationQueryDto {
   limit?: number;
 }
 
+/**
+ * Query parameters for reverse-geocoding a latitude/longitude pair into a readable address.
+ */
 export class ReverseLocationQueryDto {
   @Type(() => Number)
   @Min(-90)
@@ -950,6 +1131,9 @@ export class ReverseLocationQueryDto {
   lng!: number;
 }
 
+/**
+ * Payload for sharing a static or live location pin to one or more channels or DM recipients.
+ */
 export class SendLocationShareDto {
   @IsOptional()
   @IsString()
@@ -986,20 +1170,24 @@ export class SendLocationShareDto {
   @MaxLength(40)
   source?: string;
 
+  /** Single destination channel ID (combined with `channelIds` on the server). */
   @IsOptional()
   @IsString()
   channelId?: string;
 
+  /** Additional destination channel IDs for multi-chat location sharing. */
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(20)
   @IsString({ each: true })
   channelIds?: string[];
 
+  /** Single DM recipient user ID (auto-opens a DM channel if needed). */
   @IsOptional()
   @IsString()
   targetUserId?: string;
 
+  /** Additional DM recipient user IDs for multi-user location sharing. */
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(20)

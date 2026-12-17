@@ -1,3 +1,9 @@
+/**
+ * @file circle-commerce.service.ts
+ * @description Handles in-chat UPI payment requests (manual UTR verification and payment gateway orders) as well as channel event cards and RSVPs.
+ * @architecture Called by `CircleCommerceController`; uses `PrismaService` (`chatPaymentRequest`, `chatEventCard`, `chatEventRsvp`, `campusEvent`, `syncedExternalEvent`, `channel`, `user`), `ChatService` for message creation and summaries, `ChatGateway` for WebSocket updates, and optional `FinanceService` for gateway checkout orders.
+ */
+
 import {
   BadRequestException,
   ForbiddenException,
@@ -17,9 +23,14 @@ import {
   RsvpChatEventDto,
 } from './dto/circle.dto.js';
 
+// Matches standard UPI Virtual Payment Addresses (e.g., student@okaxis).
 const UPI_VPA_REGEX = /^[a-zA-Z0-9.\-_]{2,64}@[a-zA-Z0-9]{2,32}$/;
+// Matches alphanumeric UPI UTR / transaction reference numbers (8-32 chars).
 const UTR_REGEX = /^[A-Za-z0-9]{8,32}$/;
 
+/**
+ * Coordinates peer-to-peer payment requests and interactive event cards within Circle channels.
+ */
 @Injectable()
 export class CircleCommerceService {
   constructor(
@@ -29,6 +40,7 @@ export class CircleCommerceService {
     @Optional() private readonly financeService?: FinanceService,
   ) {}
 
+  /** Resolves a display label for chat messages (`fullName`, `@username`, or `'Campus Peer'`). */
   private async resolveSenderName(userId: string): Promise<string> {
     const user = (this.prisma as any).user?.findUnique
       ? await (this.prisma as any).user.findUnique({
@@ -42,11 +54,15 @@ export class CircleCommerceService {
     );
   }
 
+  /**
+   * Validates UPI details, posts a `PAYMENT_REQUEST` chat message, persists the tracking record, and broadcasts it to the channel.
+   */
   async createPaymentRequest(
     userId: string,
     channelId: string,
     dto: CreatePaymentRequestDto,
   ) {
+    // Step 1: Validate UPI VPA, payee name, and confirm the requester can post in the channel.
     const upiId = dto.upiId.trim().toLowerCase();
     const payeeName = dto.payeeName.trim();
     if (!UPI_VPA_REGEX.test(upiId)) {
@@ -60,6 +76,7 @@ export class CircleCommerceService {
 
     await this.chatService.assertChannelAccess(channelId, userId);
 
+    // Step 2: Persist the backing chat message first so the payment request row links to `msg.id`.
     const senderName = await this.resolveSenderName(userId);
     const amountRupees = (dto.amountPaise / 100).toFixed(2);
     const note = dto.note?.trim() || null;
@@ -81,6 +98,7 @@ export class CircleCommerceService {
       },
     });
 
+    // Step 3: Store the PENDING payment request record and push the hydrated message over WebSocket.
     const repo = (this.prisma as any).chatPaymentRequest;
     if (!repo?.create) {
       throw new BadRequestException('Payment request storage is unavailable.');
@@ -117,6 +135,7 @@ export class CircleCommerceService {
    * Status moves to VERIFICATION_PENDING — only the requester (payee) can confirm receipt.
    */
   async submitPaymentUtr(userId: string, paymentId: string, utrNumber: string) {
+    // Step 1: Strip spaces from the pasted UTR and validate its alphanumeric length.
     const cleanUtr = utrNumber.trim().replace(/\s+/g, '');
     if (!UTR_REGEX.test(cleanUtr)) {
       throw new BadRequestException(
@@ -138,6 +157,7 @@ export class CircleCommerceService {
       return this.chatService.formatPaymentRequestSummary(existing);
     }
 
+    // Step 2: Move status to VERIFICATION_PENDING and notify channel listeners.
     const updated = await repo.update({
       where: { id: paymentId },
       data: {
@@ -170,6 +190,7 @@ export class CircleCommerceService {
     }
     await this.chatService.assertChannelAccess(existing.channelId, userId);
 
+    // Why: Only the requester (payee) can confirm bank receipt so payers cannot self-approve payments.
     if (existing.requesterId !== userId) {
       throw new ForbiddenException(
         'Only the payee (requester) can confirm receipt. Submit your UPI UTR reference so the payee can verify and confirm.',
@@ -202,12 +223,16 @@ export class CircleCommerceService {
     return summary;
   }
 
+  /**
+   * Allows the payee to reject an unverified UTR submission, clearing UTR metadata and returning status to `PENDING`.
+   */
   async rejectPaymentUtr(userId: string, paymentId: string) {
     const repo = (this.prisma as any).chatPaymentRequest;
     const existing = await repo?.findUnique?.({ where: { id: paymentId } });
     if (!existing) {
       throw new NotFoundException('Payment request not found.');
     }
+    // Why: Only the payee who issued the payment request can reject a submitted UTR.
     if (existing.requesterId !== userId) {
       throw new ForbiddenException('Only the payee can reject a submitted UTR.');
     }
@@ -235,11 +260,15 @@ export class CircleCommerceService {
     return summary;
   }
 
+  /**
+   * Creates a live or sandbox Razorpay Route / Cashfree Easy Split order for an unpaid chat payment request.
+   */
   async createChatGatewayOrder(
     userId: string,
     paymentId: string,
     provider?: 'RAZORPAY_ROUTE' | 'CASHFREE_EASY_SPLIT',
   ) {
+    // Step 1: Verify the payment request exists, is unpaid, and FinanceService is wired up.
     const repo = (this.prisma as any).chatPaymentRequest;
     const existing = await repo?.findUnique?.({ where: { id: paymentId } });
     if (!existing) {
@@ -257,6 +286,7 @@ export class CircleCommerceService {
       throw new BadRequestException('Payment gateway service is unavailable.');
     }
 
+    // Step 2: Request a checkout order from FinanceService and save the provider order ID.
     const providerEnum =
       provider === 'CASHFREE_EASY_SPLIT'
         ? PaymentProviderType.CASHFREE_EASY_SPLIT
@@ -298,7 +328,11 @@ export class CircleCommerceService {
     };
   }
 
+  /**
+   * Marks a gateway-backed chat payment as `PAID` in sandbox/dev environments; blocked whenever live gateway keys are configured.
+   */
   async captureSandboxChatGatewayOrder(userId: string, paymentId: string) {
+    // Step 1: Check whether live gateway credentials are active for either provider.
     const isRazorpayLive =
       !isSandboxEnabled() &&
       Boolean(process.env.RAZORPAY_KEY_ID?.trim()) &&
@@ -315,6 +349,7 @@ export class CircleCommerceService {
     }
     await this.chatService.assertChannelAccess(existing.channelId, userId);
 
+    // Why: Block simulated captures in production/live-key mode so payments must settle via real webhooks.
     const providerIsLive =
       existing.gatewayProvider === 'CASHFREE_EASY_SPLIT'
         ? isCashfreeLive
@@ -350,12 +385,16 @@ export class CircleCommerceService {
     return summary;
   }
 
+  /**
+   * Cancels an unpaid payment request; restricted to the original requester.
+   */
   async cancelPaymentRequest(userId: string, paymentId: string) {
     const repo = (this.prisma as any).chatPaymentRequest;
     const existing = await repo?.findUnique?.({ where: { id: paymentId } });
     if (!existing) {
       throw new NotFoundException('Payment request not found.');
     }
+    // Why: Only the original requester can cancel an unpaid payment request.
     if (existing.requesterId !== userId) {
       throw new ForbiddenException('Only the requester can cancel this payment request.');
     }
@@ -378,11 +417,15 @@ export class CircleCommerceService {
     return summary;
   }
 
+  /**
+   * Validates event dates, posts an `EVENT` chat message, stores the event card with the creator RSVP'd `GOING`, and broadcasts it.
+   */
   async createChatEvent(
     userId: string,
     channelId: string,
     dto: CreateChatEventDto,
   ) {
+    // Step 1: Validate title, start/end timestamps, and channel access.
     const title = dto.title.trim();
     if (!title) {
       throw new BadRequestException('Event title is required.');
@@ -407,6 +450,7 @@ export class CircleCommerceService {
 
     await this.chatService.assertChannelAccess(channelId, userId);
 
+    // Step 2: Create the chat message card and attach the persisted ChatEventCard + creator RSVP.
     const senderName = await this.resolveSenderName(userId);
     const description = dto.description?.trim() || null;
     const location = dto.location?.trim() || null;
@@ -461,6 +505,9 @@ export class CircleCommerceService {
     return hydratedMessage;
   }
 
+  /**
+   * Upserts the caller's RSVP (`GOING`, `MAYBE`, or `NOT_GOING`) and broadcasts an anonymized count summary to the channel.
+   */
   async rsvpChatEvent(userId: string, eventId: string, dto: RsvpChatEventDto) {
     const eventRepo = (this.prisma as any).chatEventCard;
     const rsvpRepo = (this.prisma as any).chatEventRsvp;
@@ -486,6 +533,7 @@ export class CircleCommerceService {
       include: { rsvps: true },
     });
 
+    // Why: Return a caller-personalized summary while broadcasting a user-agnostic summary to the whole channel.
     const viewerSummary = this.chatService.formatEventCardSummary(updated, userId);
     const channelSummary = this.chatService.formatEventCardSummary(updated, undefined);
 
@@ -499,6 +547,9 @@ export class CircleCommerceService {
     return viewerSummary;
   }
 
+  /**
+   * Aggregates upcoming channel event cards, university campus events, and Gmail-synced external events for the user.
+   */
   async listCircleEvents(userId: string) {
     const channelRepo = (this.prisma as any).channel;
     const chatEventRepo = (this.prisma as any).chatEventCard;
@@ -506,6 +557,7 @@ export class CircleCommerceService {
     const syncedRepo = (this.prisma as any).syncedExternalEvent;
     const userRepo = (this.prisma as any).user;
 
+    // Step 1: Fetch the user's university scope and all unarchived channels they can access.
     const userRow = userRepo?.findUnique
       ? await userRepo.findUnique({
           where: { id: userId },
@@ -533,6 +585,7 @@ export class CircleCommerceService {
     );
     const channelIds = Array.from(channelMap.keys());
 
+    // Step 2: Load channel events, campus events, and Gmail-synced events in parallel.
     const [chatEvents, campusEvents, gmailEvents] = await Promise.all([
       chatEventRepo?.findMany && channelIds.length > 0
         ? chatEventRepo.findMany({

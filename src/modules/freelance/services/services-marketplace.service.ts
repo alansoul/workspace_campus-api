@@ -1,3 +1,8 @@
+/**
+ * @file services-marketplace.service.ts
+ * @description Manages Fiverr-style productized service listings, saved services, service orders backed by milestone escrow contracts, custom offers, paid LiveKit consultations, and recurring retainer subscriptions in Northstar Campus.
+ * @architecture NestJS `@Injectable()` service in the `freelance` module; persists records via `PrismaService` (PostgreSQL) and optionally opens direct chat channels via `ChatService`.
+ */
 import {
   BadRequestException,
   ForbiddenException,
@@ -9,21 +14,32 @@ import { ContractStatus, ContractType, MilestoneStatus } from '@prisma/client';
 import { PrismaService } from '../../../prisma.service.js';
 import { ChatService } from '../../chat/chat.service.js';
 
+/**
+ * Recursively clones a value while converting `bigint` fields (such as minor-unit prices) to numbers for JSON responses.
+ */
 function toJsonSafe<T>(value: T): T {
+  // Why: JSON.stringify throws a TypeError when encountering native BigInt values returned by Prisma.
   return JSON.parse(
     JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? Number(v) : v)),
   ) as T;
 }
 
+/**
+ * Generates a URL-friendly slug from a service title with a random suffix to prevent collisions across listings.
+ */
 function slugify(input: string): string {
   const base = input
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 72);
+  // Why: Adding a short random token guarantees uniqueness even if two sellers pick the same title.
   return `${base || 'service'}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+/**
+ * Marketplace service powering productized services, escrow-backed service orders, custom offers, paid consultations, and retainers.
+ */
 @Injectable()
 export class ServicesMarketplaceService {
   constructor(
@@ -31,6 +47,9 @@ export class ServicesMarketplaceService {
     @Optional() private readonly chatService?: ChatService,
   ) {}
 
+  /**
+   * Sends an in-app freelance notification on a best-effort basis without failing the calling action if the write errors.
+   */
   private async notify(
     userId: string,
     kind: string,
@@ -47,7 +66,11 @@ export class ServicesMarketplaceService {
     }
   }
 
+  /**
+   * Batch-loads minimal public profile fields (including university affiliation) for a list of user IDs.
+   */
   private async hydrateUsersMap(userIds: string[]) {
+    // Why: Deduplicate IDs so we issue a single IN query instead of N+1 user lookups.
     const unique = Array.from(new Set(userIds.filter(Boolean)));
     if (unique.length === 0) return new Map<string, any>();
     const users = await this.prisma.user.findMany({
@@ -64,6 +87,9 @@ export class ServicesMarketplaceService {
     return new Map(users.map((u) => [u.id, u]));
   }
 
+  /**
+   * Computes average rating and review count per service listing, falling back to the seller's overall rating when a listing has no direct reviews.
+   */
   private async hydrateRatingsMap(services: Array<{ id: string; sellerId: string }>) {
     const result = new Map<string, { ratingAvg: number; reviewCount: number }>();
     const reviewRepo = (this.prisma as any).review;
@@ -71,6 +97,7 @@ export class ServicesMarketplaceService {
       return result;
     }
 
+    // Step 1: Collect unique seller and service IDs to batch-load order links and non-moderated reviews in parallel.
     const sellerIds = Array.from(new Set(services.map((s) => String(s.sellerId)).filter(Boolean)));
     const serviceIds = Array.from(new Set(services.map((s) => String(s.id)).filter(Boolean)));
     const orderRepo = (this.prisma as any).serviceOrder;
@@ -90,11 +117,13 @@ export class ServicesMarketplaceService {
         : Promise.resolve([]),
     ]);
 
+    // Step 2: Map each contract ID back to its service ID so contract reviews can be attributed to the ordered service.
     const serviceByContract = new Map<string, string>();
     for (const o of orders as Array<{ serviceId?: string; contractId?: string | null }>) {
       if (o.contractId && o.serviceId) serviceByContract.set(o.contractId, o.serviceId);
     }
 
+    // Step 3: Aggregate valid (> 0) rating values per service and per seller.
     const serviceRatings = new Map<string, number[]>();
     const sellerRatings = new Map<string, number[]>();
     for (const r of reviews as Array<{ contractId?: string; targetUserId: string; rating: number }>) {
@@ -111,6 +140,7 @@ export class ServicesMarketplaceService {
       sellerRatings.set(r.targetUserId, sArr);
     }
 
+    // Step 4: Prefer service-specific ratings, falling back to seller-wide averages when needed.
     for (const s of services) {
       const ratings = serviceRatings.get(s.id) ?? sellerRatings.get(s.sellerId) ?? [];
       if (ratings.length === 0) {
@@ -126,6 +156,9 @@ export class ServicesMarketplaceService {
     return result;
   }
 
+  /**
+   * Lists service listings filtered by search query, category, campus scope, or seller ID, hydrated with seller info and review stats.
+   */
   async listServices(params: {
     search?: string;
     category?: string;
@@ -133,6 +166,7 @@ export class ServicesMarketplaceService {
     sellerId?: string;
     viewerUniversityId?: string | null;
   }) {
+    // Step 1: Build Prisma filter criteria (restrict to ACTIVE listings unless inspecting a specific seller's catalog).
     const where: Record<string, any> = {};
     if (params.sellerId) {
       where.sellerId = params.sellerId;
@@ -154,6 +188,7 @@ export class ServicesMarketplaceService {
       ];
     }
 
+    // Step 2: Query matching listings along with ordered packages, add-ons, and intake requirements.
     const items = await (this.prisma as any).serviceListing.findMany({
       where,
       include: {
@@ -165,6 +200,7 @@ export class ServicesMarketplaceService {
       take: 60,
     });
 
+    // Step 3: Batch-hydrate seller profiles and rating stats, then return JSON-safe objects.
     const [sellerMap, ratingsMap] = await Promise.all([
       this.hydrateUsersMap(items.map((i: any) => String(i.sellerId))),
       this.hydrateRatingsMap(items.map((i: any) => ({ id: String(i.id), sellerId: String(i.sellerId) }))),
@@ -188,7 +224,11 @@ export class ServicesMarketplaceService {
     );
   }
 
+  /**
+   * Fetches full details for a single service listing (packages, add-ons, requirements, seller profile, and ratings).
+   */
   async getServiceDetail(serviceId: string) {
+    // Step 1: Load the service listing and its nested pricing tiers/requirements.
     const item = await (this.prisma as any).serviceListing.findUnique({
       where: { id: serviceId },
       include: {
@@ -198,6 +238,7 @@ export class ServicesMarketplaceService {
       },
     });
     if (!item) throw new NotFoundException('Service listing not found.');
+    // Step 2: Hydrate the seller profile and rating aggregates in parallel.
     const [sellerMap, ratingsMap] = await Promise.all([
       this.hydrateUsersMap([item.sellerId]),
       this.hydrateRatingsMap([{ id: String(item.id), sellerId: String(item.sellerId) }]),
@@ -211,6 +252,9 @@ export class ServicesMarketplaceService {
     });
   }
 
+  /**
+   * Creates a new productized service listing with pricing packages, optional add-ons, and buyer intake requirements.
+   */
   async createService(
     sellerId: string,
     universityId: string | null | undefined,
@@ -247,6 +291,7 @@ export class ServicesMarketplaceService {
       }>;
     },
   ) {
+    // Step 1: Validate core fields and fall back to a default Starter package when none are supplied.
     const title = body.title?.trim();
     const description = body.description?.trim();
     if (!title || title.length < 6) {
@@ -271,6 +316,7 @@ export class ServicesMarketplaceService {
             },
           ];
 
+    // Step 2: Precompute lowest package price and fastest delivery turnaround for catalog cards.
     const minPrice = Math.min(
       ...packages.map((p) => Math.max(10000, Math.round(Number(p.priceMinor) || 99900))),
     );
@@ -278,6 +324,7 @@ export class ServicesMarketplaceService {
       ...packages.map((p) => Math.max(1, Math.round(Number(p.deliveryDays) || 3))),
     );
 
+    // Step 3: Normalize strings/bounds, convert prices to BigInt minor units, and insert nested records.
     const created = await (this.prisma as any).serviceListing.create({
       data: {
         sellerId,
@@ -334,7 +381,11 @@ export class ServicesMarketplaceService {
     return toJsonSafe(created);
   }
 
+  /**
+   * Transitions a seller's service listing between `ACTIVE`, `PAUSED`, and `DRAFT` states after verifying ownership.
+   */
   async updateServiceStatus(serviceId: string, sellerId: string, status: string) {
+    // Step 1: Verify the listing exists and belongs to the requesting seller.
     const existing = await (this.prisma as any).serviceListing.findUnique({
       where: { id: serviceId },
     });
@@ -342,6 +393,7 @@ export class ServicesMarketplaceService {
     if (existing.sellerId !== sellerId) {
       throw new ForbiddenException('Only the service owner can update this listing.');
     }
+    // Step 2: Enforce valid listing lifecycle states before updating.
     const allowed = ['ACTIVE', 'PAUSED', 'DRAFT'];
     if (!allowed.includes(status)) {
       throw new BadRequestException('Invalid status.');
@@ -353,7 +405,11 @@ export class ServicesMarketplaceService {
     return toJsonSafe(updated);
   }
 
+  /**
+   * Bookmarks or removes a bookmark on a service listing for the current user.
+   */
   async toggleSaveService(userId: string, serviceId: string, save: boolean) {
+    // Why: Upsert safely handles repeated save clicks without failing on unique constraints.
     if (save) {
       await (this.prisma as any).savedService.upsert({
         where: { userId_serviceId: { userId, serviceId } },
@@ -368,13 +424,18 @@ export class ServicesMarketplaceService {
     return { saved: save, serviceId };
   }
 
+  /**
+   * Lists all service listings bookmarked by a user, hydrated with seller profiles and rating averages.
+   */
   async listSavedServices(userId: string) {
+    // Step 1: Load saved service IDs in reverse chronological order and exit early if empty.
     const rows = await (this.prisma as any).savedService.findMany({
       where: { userId },
       orderBy: { createdAt: 'desc' },
     });
     const ids = rows.map((r: any) => String(r.serviceId));
     if (ids.length === 0) return [];
+    // Step 2: Batch-fetch the full service listings along with seller profiles and ratings.
     const services = await (this.prisma as any).serviceListing.findMany({
       where: { id: { in: ids } },
       include: { packages: true, addons: true, requirements: true },
@@ -409,6 +470,7 @@ export class ServicesMarketplaceService {
       requirementsResponses?: Record<string, unknown>;
     },
   ) {
+    // Step 1: Validate the target listing, block self-orders, and resolve the chosen pricing tier.
     const service = await (this.prisma as any).serviceListing.findUnique({
       where: { id: serviceId },
       include: { packages: true, addons: true, requirements: true },
@@ -425,6 +487,7 @@ export class ServicesMarketplaceService {
       throw new BadRequestException('No package available for this service.');
     }
 
+    // Step 2: Sum selected add-on prices and extra turnaround days in BigInt minor units.
     const selectedAddonIds = new Set(body.addonIds || []);
     const selectedAddons = service.addons.filter((a: any) =>
       selectedAddonIds.has(a.id),
@@ -440,6 +503,7 @@ export class ServicesMarketplaceService {
     const totalMinor = BigInt(pkg.priceMinor) + addonsMinor;
     const totalDays = Number(pkg.deliveryDays || 3) + extraDays;
 
+    // Step 3: Best-effort open or reuse a direct chat channel so buyer and seller can collaborate immediately.
     let chatChannelId: string | null = null;
     if (this.chatService?.startDirectChat) {
       try {
@@ -452,6 +516,7 @@ export class ServicesMarketplaceService {
       }
     }
 
+    // Step 4: Hold delivery timer in REQUIREMENTS_NEEDED if mandatory intake questions weren't answered yet.
     const hasRequiredReqs = (service.requirements || []).some((r: any) => r.required);
     const providedReqs =
       body.requirementsResponses && Object.keys(body.requirementsResponses).length > 0;
@@ -462,6 +527,7 @@ export class ServicesMarketplaceService {
         ? new Date(Date.now() + totalDays * 86400 * 1000)
         : null;
 
+    // Step 5: Atomically create the escrow Contract + Milestone, ServiceOrder record, and bump listing orderCount.
     const result = await this.prisma.$transaction(async (tx) => {
       const contract = await tx.contract.create({
         data: {
@@ -523,6 +589,7 @@ export class ServicesMarketplaceService {
       return { order, contract };
     });
 
+    // Step 6: Alert the seller that a new order has been placed.
     await this.notify(
       service.sellerId,
       'SERVICE_ORDER',
@@ -534,7 +601,11 @@ export class ServicesMarketplaceService {
     return toJsonSafe(result);
   }
 
+  /**
+   * Lists the 50 most recent service orders where the user is either the buyer or seller.
+   */
   async listServiceOrders(userId: string) {
+    // Step 1: Load orders involving the user along with service metadata and intake questions.
     const orders = await (this.prisma as any).serviceOrder.findMany({
       where: { OR: [{ buyerId: userId }, { sellerId: userId }] },
       include: {
@@ -552,6 +623,7 @@ export class ServicesMarketplaceService {
       take: 50,
     });
 
+    // Step 2: Hydrate buyer and seller profile snapshots in one batched query.
     const userMap = await this.hydrateUsersMap(
       orders.flatMap((o: any) => [String(o.buyerId), String(o.sellerId)]),
     );
@@ -565,11 +637,15 @@ export class ServicesMarketplaceService {
     );
   }
 
+  /**
+   * Saves buyer answers to service intake requirements, transitions the order to `IN_PROGRESS`, and starts the delivery deadline.
+   */
   async submitOrderRequirements(
     orderId: string,
     buyerId: string,
     responses: Record<string, unknown>,
   ) {
+    // Step 1: Verify buyer ownership and start the delivery clock once requirements are provided.
     const order = await (this.prisma as any).serviceOrder.findUnique({
       where: { id: orderId },
     });
@@ -586,6 +662,7 @@ export class ServicesMarketplaceService {
         dueAt,
       },
     });
+    // Step 2: Notify the seller that work can now begin.
     await this.notify(
       order.sellerId,
       'ORDER_REQUIREMENTS',
@@ -596,6 +673,9 @@ export class ServicesMarketplaceService {
     return toJsonSafe(updated);
   }
 
+  /**
+   * Marks a service order as `DELIVERED` with delivery notes and attached files from the seller.
+   */
   async deliverServiceOrder(
     orderId: string,
     sellerId: string,
@@ -612,6 +692,7 @@ export class ServicesMarketplaceService {
       }>;
     },
   ) {
+    // Step 1: Verify seller ownership and store the submitted deliverable payload.
     const order = await (this.prisma as any).serviceOrder.findUnique({
       where: { id: orderId },
     });
@@ -628,6 +709,7 @@ export class ServicesMarketplaceService {
         deliveredAt: new Date(),
       },
     });
+    // Step 2: Notify the buyer so they can approve or request revisions.
     await this.notify(
       order.buyerId,
       'ORDER_DELIVERED',
@@ -638,11 +720,15 @@ export class ServicesMarketplaceService {
     return toJsonSafe(updated);
   }
 
+  /**
+   * Records a buyer's review decision (`APPROVE` -> `COMPLETED` or `REQUEST_REVISION` -> `REVISION_REQUESTED`).
+   */
   async reviewServiceOrder(
     orderId: string,
     buyerId: string,
     decision: 'APPROVE' | 'REQUEST_REVISION',
   ) {
+    // Step 1: Verify buyer ownership and apply the resulting status transition.
     const order = await (this.prisma as any).serviceOrder.findUnique({
       where: { id: orderId },
     });
@@ -658,6 +744,7 @@ export class ServicesMarketplaceService {
         ...(decision === 'APPROVE' ? { completedAt: new Date() } : {}),
       },
     });
+    // Step 2: Inform the seller whether the delivery was accepted or needs changes.
     await this.notify(
       order.sellerId,
       decision === 'APPROVE' ? 'ORDER_COMPLETED' : 'ORDER_REVISION',
@@ -673,6 +760,9 @@ export class ServicesMarketplaceService {
   // ---------------------------------------------------------------------------
   // Custom Offers (Chat + Workflow)
   // ---------------------------------------------------------------------------
+  /**
+   * Creates a custom freelance offer addressed to another user (resolved by ID, email, `@username`, or unique full name).
+   */
   async createCustomOffer(
     senderId: string,
     body: {
@@ -687,6 +777,7 @@ export class ServicesMarketplaceService {
       milestones?: Array<{ title: string; amountMinor: number }>;
     },
   ) {
+    // Step 1: Resolve the target recipient from ID, email, @username, or an unambiguous exact full name.
     const rawRecipient = String(body.recipientId || '').trim();
     if (!rawRecipient) {
       throw new BadRequestException('Select a valid recipient for your custom offer.');
@@ -724,10 +815,12 @@ export class ServicesMarketplaceService {
         'No registered user found matching that User ID, @username, email, or name.',
       );
     }
+    // Why: Guard against self-offers after resolving handles or emails to a concrete user record.
     if (recipientUser.id === senderId) {
       throw new BadRequestException('You cannot send a custom offer to yourself.');
     }
 
+    // Step 2: Persist the offer with clamped numeric fields, notify the recipient, and hydrate both participants.
     const resolvedRecipientId = recipientUser.id;
     const created = await (this.prisma as any).customOffer.create({
       data: {
@@ -759,6 +852,9 @@ export class ServicesMarketplaceService {
     });
   }
 
+  /**
+   * Lists the 40 most recent custom offers sent by or addressed to the given user.
+   */
   async listCustomOffers(userId: string) {
     const rows = await (this.prisma as any).customOffer.findMany({
       where: { OR: [{ senderId: userId }, { recipientId: userId }] },
@@ -777,11 +873,15 @@ export class ServicesMarketplaceService {
     );
   }
 
+  /**
+   * Accepts or declines a pending custom offer; accepting atomically creates an active milestone-based escrow contract.
+   */
   async respondCustomOffer(
     offerId: string,
     actorId: string,
     decision: 'ACCEPT' | 'DECLINE',
   ) {
+    // Step 1: Verify recipient authorization and ensure the offer has not already been acted upon.
     const offer = await (this.prisma as any).customOffer.findUnique({
       where: { id: offerId },
     });
@@ -793,6 +893,7 @@ export class ServicesMarketplaceService {
       throw new BadRequestException(`Custom offer is already ${offer.status}.`);
     }
 
+    // Step 2: Short-circuit on DECLINE without creating a contract.
     if (decision === 'DECLINE') {
       const declined = await (this.prisma as any).customOffer.update({
         where: { id: offerId },
@@ -801,11 +902,13 @@ export class ServicesMarketplaceService {
       return toJsonSafe({ offer: declined, contract: null });
     }
 
+    // Step 3: Fall back to a single full-price milestone if the offer did not break down custom milestones.
     const milestonesList =
       Array.isArray(offer.milestonesJson) && offer.milestonesJson.length > 0
         ? offer.milestonesJson
         : [{ title: offer.title, amountMinor: Number(offer.priceMinor) }];
 
+    // Step 4: Atomically provision the active Contract + Milestones and mark the offer ACCEPTED.
     const result = await this.prisma.$transaction(async (tx) => {
       const contract = await tx.contract.create({
         data: {
@@ -840,6 +943,7 @@ export class ServicesMarketplaceService {
       return { offer: updatedOffer, contract };
     });
 
+    // Step 5: Notify the freelancer who sent the offer that the contract room is ready.
     await this.notify(
       offer.senderId,
       'CUSTOM_OFFER_ACCEPTED',
@@ -853,6 +957,9 @@ export class ServicesMarketplaceService {
   // ---------------------------------------------------------------------------
   // Paid LiveKit Consultations & Recurring Subscriptions (P2)
   // ---------------------------------------------------------------------------
+  /**
+   * Lists active paid consultation offerings hydrated with each expert's profile.
+   */
   async listConsultations() {
     const items = await (this.prisma as any).consultationOffering.findMany({
       where: { isActive: true },
@@ -865,6 +972,9 @@ export class ServicesMarketplaceService {
     );
   }
 
+  /**
+   * Publishes a new paid 30- or 60-minute consultation offering for an expert.
+   */
   async createConsultation(
     expertId: string,
     body: {
@@ -877,6 +987,7 @@ export class ServicesMarketplaceService {
       availabilityNote?: string;
     },
   ) {
+    // Why: Constrain session length to standard 30- or 60-minute consultation slots.
     const created = await (this.prisma as any).consultationOffering.create({
       data: {
         expertId,
@@ -892,11 +1003,15 @@ export class ServicesMarketplaceService {
     return toJsonSafe(created);
   }
 
+  /**
+   * Books a paid consultation slot for a client, provisions a unique LiveKit room name, and notifies the expert.
+   */
   async bookConsultation(
     clientId: string,
     offeringId: string,
     body: { scheduledAt: string; clientNotes?: string },
   ) {
+    // Step 1: Validate offering existence, block self-booking, and parse the scheduled ISO timestamp.
     const offering = await (this.prisma as any).consultationOffering.findUnique({
       where: { id: offeringId },
     });
@@ -908,6 +1023,7 @@ export class ServicesMarketplaceService {
     if (Number.isNaN(when.getTime())) {
       throw new BadRequestException('Provide a valid scheduledAt date/time.');
     }
+    // Step 2: Generate a collision-resistant LiveKit room identifier, save the booking, and alert the expert.
     const roomName = `consult-${offeringId.slice(0, 8)}-${Date.now().toString(36)}`;
     const booking = await (this.prisma as any).consultationBooking.create({
       data: {
@@ -932,6 +1048,9 @@ export class ServicesMarketplaceService {
     return toJsonSafe(booking);
   }
 
+  /**
+   * Lists the 40 most recent consultation bookings where the user is either the client or the expert.
+   */
   async listConsultationBookings(userId: string) {
     const rows = await (this.prisma as any).consultationBooking.findMany({
       where: { OR: [{ clientId: userId }, { expertId: userId }] },
@@ -951,6 +1070,9 @@ export class ServicesMarketplaceService {
     );
   }
 
+  /**
+   * Lists recurring retainer subscriptions involving the user as either client or freelancer.
+   */
   async listSubscriptions(userId: string) {
     const rows = await (this.prisma as any).subscriptionContract.findMany({
       where: { OR: [{ clientId: userId }, { freelancerId: userId }] },
@@ -969,6 +1091,9 @@ export class ServicesMarketplaceService {
     );
   }
 
+  /**
+   * Starts a weekly or monthly recurring retainer contract on behalf of a client and notifies the freelancer.
+   */
   async createSubscription(
     actorId: string,
     body: {
@@ -981,6 +1106,7 @@ export class ServicesMarketplaceService {
       deliverables?: string[];
     },
   ) {
+    // Step 1: Compute the initial renewal timestamp from the selected billing cadence (7 or 30 days).
     const cycle = body.billingCycle === 'WEEKLY' ? 'WEEKLY' : 'MONTHLY';
     const renewalDays = cycle === 'WEEKLY' ? 7 : 30;
     const created = await (this.prisma as any).subscriptionContract.create({
@@ -996,6 +1122,7 @@ export class ServicesMarketplaceService {
         nextRenewalAt: new Date(Date.now() + renewalDays * 86400 * 1000),
       },
     });
+    // Step 2: Notify the freelancer that a recurring retainer is active.
     await this.notify(
       body.freelancerId,
       'SUBSCRIPTION_STARTED',
@@ -1006,11 +1133,15 @@ export class ServicesMarketplaceService {
     return toJsonSafe(created);
   }
 
+  /**
+   * Updates a recurring retainer's status (`ACTIVE`, `PAUSED`, or `CANCELLED`) when requested by either contract party.
+   */
   async updateSubscriptionStatus(
     subId: string,
     actorId: string,
     status: 'ACTIVE' | 'PAUSED' | 'CANCELLED',
   ) {
+    // Step 1: Verify subscription existence and ensure caller is either the client or freelancer.
     const sub = await (this.prisma as any).subscriptionContract.findUnique({
       where: { id: subId },
     });

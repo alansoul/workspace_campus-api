@@ -1,5 +1,11 @@
+/**
+ * @file turnstile.service.ts
+ * @description Server-side Cloudflare Turnstile CAPTCHA verification service for web bot protection.
+ * @architecture Called by `AuthController` (and exported by `IamModule`); posts verification requests to Cloudflare's `siteverify` API.
+ */
 import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 
+/** JSON shape returned by Cloudflare's `/turnstile/v0/siteverify` endpoint. */
 interface TurnstileSiteverifyResponse {
   success: boolean;
   action?: string;
@@ -7,10 +13,16 @@ interface TurnstileSiteverifyResponse {
   'error-codes'?: string[];
 }
 
+/**
+ * Validates single-use Cloudflare Turnstile tokens submitted by web forms (signup, OTP login, password reset).
+ */
 @Injectable()
 export class TurnstileService {
   private readonly logger = new Logger(TurnstileService.name);
 
+  /**
+   * Parses the comma-separated `TURNSTILE_HOSTNAMES` allowlist into normalized lowercase hostnames.
+   */
   private getExpectedHostnames(): Set<string> {
     return new Set(
       (process.env.TURNSTILE_HOSTNAMES ?? '')
@@ -29,6 +41,7 @@ export class TurnstileService {
     expectedAction: string,
     remoteIp?: string,
   ): Promise<void> {
+    // Step 1: Check secret configuration; skip only in non-production local dev when unconfigured.
     const secret = process.env.TURNSTILE_SECRET?.trim();
     const isProd = process.env.NODE_ENV === 'production';
 
@@ -43,6 +56,7 @@ export class TurnstileService {
       return;
     }
 
+    // Step 2: Validate hostname allowlist and token bounds before making an external network request.
     const expectedHostnames = this.getExpectedHostnames();
     if (
       expectedHostnames.size === 0 ||
@@ -55,6 +69,7 @@ export class TurnstileService {
       );
     }
 
+    // Step 3: Call Cloudflare's siteverify endpoint with a 10s timeout.
     const params = new URLSearchParams({
       secret,
       response: token,
@@ -87,6 +102,7 @@ export class TurnstileService {
       );
     }
 
+    // Step 4: Enforce action and hostname matching so tokens solved on another page or domain cannot be replayed here.
     const verifiedHostname = result.hostname?.toLowerCase() ?? '';
     if (
       result.success !== true ||

@@ -1,11 +1,23 @@
+/**
+ * @file google-gmail.service.ts
+ * @description Handles Google Gmail OAuth2 consent/callback flows, access-token refresh, and fetching filtered academic inbox emails with attachments.
+ * @architecture NestJS injectable service in the university module; reads and updates Gmail OAuth fields on `PrismaService.user` and calls Google OAuth2 and Gmail v1 REST APIs.
+ */
+
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service.js';
 
+/**
+ * Single RFC-2822 header entry returned in a Gmail message payload.
+ */
 interface GmailHeader {
   name: string;
   value: string;
 }
 
+/**
+ * Recursive MIME part node inside a Gmail `format=full` message payload.
+ */
 interface GmailPart {
   filename?: string;
   mimeType?: string;
@@ -13,6 +25,9 @@ interface GmailPart {
   parts?: GmailPart[];
 }
 
+/**
+ * Normalized attachment metadata extracted from a Gmail message.
+ */
 export interface ExtractedEmailAttachment {
   filename: string;
   mimeType: string;
@@ -21,6 +36,9 @@ export interface ExtractedEmailAttachment {
   attachmentId?: string;
 }
 
+/**
+ * Subset of fields returned by the Gmail `users.messages.get` endpoint.
+ */
 interface GmailMessageDetail {
   id: string;
   threadId?: string;
@@ -34,10 +52,16 @@ interface GmailMessageDetail {
   };
 }
 
+/**
+ * Manages student Gmail OAuth connections and fetches campus-related emails.
+ */
 @Injectable()
 export class GoogleGmailService {
   private readonly logger = new Logger(GoogleGmailService.name);
 
+  /**
+   * Initializes the Gmail service with Prisma database access.
+   */
   constructor(private readonly prisma: PrismaService) {}
 
   /**
@@ -45,6 +69,7 @@ export class GoogleGmailService {
    */
   private decodeBase64Url(data: string): string {
     try {
+      // Why: Gmail returns URL-safe Base64 ('-' and '_') which must be normalized before decoding.
       const base64 = data.replace(/-/g, '+').replace(/_/g, '/');
       return Buffer.from(base64, 'base64').toString('utf-8');
     } catch {
@@ -57,15 +82,18 @@ export class GoogleGmailService {
    */
   private extractBodyFromPayload(payload?: GmailMessageDetail['payload']): string {
     if (!payload) return '';
+    // Step 1: Handle single-part emails whose body lives directly on the root payload.
     if (payload.body?.data) {
       return this.decodeBase64Url(payload.body.data);
     }
     if (payload.parts && payload.parts.length > 0) {
+      // Step 2: Prefer plain-text parts first for cleaner downstream parsing.
       for (const part of payload.parts) {
         if (part.mimeType === 'text/plain' && part.body?.data) {
           return this.decodeBase64Url(part.body.data);
         }
       }
+      // Step 3: Fall back to any top-level part containing body data (e.g., text/html).
       for (const part of payload.parts) {
         if (part.body?.data) {
           return this.decodeBase64Url(part.body.data);
@@ -95,11 +123,13 @@ export class GoogleGmailService {
     if (!payload?.parts) return [];
     const attachments: ExtractedEmailAttachment[] = [];
 
+    // Step 1: Walk nested MIME parts recursively to collect named file attachments.
     const traverse = (parts?: GmailPart[]) => {
       if (!parts) return;
       for (const part of parts) {
         if (part.filename && part.filename.trim().length > 0) {
           const rawBytes = part.body?.size || 0;
+          // Why: Format byte counts into human-readable MB or KB (minimum 1 KB) for UI display.
           const sizeFormatted =
             rawBytes > 1024 * 1024
               ? `${(rawBytes / (1024 * 1024)).toFixed(1)} MB`
@@ -127,6 +157,7 @@ export class GoogleGmailService {
    * Checks if user has a verified Gmail connection in database
    */
   async getConnectionStatus(userId: string) {
+    // Why: Dynamic cast accesses Gmail OAuth columns stored on the User model.
     const user = (await (this.prisma.user as any).findUnique({
       where: { id: userId },
       select: {
@@ -136,6 +167,7 @@ export class GoogleGmailService {
       },
     })) as { email: string; gmailRefreshToken?: string; gmailConnectedAt?: Date } | null;
 
+    // Why: A saved refresh token proves ongoing offline access was granted.
     const isConnected = Boolean(user?.gmailRefreshToken);
     return {
       connected: isConnected,
@@ -152,6 +184,7 @@ export class GoogleGmailService {
     const redirectUri = process.env.GOOGLE_GMAIL_REDIRECT_URI;
     const scope = encodeURIComponent('https://www.googleapis.com/auth/gmail.readonly');
 
+    // Why: access_type=offline and prompt=consent force Google to return a refresh_token; state ties the callback back to userId.
     return (
       `https://accounts.google.com/o/oauth2/v2/auth?` +
       `client_id=${clientId}&` +
@@ -170,6 +203,7 @@ export class GoogleGmailService {
   async handleCallback(code: string, userId: string) {
     const tokenUrl = 'https://oauth2.googleapis.com/token';
 
+    // Step 1: Exchange the one-time OAuth authorization code for access and refresh tokens.
     const response = await fetch(tokenUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -193,6 +227,7 @@ export class GoogleGmailService {
       refresh_token?: string;
     };
 
+    // Step 2: Persist the fresh access token and update the refresh token only when Google sends one.
     const updateData: Record<string, unknown> = {
       gmailAccessToken: tokens.access_token,
       gmailConnectedAt: new Date(),
@@ -214,6 +249,7 @@ export class GoogleGmailService {
    * Refreshes access token if expired
    */
   async getValidAccessToken(userId: string): Promise<string | null> {
+    // Step 1: Load the user's stored Gmail tokens; bail out if Gmail is not linked.
     const user = (await (this.prisma.user as any).findUnique({
       where: { id: userId },
     })) as { gmailAccessToken?: string; gmailRefreshToken?: string } | null;
@@ -221,6 +257,7 @@ export class GoogleGmailService {
     if (!user?.gmailRefreshToken) return null;
 
     try {
+      // Step 2: Mint a fresh short-lived access token using the long-lived refresh token.
       const res = await fetch('https://oauth2.googleapis.com/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -241,6 +278,7 @@ export class GoogleGmailService {
         return data.access_token;
       }
     } catch {
+      // Why: Fall back to the cached access token when Google's token endpoint is briefly unreachable.
       this.logger.warn('Token refresh failed, using stored token');
     }
 
@@ -309,18 +347,21 @@ export class GoogleGmailService {
             headers.find((h) => h.name.toLowerCase() === 'from')?.value || 'Unknown Sender';
 
           // In-memory guard: Skip if sender is an excluded commercial/system service
+          // Why: Automated campus notices from iiitnr.edu.in may use noreply addresses, so exempt them.
           const lowerSender = sender.toLowerCase();
           const isSystemSpam = excludedSenders.some((domain) => lowerSender.includes(domain));
           if (isSystemSpam && !lowerSender.includes('iiitnr.edu.in')) {
             continue;
           }
 
+          // Step 4: Decode email body, extract attachments, and normalize metadata for the UI.
           const rawBody =
             this.extractBodyFromPayload(fullMsg.payload) || fullMsg.snippet || '';
           const decodedBody = this.cleanHtmlEntities(rawBody);
           const attachments = this.extractAttachmentsFromPayload(fullMsg.payload);
           const isUnread = Boolean(fullMsg.labelIds?.includes('UNREAD'));
 
+          // Why: threadId opens the full conversation thread in Gmail when available.
           const targetId = fullMsg.threadId || msg.id;
 
           // Valid universal Gmail URL: switches directly to the authenticated campus session

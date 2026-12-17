@@ -1,3 +1,9 @@
+/**
+ * @file circle-calls.service.ts
+ * @description Manages Circle voice/video call lifecycles, LiveKit JWT generation, adaptive media presets, multi-device handoff, call history, and shareable call links.
+ * @architecture Called by `CircleCallsController`; persists call state via `PrismaService` (`callSession`, `callParticipant`, `callLink`, `channel`, `user`), enforces channel/block access via `ChatService`, broadcasts call events via `ChatGateway`, and signs room tokens with `livekit-server-sdk`.
+ */
+
 import {
   BadRequestException,
   ForbiddenException,
@@ -19,6 +25,9 @@ import {
   UpdateCallParticipantDto,
 } from './dto/circle.dto.js';
 
+/**
+ * Adaptive WebRTC bandwidth presets returned to call clients so they can scale resolution, FPS, and bitrate to network conditions.
+ */
 export const ADAPTIVE_CALL_PRESETS = {
   HIGH_HD: {
     label: 'High HD (1080p)',
@@ -74,6 +83,9 @@ export const ADAPTIVE_CALL_PRESETS = {
   },
 } as const;
 
+/**
+ * Coordinates Circle call sessions, LiveKit SFU room tokens, participant state, and call links.
+ */
 @Injectable()
 export class CircleCallsService {
   constructor(
@@ -82,11 +94,13 @@ export class CircleCallsService {
     private readonly chatGateway: ChatGateway,
   ) {}
 
+  /** Sanitizes a client-supplied device identifier and falls back to `'primary'` when omitted. */
   private normalizeDeviceKey(deviceKey?: string): string {
     const clean = deviceKey?.trim();
     return clean && clean.length > 0 ? clean.slice(0, 128) : 'primary';
   }
 
+  /** Picks the WebSocket URL for the LiveKit media server from backend or public environment config. */
   private resolveLiveKitServerUrl(): string {
     return (
       process.env.LIVEKIT_URL ||
@@ -95,6 +109,9 @@ export class CircleCallsService {
     );
   }
 
+  /**
+   * Signs a 4-hour LiveKit access token bound to a composite `userId::deviceKey` identity.
+   */
   private async signLiveKitJwt(
     user: { sub: string; fullName?: string; email?: string },
     roomName: string,
@@ -110,6 +127,7 @@ export class CircleCallsService {
       );
     }
 
+    // Why: Encoding deviceKey into the LiveKit identity lets one user stay connected on multiple devices at once without collisions.
     const identity = `${user.sub}::${deviceKey}`;
     const displayName = user.fullName || user.email?.split('@')[0] || 'Campus Peer';
 
@@ -139,6 +157,9 @@ export class CircleCallsService {
     };
   }
 
+  /**
+   * Lists ongoing (`RINGING` or `ACTIVE`) call sessions across channels accessible to the user, including their currently joined devices.
+   */
   async listActiveCalls(userId: string) {
     const sessionRepo = (this.prisma as any).callSession;
     const channelRepo = (this.prisma as any).channel;
@@ -146,6 +167,7 @@ export class CircleCallsService {
       return [];
     }
 
+    // Step 1: Resolve all channels the user owns, joined, or can read as system channels.
     const accessibleChannels = await channelRepo.findMany({
       where: {
         OR: [
@@ -163,6 +185,7 @@ export class CircleCallsService {
     const channelIds = Array.from(channelMap.keys());
     if (channelIds.length === 0) return [];
 
+    // Step 2: Fetch active sessions in those channels along with participants who have not left yet.
     const sessions = await sessionRepo.findMany({
       where: {
         channelId: { in: channelIds },
@@ -199,7 +222,11 @@ export class CircleCallsService {
     });
   }
 
+  /**
+   * Starts a call in a channel if none is running, or joins the caller's device to the active call session and rings peers on new calls.
+   */
   async startOrJoinCall(user: AuthenticatedUser, dto: StartCallDto) {
+    // Step 1: Enforce channel membership and block rules on 1:1 direct channels.
     await this.chatService.assertChannelAccess(dto.channelId, user.sub);
 
     const channel = await (this.prisma as any).channel.findUnique({
@@ -217,6 +244,7 @@ export class CircleCallsService {
       }
     }
 
+    // Step 2: Reuse an existing RINGING/ACTIVE session for this channel, or open a fresh room.
     const sessionRepo = (this.prisma as any).callSession;
     const participantRepo = (this.prisma as any).callParticipant;
 
@@ -249,6 +277,7 @@ export class CircleCallsService {
       });
     }
 
+    // Step 3: Upsert the participant record for this user+device (clearing leftAt/hold if rejoining).
     const safeDeviceKey = this.normalizeDeviceKey(dto.deviceKey);
     const platform = dto.platform ?? 'WEB';
 
@@ -279,6 +308,7 @@ export class CircleCallsService {
       },
     });
 
+    // Step 4: Sync caller device state and ring either the targeted DM peer or the whole channel for new calls.
     this.chatGateway.emitToUser?.(user.sub, 'circle:call:state', {
       type: 'JOINED',
       sessionId: session.id,
@@ -311,11 +341,15 @@ export class CircleCallsService {
     };
   }
 
+  /**
+   * Ensures the user has an active participant row in the channel's call and returns a LiveKit JWT plus WebRTC configuration.
+   */
   async issueCallToken(
     user: AuthenticatedUser,
     channelId: string,
     query: CallTokenQueryDto,
   ) {
+    // Step 1: Verify channel access and join/create the underlying call session.
     await this.chatService.assertChannelAccess(channelId, user.sub);
 
     const safeDeviceKey = this.normalizeDeviceKey(query.deviceKey);
@@ -330,6 +364,7 @@ export class CircleCallsService {
       platform,
     });
 
+    // Step 2: Sign a LiveKit token scoped to this session's room and device identity.
     const signed = await this.signLiveKitJwt(
       user,
       session.roomName,
@@ -366,6 +401,9 @@ export class CircleCallsService {
     };
   }
 
+  /**
+   * Updates a participant's live media flags (mute, camera, screen share, hold, or quality profile) and broadcasts the change.
+   */
   async updateParticipantState(
     userId: string,
     sessionId: string,
@@ -415,6 +453,9 @@ export class CircleCallsService {
     return updated;
   }
 
+  /**
+   * Transfers an ongoing call from one device to another by marking the old device as left and issuing a LiveKit token for the target device.
+   */
   async transferCallToDevice(
     user: AuthenticatedUser,
     sessionId: string,
@@ -429,6 +470,7 @@ export class CircleCallsService {
     }
     await this.chatService.assertChannelAccess(session.channelId, user.sub);
 
+    // Step 1: Close out the previous device's participant row when a source device key is provided.
     const now = new Date();
     if (dto.fromDeviceKey?.trim()) {
       await participantRepo.updateMany({
@@ -442,6 +484,7 @@ export class CircleCallsService {
       });
     }
 
+    // Step 2: Register/reactivate the target device participant and mint its new LiveKit JWT.
     const targetKey = this.normalizeDeviceKey(dto.targetDeviceKey);
     const platform = dto.platform ?? 'WEB';
 
@@ -492,6 +535,9 @@ export class CircleCallsService {
     };
   }
 
+  /**
+   * Marks the user's device(s) or all participants as having left a call, and closes the session once nobody remains.
+   */
   async leaveCall(userId: string, sessionId: string, dto: LeaveCallDto) {
     const sessionRepo = (this.prisma as any).callSession;
     const participantRepo = (this.prisma as any).callParticipant;
@@ -502,6 +548,7 @@ export class CircleCallsService {
     }
     await this.chatService.assertChannelAccess(session.channelId, userId);
 
+    // Step 1: Stamp `leftAt` on all participants (`endForAll`), one specific device, or all devices of this user.
     const now = new Date();
     if (dto.endForAll) {
       await participantRepo.updateMany({
@@ -525,6 +572,7 @@ export class CircleCallsService {
       });
     }
 
+    // Step 2: End the session and notify the channel when everyone has left or `endForAll` was requested.
     const remainingCount = await participantRepo.count({
       where: { sessionId, leftAt: null },
     });
@@ -556,6 +604,9 @@ export class CircleCallsService {
     };
   }
 
+  /**
+   * Returns up to 60 recent call logs for the user, enriched with peer profile info, direction, duration, and missed-call detection.
+   */
   async listCallHistory(
     userId: string,
     filter: 'all' | 'missed' | 'incoming' | 'outgoing' = 'all',
@@ -587,6 +638,7 @@ export class CircleCallsService {
       memberChannels.map((c: any) => [c.id, c]),
     );
 
+    // Step 1: Load up to 60 recent call sessions initiated by, joined by, or targeting the user's channels.
     const sessions = await sessionRepo.findMany({
       where: {
         OR: [
@@ -600,6 +652,7 @@ export class CircleCallsService {
       take: 60,
     });
 
+    // Step 2: Batch-load peer profiles for DM callers/recipients to avoid N+1 database queries.
     const userIdsToResolve = new Set<string>();
     for (const s of sessions || []) {
       if (s.initiatedById) userIdsToResolve.add(s.initiatedById);
@@ -620,6 +673,7 @@ export class CircleCallsService {
         : [];
     const userById = new Map<string, any>(users.map((u: any) => [u.id, u]));
 
+    // Step 3: Derive direction, missed-call status, display title, and call duration for each session.
     const items = (sessions || []).map((s: any) => {
       const ch = channelById.get(s.channelId);
       const isDirect = Boolean(ch?.isDirect || s.mode === 'DIRECT_ONE_TO_ONE');
@@ -681,6 +735,7 @@ export class CircleCallsService {
     return items;
   }
 
+  /** Generates a readable `NS-XXXXXX` invite code omitting visually ambiguous characters (`I`, `O`, `0`, `1`). */
   private generateCallCode(): string {
     const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
     let suffix = '';
@@ -690,6 +745,7 @@ export class CircleCallsService {
     return `NS-${suffix}`;
   }
 
+  /** Lists up to 30 active (non-revoked) shareable call links created by the user. */
   async listCallLinks(userId: string) {
     const repo = (this.prisma as any).callLink;
     if (!repo?.findMany) return [];
@@ -707,6 +763,7 @@ export class CircleCallsService {
     }));
   }
 
+  /** Creates a shareable call link (valid for 14 days) optionally tied to a specific channel or scheduled start time. */
   async createCallLink(user: AuthenticatedUser, dto: CreateCallLinkDto) {
     const repo = (this.prisma as any).callLink;
     if (!repo?.create) {
@@ -745,6 +802,7 @@ export class CircleCallsService {
     };
   }
 
+  /** Looks up a shareable call link by code, rejecting revoked or expired links, and returns creator display info. */
   async resolveCallLink(code: string) {
     const repo = (this.prisma as any).callLink;
     const userRepo = (this.prisma as any).user;
@@ -775,6 +833,7 @@ export class CircleCallsService {
     };
   }
 
+  /** Soft-revokes a call link after verifying the requesting user is its creator. */
   async revokeCallLink(userId: string, linkId: string) {
     const repo = (this.prisma as any).callLink;
     if (!repo?.findUnique) {

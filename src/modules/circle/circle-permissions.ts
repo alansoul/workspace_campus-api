@@ -1,3 +1,10 @@
+/**
+ * @file circle-permissions.ts
+ * @description Defines channel types, community visibility tiers, Circle permission flags, default role presets, and the deterministic channel permission resolver.
+ * @architecture Shared domain utility imported by `CircleCommunitiesService` and Circle chat permission checks; pure functions with no database or network dependencies.
+ */
+
+/** Supported channel formats inside a Northstar Circle community. */
 export const CIRCLE_CHANNEL_TYPES = [
   'TEXT',
   'ANNOUNCEMENT',
@@ -9,16 +16,20 @@ export const CIRCLE_CHANNEL_TYPES = [
   'RESOURCE',
 ] as const;
 
+/** Union of valid Circle channel type strings. */
 export type CircleChannelType = (typeof CIRCLE_CHANNEL_TYPES)[number];
 
+/** Who can discover and join a Circle community without an invite code. */
 export const COMMUNITY_VISIBILITIES = [
   'PUBLIC',
   'CAMPUS_ONLY',
   'PRIVATE',
 ] as const;
 
+/** Union of valid community visibility levels. */
 export type CommunityVisibility = (typeof COMMUNITY_VISIBILITIES)[number];
 
+/** Granular capability flags assigned to community roles and channel overrides. */
 export const CIRCLE_PERMISSIONS = [
   'VIEW_CHANNEL',
   'SEND_MESSAGES',
@@ -37,10 +48,13 @@ export const CIRCLE_PERMISSIONS = [
   'ADMINISTRATOR',
 ] as const;
 
+/** Union of all recognized Circle permission identifiers. */
 export type CirclePermission = (typeof CIRCLE_PERMISSIONS)[number];
 
+// Fast lookup set used to discard unknown permission strings during normalization.
 const PERMISSION_SET = new Set<string>(CIRCLE_PERMISSIONS);
 
+/** Baseline permissions seeded onto the default `@everyone` role for new communities. */
 export const DEFAULT_EVERYONE_PERMISSIONS: CirclePermission[] = [
   'VIEW_CHANNEL',
   'SEND_MESSAGES',
@@ -49,6 +63,7 @@ export const DEFAULT_EVERYONE_PERMISSIONS: CirclePermission[] = [
   'START_CALLS',
 ];
 
+/** Default permissions seeded onto the `Moderator` role for new communities. */
 export const DEFAULT_MODERATOR_PERMISSIONS: CirclePermission[] = [
   ...DEFAULT_EVERYONE_PERMISSIONS,
   'MANAGE_MESSAGES',
@@ -59,10 +74,14 @@ export const DEFAULT_MODERATOR_PERMISSIONS: CirclePermission[] = [
   'SPEAK_IN_STAGE',
 ];
 
+/** Default permissions seeded onto the `Admin` role for new communities (grants all capabilities). */
 export const DEFAULT_ADMIN_PERMISSIONS: CirclePermission[] = [
   ...CIRCLE_PERMISSIONS,
 ];
 
+/**
+ * Sanitizes an untrusted array of permission strings into unique, valid `CirclePermission` values.
+ */
 export function normalizePermissionList(input: unknown): CirclePermission[] {
   if (!Array.isArray(input)) return [];
   const unique = new Set<CirclePermission>();
@@ -77,6 +96,9 @@ export function normalizePermissionList(input: unknown): CirclePermission[] {
   return Array.from(unique);
 }
 
+/**
+ * Safely parses a JSON-encoded permission list from the database, falling back to `[]` if blank or malformed.
+ */
 export function parsePermissionJson(raw?: string | null): CirclePermission[] {
   if (!raw || !raw.trim()) return [];
   try {
@@ -86,6 +108,7 @@ export function parsePermissionJson(raw?: string | null): CirclePermission[] {
   }
 }
 
+/** Role record shape accepted by the permission resolver (either pre-parsed or JSON-encoded). */
 export interface RolePermissionInput {
   id: string;
   name: string;
@@ -95,6 +118,7 @@ export interface RolePermissionInput {
   permissions?: CirclePermission[];
 }
 
+/** Per-channel allow/deny permission override tied to a single community role. */
 export interface ChannelOverrideInput {
   roleId: string;
   allowJson?: string | null;
@@ -103,6 +127,7 @@ export interface ChannelOverrideInput {
   deny?: CirclePermission[];
 }
 
+/** Final computed permission flags and convenient boolean capability checks for a user in a channel. */
 export interface EffectivePermissionResolution {
   isOwner: boolean;
   isAdmin: boolean;
@@ -142,6 +167,7 @@ export function resolveChannelPermissions(params: {
   channelType?: string | null;
   isChannelLocked?: boolean;
 }): EffectivePermissionResolution {
+  // Step 1: Banned members get zero permissions regardless of any roles or overrides.
   if (params.isBanned) {
     return {
       isOwner: false,
@@ -162,6 +188,7 @@ export function resolveChannelPermissions(params: {
     };
   }
 
+  // Step 3: Collect @everyone default roles and the member's explicitly assigned roles into base permissions.
   const assignedSet = new Set(params.assignedRoleIds);
   const defaultRoleIds = new Set(
     params.allRoles.filter((r) => r.isDefault).map((r) => r.id),
@@ -177,6 +204,7 @@ export function resolveChannelPermissions(params: {
     for (const p of perms) baseSet.add(p);
   }
 
+  // Step 2: Community owners and ADMINISTRATOR role holders receive full access (muted users still cannot send).
   const isOwner = params.userId === params.communityOwnerId;
   const isAdmin = isOwner || baseSet.has('ADMINISTRATOR');
 
@@ -209,6 +237,7 @@ export function resolveChannelPermissions(params: {
     appliedOverrideRoleIds.push(ov.roleId);
     const deny = ov.deny ?? parsePermissionJson(ov.denyJson);
     const allow = ov.allow ?? parsePermissionJson(ov.allowJson);
+    // Why: Apply denies before allows so an explicit channel allow wins over a default deny.
     for (const p of deny) resolved.delete(p);
     for (const p of allow) resolved.add(p);
   }
@@ -224,14 +253,17 @@ export function resolveChannelPermissions(params: {
     for (const p of deny) roleDeny.add(p);
     for (const p of allow) roleAllow.add(p);
   }
+  // Why: Union all assigned role denies/allows first so an allow on one role overrides a deny on another.
   for (const p of roleDeny) resolved.delete(p);
   for (const p of roleAllow) resolved.add(p);
 
   // Step 6: Channel type / lock / mute enforcement
+  // Why: Users who cannot view a channel should not retain any interactive permissions inside it.
   if (!resolved.has('VIEW_CHANNEL')) {
     resolved.clear();
   }
 
+  // Why: Announcement channels restrict posting to moderators or channel managers.
   if (
     params.channelType?.toUpperCase() === 'ANNOUNCEMENT' &&
     !resolved.has('MANAGE_MESSAGES') &&
@@ -240,6 +272,7 @@ export function resolveChannelPermissions(params: {
     resolved.delete('SEND_MESSAGES');
   }
 
+  // Why: Locked channels prevent regular members from posting or starting/replying in threads.
   if (
     params.isChannelLocked &&
     !resolved.has('MANAGE_MESSAGES') &&
@@ -250,6 +283,7 @@ export function resolveChannelPermissions(params: {
     resolved.delete('SEND_IN_THREADS');
   }
 
+  // Why: Active community mutes silence messaging and stage speaking while preserving read access.
   if (params.isMuted) {
     resolved.delete('SEND_MESSAGES');
     resolved.delete('CREATE_THREADS');

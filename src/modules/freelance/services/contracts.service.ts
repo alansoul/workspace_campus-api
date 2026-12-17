@@ -1,3 +1,9 @@
+/**
+ * @file contracts.service.ts
+ * @description Manages freelance contracts, milestones, deliverables, Kanban tasks, time tracking, reviews, and disputes.
+ * @architecture Service in the Freelance module (`campus-api/src/modules/freelance`); reads and writes PostgreSQL via `PrismaService` and converts BigInt currency fields with `toJsonSafe`.
+ */
+
 import {
   BadRequestException,
   ConflictException,
@@ -31,10 +37,17 @@ import {
   UpdateProjectTaskDto,
 } from '../dto/contracts.dto.js';
 
+/**
+ * Orchestrates the post-hire contract lifecycle from proposal acceptance through milestone review,
+ * project execution, client/freelancer reviews, and dispute freezing.
+ */
 @Injectable()
 export class ContractsService {
   constructor(private readonly prisma: PrismaService) {}
 
+  /**
+   * Checks whether a user currently holds an ACTIVE membership in the given organization.
+   */
   private async isOrgActiveMember(orgId: string | null, userId: string): Promise<boolean> {
     if (!orgId) return false;
     const member = await this.prisma.organizationMember.findUnique({
@@ -44,6 +57,9 @@ export class ContractsService {
     return member !== null && member.status === OrganizationMemberStatus.ACTIVE;
   }
 
+  /**
+   * Checks whether a user is an ACTIVE OWNER or MANAGER of the given organization, granting agency management permissions.
+   */
   private async isOrgManager(orgId: string | null, userId: string): Promise<boolean> {
     if (!orgId) return false;
     const member = await this.prisma.organizationMember.findUnique({
@@ -57,6 +73,9 @@ export class ContractsService {
     );
   }
 
+  /**
+   * Determines whether the actor can perform client-side actions (either the direct client or an active client-org manager).
+   */
   private async isClientActor(
     contract: { clientId: string; clientOrganizationId?: string | null },
     actorId: string,
@@ -65,6 +84,9 @@ export class ContractsService {
     return this.isOrgManager(contract.clientOrganizationId ?? null, actorId);
   }
 
+  /**
+   * Determines whether the actor can perform freelancer-side actions (either the hired freelancer or an active agency member).
+   */
   private async isFreelancerActor(
     contract: { freelancerId: string; freelancerOrganizationId?: string | null },
     actorId: string,
@@ -73,6 +95,9 @@ export class ContractsService {
     return this.isOrgActiveMember(contract.freelancerOrganizationId ?? null, actorId);
   }
 
+  /**
+   * Loads a contract with ordered milestones and verifies the caller is a direct party or active member of either organization.
+   */
   private async requireContractParticipant(contractId: string, actorId: string) {
     const contract = await this.prisma.contract.findUnique({
       where: { id: contractId },
@@ -96,6 +121,7 @@ export class ContractsService {
       actorId,
     );
 
+    // Why: Agency contracts allow active members of either the client or freelancer organization to access the workspace.
     if (!isDirectParticipant && !isClientAgencyMember && !isFreelancerAgencyMember) {
       throw new ForbiddenException('Access denied: you are not a party to this contract.');
     }
@@ -112,6 +138,7 @@ export class ContractsService {
     clientId: string,
     dto: AcceptProposalContractDto,
   ) {
+    // Step 1: Load the proposal and its parent job, then verify client or client-org manager authorization.
     const proposal = await this.prisma.proposal.findUnique({
       where: { id: proposalId },
       include: {
@@ -128,6 +155,7 @@ export class ContractsService {
       throw new ForbiddenException('Only the hiring client can accept this proposal.');
     }
 
+    // Step 2: Guard against accepting drafts, declined, or already-accepted proposals.
     const acceptableStatuses: ProposalStatus[] = [
       ProposalStatus.SUBMITTED,
       ProposalStatus.VIEWED,
@@ -137,6 +165,8 @@ export class ContractsService {
       throw new BadRequestException(`Proposal cannot be accepted from state ${proposal.status}.`);
     }
 
+    // Step 3: Normalize the milestone schedule from client DTO overrides, proposal milestones, or a single fallback milestone.
+    // Why: Fall back from minor-unit BigInt to major-unit bidAmount * 100 for legacy proposal records.
     const agreedPriceMinor =
       proposal.bidAmountMinor ?? BigInt(Math.max(1, proposal.bidAmount) * 100);
 
@@ -167,6 +197,7 @@ export class ContractsService {
         if (!m || typeof m !== 'object' || m.amountMinor === undefined) {
           throw new BadRequestException(`Invalid proposed milestone at index ${idx}.`);
         }
+        // Why: Convert untrusted JSON milestone amounts into positive BigInt minor units before writing to the ledger.
         let parsedAmount: bigint;
         try {
           parsedAmount = toMinorBigInt(m.amountMinor as number | string | bigint, `proposedMilestones[${idx}].amountMinor`);
@@ -201,6 +232,7 @@ export class ContractsService {
 
     const totalMilestoneMinor = milestoneInputs.reduce((sum, m) => sum + m.amountMinor, 0n);
 
+    // Step 4: Atomically accept the proposal, move the job to IN_PROGRESS, provision a private chat channel, create the contract, and write an audit log.
     const createdContract = await this.prisma.$transaction(async (tx) => {
       await tx.proposal.update({
         where: { id: proposalId },
@@ -223,6 +255,7 @@ export class ContractsService {
         .randomBytes(2)
         .toString('hex')}`;
 
+      // Why: Deduplicate channel membership if the client and freelancer IDs match in edge cases.
       const membersToCreate =
         proposal.job!.clientId === proposal.freelancerId
           ? [{ userId: proposal.job!.clientId, role: 'ADMIN' }]
@@ -254,6 +287,7 @@ export class ContractsService {
           title: dto.title?.trim() || proposal.job!.title,
           terms: dto.terms?.trim() || null,
           contractType: proposal.job!.contractType,
+          // Why: Contract price mirrors the milestone sum so escrow funding stays balanced; 1000 bps = 10% platform commission.
           agreedPriceMinor: totalMilestoneMinor > 0n ? totalMilestoneMinor : agreedPriceMinor,
           commissionBps: 1000,
           currency: proposal.job!.currency,
@@ -342,6 +376,7 @@ export class ContractsService {
       },
     });
 
+    // Why: Expose a single convenience `organization` field, preferring the freelancer agency over the client organization when present.
     return toJsonSafe(
       contracts.map((c) => ({
         ...c,
@@ -354,8 +389,10 @@ export class ContractsService {
    * Returns complete contract workspace (milestones, deliverables, Kanban tasks, time logs, disputes).
    */
   async getContractDetail(contractId: string, actorId: string) {
+    // Step 1: Verify contract participation before loading full workspace relations.
     await this.requireContractParticipant(contractId, actorId);
 
+    // Step 2: Load milestones, deliverables, Kanban tasks, time logs, disputes, and reviews in one query.
     const contract = await this.prisma.contract.findUnique({
       where: { id: contractId },
       include: {
@@ -412,6 +449,7 @@ export class ContractsService {
       throw new NotFoundException('Milestone not found');
     }
 
+    // Step 1: Ensure the contract is ACTIVE, the caller is on the freelancer side, and the milestone is in a workable state.
     if (milestone.contract.status && milestone.contract.status !== ContractStatus.ACTIVE) {
       throw new BadRequestException(
         `Contract is ${milestone.contract.status}; active contract status is required to start milestone work.`,
@@ -453,6 +491,7 @@ export class ContractsService {
       throw new NotFoundException('Milestone not found');
     }
 
+    // Step 1: Validate active contract status, freelancer authorization, and submittable milestone state.
     if (milestone.contract.status && milestone.contract.status !== ContractStatus.ACTIVE) {
       throw new BadRequestException(
         `Contract is ${milestone.contract.status}; deliverables cannot be submitted while frozen or closed.`,
@@ -475,6 +514,7 @@ export class ContractsService {
       );
     }
 
+    // Step 2: Atomically record the deliverable and set a 7-day auto-approval window on the milestone.
     const result = await this.prisma.$transaction(async (tx) => {
       const deliverable = await tx.deliverable.create({
         data: {
@@ -526,6 +566,7 @@ export class ContractsService {
       throw new NotFoundException('Milestone not found');
     }
 
+    // Step 1: Verify the contract is ACTIVE, the caller is an authorized client actor, and the milestone awaits review.
     if (milestone.contract.status && milestone.contract.status !== ContractStatus.ACTIVE) {
       throw new BadRequestException(
         `Contract is ${milestone.contract.status}; deliverables cannot be reviewed while frozen or closed.`,
@@ -546,6 +587,7 @@ export class ContractsService {
       );
     }
 
+    // Step 2: Atomically update the targeted deliverable (if provided) and transition the milestone status.
     const result = await this.prisma.$transaction(async (tx) => {
       if (dto.deliverableId) {
         const existingDeliverable = await tx.deliverable.findUnique({
@@ -577,6 +619,7 @@ export class ContractsService {
         where: { id: milestoneId },
         data: {
           status: nextStatus,
+          // Why: Increment revisionCount on REQUEST_REVISION so milestone revision history is tracked.
           ...(dto.decision === 'REQUEST_REVISION'
             ? { revisionCount: { increment: 1 } }
             : {}),
@@ -587,6 +630,9 @@ export class ContractsService {
     return toJsonSafe(result);
   }
 
+  /**
+   * Creates a Kanban task on a contract workspace after verifying the caller is a participant.
+   */
   async createTask(contractId: string, actorId: string, dto: CreateProjectTaskDto) {
     await this.requireContractParticipant(contractId, actorId);
     const task = await this.prisma.projectTask.create({
@@ -603,6 +649,9 @@ export class ContractsService {
     return toJsonSafe(task);
   }
 
+  /**
+   * Updates status, priority, or assignee for an existing Kanban task scoped to the contract.
+   */
   async updateTask(
     contractId: string,
     taskId: string,
@@ -626,6 +675,9 @@ export class ContractsService {
     return toJsonSafe(updated);
   }
 
+  /**
+   * Records a work-time entry on the contract; restricted to the freelancer or active agency members.
+   */
   async logTimeEntry(contractId: string, actorId: string, dto: LogTimeEntryDto) {
     const contract = await this.requireContractParticipant(contractId, actorId);
     const allowedFreelancer = await this.isFreelancerActor(contract, actorId);
@@ -633,6 +685,7 @@ export class ContractsService {
       throw new ForbiddenException('Only the contracted freelancer or agency member can log work time.');
     }
 
+    // Step 1: Enforce chronological bounds so endedAt never precedes startedAt.
     const startedAt = new Date(dto.startedAt);
     const endedAt = dto.endedAt ? new Date(dto.endedAt) : null;
     if (endedAt && endedAt < startedAt) {
@@ -661,6 +714,7 @@ export class ContractsService {
   async submitReview(contractId: string, actorId: string, dto: SubmitContractReviewDto) {
     const contract = await this.requireContractParticipant(contractId, actorId);
 
+    // Step 1: Require at least one approved/settled milestone (or completed contract) and block duplicate reviews per author.
     const hasVerifiedCompletion =
       contract.status === ContractStatus.COMPLETED ||
       contract.milestones.some(
@@ -683,6 +737,7 @@ export class ContractsService {
     const targetUserId =
       contract.clientId === actorId ? contract.freelancerId : contract.clientId;
 
+    // Step 2: Persist the review and recalculate non-moderated average ratings on the target profile.
     const review = await this.prisma.$transaction(async (tx) => {
       const created = await tx.review.create({
         data: {
@@ -705,6 +760,7 @@ export class ContractsService {
           where: { userId: targetUserId },
           data: { averageRating: avg },
         });
+        // Why: Service-catalog orders link to a Contract; keep the parent service listing's rating synchronized across its order contracts.
         const linkedOrder = await (tx as any).serviceOrder?.findFirst?.({
           where: { contractId },
           select: { serviceId: true },
@@ -751,6 +807,7 @@ export class ContractsService {
   async openDispute(contractId: string, actorId: string, dto: OpenDisputeDto) {
     const contract = await this.requireContractParticipant(contractId, actorId);
 
+    // Step 1: Block disputes on finalized contracts or already-settled/refunded milestones.
     if (
       contract.status === ContractStatus.COMPLETED ||
       contract.status === ContractStatus.CANCELLED
@@ -780,6 +837,7 @@ export class ContractsService {
       }
     }
 
+    // Step 2: Atomically open the dispute, freeze the contract (and optional milestone) to DISPUTED, and record an audit log.
     const dispute = await this.prisma.$transaction(async (tx) => {
       const created = await tx.dispute.create({
         data: {

@@ -1,3 +1,11 @@
+/**
+ * @file main.ts
+ * @description Bootstraps the Northstar Campus NestJS API server on Express with security headers,
+ * body-size limits, global DTO validation, exception filtering, and CORS allowlisting.
+ * @architecture Application entry point (`src/main.ts`); initializes dotenv and Sentry first,
+ * creates `AppModule`, serves all routes under the `/api` global prefix, and listens on `PORT` (default `4000`).
+ */
+
 import 'dotenv/config'; // Top-level import for ESM
 import './instrument.js'; // Sentry instrumentation must initialize before NestJS
 import { ValidationPipe } from '@nestjs/common';
@@ -9,10 +17,15 @@ import helmet from 'helmet';
 import express from 'express';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter.js';
 
+/**
+ * Initializes the NestJS Express application, registers global security/parsing/validation
+ * middleware and CORS rules, and begins listening for HTTP requests.
+ */
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   // Trust the upstream Render/Cloudflare proxy so req.ip & ThrottlerGuard use real client IPs
   app.set('trust proxy', 1);
+  // Convert thrown exceptions across all routes into a uniform JSON error payload.
   app.useGlobalFilters(new HttpExceptionFilter());
 
   // Safe ESM body-parser limit (uses default express import)
@@ -37,9 +50,12 @@ async function bootstrap() {
       crossOriginResourcePolicy: { policy: 'cross-origin' },
     }),
   );
+  // Parse Cookie headers so auth/session cookies are available on incoming requests.
   app.use(cookieParser());
+  // Mount every NestJS controller route under /api (e.g., /api/auth/..., /api/chat/...).
   app.setGlobalPrefix('api');
 
+  // Step: Enforce DTO validation globally: strip unknown keys, coerce primitive types, and reject unexpected properties.
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,
@@ -48,6 +64,7 @@ async function bootstrap() {
     }),
   );
 
+  // Step: Build the static + environment-configured CORS allowlist for the web and mobile frontends.
   const allowedOrigins = [
     'http://localhost:3000',
     'http://127.0.0.1:3000',
@@ -59,6 +76,8 @@ async function bootstrap() {
 
   app.enableCors({
     origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
+      // Allow requests without an Origin header (mobile clients, curl, server-to-server), explicit allowlist
+      // matches, Vercel preview subdomains, local dev ports, and GitHub Codespaces forwarded URLs.
       if (
         !origin ||
         allowedOrigins.includes(origin) ||
@@ -84,6 +103,7 @@ async function bootstrap() {
     ],
   });
 
+  // Step: Bind on 0.0.0.0 so cloud hosts (such as Render) can route external traffic to the container port.
   const port = process.env.PORT || 4000;
   await app.listen(port, '0.0.0.0');
   console.log(`🚀 Campus API running on http://localhost:${port}/api`);

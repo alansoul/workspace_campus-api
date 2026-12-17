@@ -1,3 +1,9 @@
+/**
+ * @file university.service.ts
+ * @description Core business logic for Northstar Campus university workspaces: institutional onboarding, notices, Gmail OAuth/event sync, campus events, assignments, attendance, notes, Q&A, timetables, exams, practicals, personal student tasks, complaints, faculty/lost-and-found directories, and student dashboard summaries.
+ * @architecture Provided and exported by `UniversityModule`. Injects `PrismaService` for PostgreSQL persistence, IAM auth helpers (`PasswordService`, `OtpService`, `JwtService`) for university onboarding, and optional `CloudStorageService` for uploading inline attachment data URIs, while using `academic-text.utils.ts` for text and timetable normalization.
+ */
+
 import {
   BadRequestException,
   ConflictException,
@@ -29,6 +35,7 @@ import {
   CreateLostFoundDto,
 } from '../dto/university.dto.js';
 
+/** Public consumer email domains that cannot be claimed as an institutional university domain. */
 const BLOCKED_DOMAINS = new Set([
   'gmail.com',
   'yahoo.com',
@@ -71,8 +78,14 @@ function isStudentEmail(email: string): boolean {
   return matchesRollPattern;
 }
 
+/**
+ * Main NestJS service encapsulating multi-tenant university administration and student academic workflows.
+ */
 @Injectable()
 export class UniversityService {
+  /**
+   * Initializes the service with database access, IAM onboarding helpers, and optional cloud file storage.
+   */
   constructor(
     private readonly prisma: PrismaService,
     private readonly passwordService: PasswordService,
@@ -85,6 +98,10 @@ export class UniversityService {
   // AUTHENTICATION & ONBOARDING (UNTOUCHED)
   // ==========================================
 
+  /**
+   * Validates an administrator's institutional email and claimed campus domains,
+   * then generates and emails a single-use OTP for university onboarding.
+   */
   async requestOtp(dto: RequestUniversityOtpDto) {
     const email = dto.email.toLowerCase().trim();
 
@@ -95,6 +112,7 @@ export class UniversityService {
       );
     }
 
+    // Step 1: Verify the sender uses an official institutional email and all claimed domains belong to it
     const emailDomain = email.split('@')[1];
     const domains = dto.domains.map((d) => d.toLowerCase().trim()).filter(Boolean);
 
@@ -117,6 +135,7 @@ export class UniversityService {
       }
     }
 
+    // Step 2: Reject claims if any requested domain or admin email is already registered
     const existingDomain = await this.prisma.universityDomain.findFirst({
       where: { domain: { in: domains, mode: 'insensitive' } },
     });
@@ -140,6 +159,11 @@ export class UniversityService {
     };
   }
 
+  /**
+   * Completes university registration by verifying the admin OTP, atomically creating
+   * the university, its verified domains, the initial ADMIN user, and password credentials,
+   * and returning a signed JWT access token.
+   */
   async claim(dto: ClaimUniversityDto) {
     const email = dto.contactEmail.toLowerCase().trim();
 
@@ -150,6 +174,7 @@ export class UniversityService {
       );
     }
 
+    // Step 1: Re-validate email, domains, shortCode, and email uniqueness before consuming the OTP
     const emailDomain = email.split('@')[1];
     const domains = dto.domains.map((d) => d.toLowerCase().trim()).filter(Boolean);
     const shortCode = dto.shortCode.toUpperCase().trim();
@@ -193,12 +218,14 @@ export class UniversityService {
       throw new ConflictException('An account with this email already exists.');
     }
 
+    // Step 2: Validate the single-use verification code before writing any database records
     // Verify OTP
     const isValidOtp = await this.otpService.verifyOtp(email, dto.otp);
     if (!isValidOtp) {
       throw new BadRequestException('Invalid or expired verification code.');
     }
 
+    // Step 3: Hash the admin password and derive a collision-resistant username
     const passwordHash = await this.passwordService.hash(dto.password);
     const baseUsername = contactName
       .toLowerCase()
@@ -208,6 +235,7 @@ export class UniversityService {
     const randomHex = crypto.randomBytes(2).toString('hex');
     const username = `${baseUsername || 'admin'}_admin_${randomHex}`;
 
+    // Step 4: Atomically create the University, UniversityDomains, ADMIN User, and PasswordCredential
     const result = await this.prisma.$transaction(async (tx) => {
       const university = await tx.university.create({
         data: {
@@ -248,6 +276,7 @@ export class UniversityService {
       return { university, adminUser };
     });
 
+    // Step 5: Issue an immediate JWT access token so the new university admin is signed in
     const accessToken = await this.jwtService.signAsync({
       sub: result.adminUser.id,
       email: result.adminUser.email,
@@ -281,6 +310,9 @@ export class UniversityService {
   // CAMPUS NOTICES & CIRCULARS
   // ==========================================
 
+  /**
+   * Fetches all campus notices for a university newest-first and strips HTML/invisible formatting noise.
+   */
   async getNotices(universityId: string) {
     const rows = await (this.prisma as any).notice.findMany({
       where: { universityId },
@@ -293,6 +325,9 @@ export class UniversityService {
     }));
   }
 
+  /**
+   * Publishes a new university circular/notice with cleaned title and summary text.
+   */
   async createNotice(
     universityId: string,
     authorId: string,
@@ -316,6 +351,9 @@ export class UniversityService {
   // GOOGLE GMAIL INTEGRATIONS (DATABASE PERSISTENCE)
   // ==========================================
 
+  /**
+   * Retrieves a user's persisted Google Gmail OAuth credential record, if connected.
+   */
   async getUserGmailCredential(userId: string) {
     return (this.prisma as any).universityIntegration.findUnique({
       where: {
@@ -327,6 +365,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Stores or updates Google Gmail OAuth access/refresh tokens and token expiry for a user.
+   */
   async saveGmailCredentials(
     userId: string,
     tokens: {
@@ -340,6 +381,7 @@ export class UniversityService {
       ? new Date(Date.now() + tokens.expiresIn * 1000)
       : undefined;
 
+    // Why: Google OAuth token refreshes often omit refreshToken, so only overwrite it when provided
     return (this.prisma as any).universityIntegration.upsert({
       where: {
         userId_provider: {
@@ -364,6 +406,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Removes the user's stored Gmail OAuth integration credentials.
+   */
   async disconnectGmail(userId: string) {
     const repo = (this.prisma as any).universityIntegration;
     if (repo?.deleteMany) {
@@ -374,6 +419,10 @@ export class UniversityService {
     return { disconnected: true };
   }
 
+  /**
+   * Upserts academic/campus events extracted from Gmail into `syncedExternalEvent`,
+   * continuing past individual row failures so partial syncs still succeed.
+   */
   async saveSyncedGmailEvents(
     userId: string,
     events: Array<{
@@ -392,6 +441,7 @@ export class UniversityService {
     if (!repo?.upsert || !userId || events.length === 0) return 0;
 
     let count = 0;
+    // Upsert each synced event individually, truncating strings to fit DB column length limits
     for (const evt of events) {
       try {
         await repo.upsert({
@@ -436,6 +486,9 @@ export class UniversityService {
     return count;
   }
 
+  /**
+   * Returns up to 40 of the user's most recent Gmail-synced external events.
+   */
   async getSyncedGmailEvents(userId: string) {
     const repo = (this.prisma as any).syncedExternalEvent;
     if (!repo?.findMany || !userId) return [];
@@ -454,6 +507,10 @@ export class UniversityService {
   // CAMPUS EVENTS (MULTI-USER & RSVP PERSISTENCE)
   // ==========================================
 
+  /**
+   * Lists campus events for a university with attendee lists, RSVP counts,
+   * and whether `currentUserId` has registered interest.
+   */
   async getEvents(universityId: string, currentUserId?: string) {
     const events = await (this.prisma as any).campusEvent.findMany({
       where: { universityId },
@@ -465,6 +522,7 @@ export class UniversityService {
 
     return events.map((evt: any) => {
       const interests = Array.isArray(evt.interests) ? evt.interests : [];
+      // Support both native JSON arrays and legacy JSON-encoded strings stored in attendees
       let attendees: any[] = [];
       if (Array.isArray(evt.attendees)) {
         attendees = evt.attendees;
@@ -494,6 +552,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Creates a new campus event with an empty attendee list and default community organizer fallback.
+   */
   async createEvent(
     universityId: string,
     authorId: string,
@@ -530,6 +591,10 @@ export class UniversityService {
     };
   }
 
+  /**
+   * Registers or removes a student's RSVP for a campus event, keeping both
+   * the `attendees` JSON array and the `eventInterest` relation table synchronized.
+   */
   async toggleEventInterest(
     id: string,
     interested: boolean,
@@ -545,6 +610,7 @@ export class UniversityService {
         return { id, isInterested: interested, attendees: [], registeredCount: 0, synced: false };
       }
 
+      // Step 1: Normalize stored attendees (array or JSON string) and resolve student identity
       let attendees: any[] = [];
       if (Array.isArray(existing.attendees)) {
         attendees = [...existing.attendees];
@@ -564,6 +630,7 @@ export class UniversityService {
         (a) => a.id === studentId || (studentEmail && a.email?.toLowerCase() === studentEmail.toLowerCase()),
       );
 
+      // Step 2: Update the in-record attendees array and best-effort sync the EventInterest join table
       if (interested) {
         if (existingIndex === -1) {
           attendees.push({
@@ -601,6 +668,7 @@ export class UniversityService {
         } catch {}
       }
 
+      // Step 3: Persist the updated attendees array back onto the campusEvent record
       const updated = await (this.prisma as any).campusEvent.update({
         where: { id },
         data: {
@@ -624,6 +692,9 @@ export class UniversityService {
   // ASSIGNMENTS & COURSEWORK (SELF-HEALING)
   // ==========================================
 
+  /**
+   * Fetches all assignments for a university newest-first with cleaned title and description text.
+   */
   async getAssignments(universityId: string) {
     const rows = await (this.prisma as any).assignment.findMany({
       where: { universityId },
@@ -636,6 +707,10 @@ export class UniversityService {
     }));
   }
 
+  /**
+   * Updates an assignment's status while enforcing university tenant isolation,
+   * auto-creating default starter assignments (`asg-1`, `asg-2`) on first update.
+   */
   async updateAssignmentStatus(
     id: string,
     status: string,
@@ -683,6 +758,7 @@ export class UniversityService {
         data: { status },
       });
     } catch (err: unknown) {
+      // Re-throw validation/tenant errors; degrade gracefully on transient DB errors so UI toggles remain responsive
       if (err instanceof BadRequestException) throw err;
       return { id, status, synced: true };
     }
@@ -692,6 +768,9 @@ export class UniversityService {
   // ATTENDANCE TRACKING
   // ==========================================
 
+  /**
+   * Returns all subject attendance records for a student within their university.
+   */
   async getAttendance(universityId: string, studentId: string) {
     return (this.prisma as any).attendanceRecord.findMany({
       where: { universityId, studentId },
@@ -699,6 +778,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Deletes a student's attendance records for the specified subject (case-insensitive).
+   */
   async deleteAttendance(universityId: string, studentId: string, subjectName: string) {
     return (this.prisma as any).attendanceRecord.deleteMany({
       where: {
@@ -712,6 +794,10 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Logs one attended or missed class for a subject (creating the record on the first class)
+   * and recalculates whether the student is below the 75% attendance warning threshold.
+   */
   async logAttendance(
     universityId: string,
     studentId: string,
@@ -726,6 +812,7 @@ export class UniversityService {
       },
     });
 
+    // Increment totals and recalculate percentage against the 75% minimum attendance threshold
     if (existing) {
       const newTotal = existing.totalClasses + 1;
       const newAttended = attended ? existing.attended + 1 : existing.attended;
@@ -772,6 +859,10 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Directly sets a student's attended and total class counts for a subject,
+   * clamping out-of-range inputs and updating the 75% warning state.
+   */
   async adjustAttendance(
     universityId: string,
     studentId: string,
@@ -779,6 +870,7 @@ export class UniversityService {
     attendedCount: number,
     totalCount: number,
   ) {
+    // Clamp counts so attended stays within [0, total] and empty totals default to 100%
     const validTotal = Math.max(0, totalCount);
     const validAttended = Math.min(validTotal, Math.max(0, attendedCount));
     const validMissed = validTotal - validAttended;
@@ -823,6 +915,9 @@ export class UniversityService {
   // NOTES & QUESTIONS (PRESERVED)
   // ==========================================
 
+  /**
+   * Lists shared study notes for a university, optionally filtered by branch and semester.
+   */
   async getNotes(universityId: string, branch?: string, semester?: number) {
     const whereClause: {
       universityId: string;
@@ -840,7 +935,11 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Uploads any inline data-URI note file to cloud storage (when configured) and saves a new note record.
+   */
   async createNote(universityId: string, authorId: string, dto: CreateNoteDto) {
+    // Upload inline data-URI attachments to cloud storage when CloudStorageService is available; otherwise keep the provided URL
     const resolvedFileUrl =
       (await this.cloudStorage?.materializeUrlOrUploadDataUri?.(dto.fileUrl, {
         domain: 'academics',
@@ -862,6 +961,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Lists student Q&A questions for a university newest-first with author names.
+   */
   async getQuestions(universityId: string) {
     return this.prisma.question.findMany({
       where: { universityId },
@@ -870,6 +972,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Creates a new student Q&A question inside the university workspace.
+   */
   async createQuestion(universityId: string, authorId: string, dto: CreateQuestionDto) {
     return this.prisma.question.create({
       data: {
@@ -883,6 +988,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Fetches the university's faculty directory and lost-and-found items concurrently.
+   */
   async getResources(universityId: string) {
     const [faculty, lostItems] = await Promise.all([
       this.prisma.facultyMember.findMany({
@@ -897,6 +1005,9 @@ export class UniversityService {
     return { faculty, lostItems };
   }
 
+  /**
+   * Bulk-inserts extracted faculty directory entries for a university with sensible field defaults.
+   */
   async saveExtractedFaculty(
     universityId: string,
     facultyList: Array<{
@@ -924,16 +1035,22 @@ export class UniversityService {
   // UNIVERSITY TIMETABLE PERSISTENCE
   // ==========================================
 
+  /**
+   * Fetches the weekly timetable for a branch, semester, and optional batch,
+   * falling back to the branch-wide timetable if no batch-specific record exists.
+   */
   async getTimetable(
     branch: string,
     semester: number,
     universityId?: string,
     batch?: string,
   ) {
+    // Guard against missing or stringified null/undefined query values from HTTP params
     if (!universityId || universityId === 'null' || universityId === 'undefined') {
       return { schedule: [], roomNo: '', effectiveDate: '' };
     }
 
+    // Step 1: Look up a batch-specific timetable (e.g. "CSE::B1") first
     const batchKey = buildBatchBranchKey(branch, batch);
     let record = await (this.prisma as any).timetable.findFirst({
       where: {
@@ -944,6 +1061,7 @@ export class UniversityService {
       orderBy: { updatedAt: 'desc' },
     });
 
+    // Step 2: Fall back to the shared branch-wide timetable if no batch-specific override exists
     if (!record && batchKey !== branch) {
       record = await (this.prisma as any).timetable.findFirst({
         where: {
@@ -959,6 +1077,7 @@ export class UniversityService {
       return { schedule: [], roomNo: '', effectiveDate: '', batch: batch || 'All' };
     }
 
+    // Step 3: Return the sanitized schedule with today's classes flagged
     return {
       ...record,
       branch: branch,
@@ -967,6 +1086,10 @@ export class UniversityService {
     };
   }
 
+  /**
+   * Upserts a branch or batch timetable and synchronizes `SubjectCatalog` credit records
+   * across Web, Mobile, and Desktop clients.
+   */
   async saveTimetable(dto: {
     branch: string;
     semester: number;
@@ -980,6 +1103,7 @@ export class UniversityService {
     if (!dto.universityId || dto.universityId === 'null' || dto.universityId === 'undefined') {
       throw new BadRequestException('Institutional university workspace required.');
     }
+    // Step 1: Normalize branch/batch keys and sanitize incoming schedule slots before saving
     const universityId = dto.universityId;
     const semester = Number(dto.semester);
     const cleanBranch = (dto.branch || 'CSE').trim().toUpperCase();
@@ -1016,12 +1140,14 @@ export class UniversityService {
         where: { universityId, branch: cleanBranch, semester },
       });
 
+      // Why: Only rebuild the shared SubjectCatalog on main branch saves or when no catalog exists yet
       if (branchKey === cleanBranch || existingCatalogCount === 0) {
         const subjectMap = new Map<
           string,
           { code: string; name: string; faculty?: string; room?: string; weeklyHours: number }
         >();
 
+        // Step 2: Build a deduplicated subject map from explicit metadata or by scanning schedule slots
         if (Array.isArray(dto.subjects) && dto.subjects.length > 0) {
           for (const sub of dto.subjects) {
             const name = String(sub?.name || sub?.subjectName || '').trim();
@@ -1067,6 +1193,7 @@ export class UniversityService {
           }
         }
 
+        // Step 3: Replace old timetable-derived catalog rows on branch saves and upsert computed credits
         if (subjectMap.size > 0) {
           if (branchKey === cleanBranch) {
             await (this.prisma as any).subjectCatalog.deleteMany({
@@ -1132,6 +1259,9 @@ export class UniversityService {
   // EXAMS & PRACTICALS PERSISTENCE
   // ==========================================
 
+  /**
+   * Lists upcoming and past exams for a university with cleaned titles and syllabus text.
+   */
   async getExams(universityId: string) {
     if (!universityId) return [];
     try {
@@ -1149,6 +1279,9 @@ export class UniversityService {
     }
   }
 
+  /**
+   * Uploads any inline exam attachment via cloud storage and creates a new exam record.
+   */
   async createExam(universityId: string, data: any) {
     if (!universityId) {
       throw new BadRequestException('Institutional university workspace required.');
@@ -1178,6 +1311,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Deletes an exam scoped to the given university, throwing `NotFoundException` if missing.
+   */
   async deleteExam(id: string, universityId: string) {
     const res = await (this.prisma as any).exam.deleteMany({
       where: { id, universityId },
@@ -1186,6 +1322,9 @@ export class UniversityService {
     return { deleted: true, id };
   }
 
+  /**
+   * Lists lab practicals for a university newest-first (returning an empty array on failure).
+   */
   async getPracticals(universityId: string) {
     if (!universityId) return [];
     try {
@@ -1198,6 +1337,9 @@ export class UniversityService {
     }
   }
 
+  /**
+   * Creates a new lab practical record for a university with default lab, faculty, and tag values.
+   */
   async createPractical(universityId: string, data: any) {
     if (!universityId) {
       throw new BadRequestException('Institutional university workspace required.');
@@ -1220,6 +1362,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Deletes a lab practical scoped to the given university, throwing `NotFoundException` if missing.
+   */
   async deletePractical(id: string, universityId: string) {
     const res = await (this.prisma as any).practical.deleteMany({
       where: { id, universityId },
@@ -1228,6 +1373,9 @@ export class UniversityService {
     return { deleted: true, id };
   }
 
+  /**
+   * Marks a lab practical as completed or incomplete within the given university workspace.
+   */
   async togglePracticalComplete(id: string, completed: boolean, universityId: string) {
     const result = await (this.prisma as any).practical.updateMany({
       where: { id, universityId },
@@ -1243,6 +1391,9 @@ export class UniversityService {
   // ASSIGNMENTS CREATE & NOTES DOWNLOAD COUNT
   // ==========================================
 
+  /**
+   * Uploads any inline assignment attachment and creates a new university-scoped assignment.
+   */
   async createAssignment(universityId: string, authorId: string, dto: CreateAssignmentDto) {
     if (!universityId) {
       throw new BadRequestException('Institutional university workspace required.');
@@ -1270,6 +1421,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Deletes an assignment scoped to the given university, throwing `NotFoundException` if missing.
+   */
   async deleteAssignment(id: string, universityId: string) {
     const res = await (this.prisma as any).assignment.deleteMany({
       where: { id, universityId },
@@ -1278,6 +1432,9 @@ export class UniversityService {
     return { deleted: true, id };
   }
 
+  /**
+   * Verifies the note belongs to the university and atomically increments its download counter.
+   */
   async incrementNoteDownload(id: string, universityId: string) {
     const existing = await this.prisma.note.findFirst({
       where: { id, universityId },
@@ -1296,6 +1453,9 @@ export class UniversityService {
   // PERSONAL STUDENT TASKS (STRICTLY USER-SCOPED)
   // ==========================================
 
+  /**
+   * Lists a student's personal tasks (optionally scoped to a university), incomplete tasks first.
+   */
   async getTasks(userId: string, universityId?: string) {
     return (this.prisma as any).studentTask.findMany({
       where: {
@@ -1306,6 +1466,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Creates a personal task owned by `userId` (defaulting `universityId` to `'personal'` if omitted).
+   */
   async createTask(userId: string, universityId: string, dto: CreateStudentTaskDto) {
     return (this.prisma as any).studentTask.create({
       data: {
@@ -1320,6 +1483,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Updates completion state, title, or priority for a personal task after verifying ownership by `userId`.
+   */
   async updateTask(
     id: string,
     userId: string,
@@ -1341,6 +1507,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Deletes a personal task only if it is owned by `userId`.
+   */
   async deleteTask(id: string, userId: string) {
     const result = await (this.prisma as any).studentTask.deleteMany({
       where: { id, userId },
@@ -1355,6 +1524,9 @@ export class UniversityService {
   // CAMPUS COMPLAINTS / HELP DESK
   // ==========================================
 
+  /**
+   * Lists campus help-desk complaints: admins see all university complaints while students see only their own.
+   */
   async getComplaints(universityId: string, userId: string, role?: string) {
     if (!universityId) return [];
     const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
@@ -1365,6 +1537,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Submits a new campus help-desk complaint scoped to the student's university.
+   */
   async createComplaint(universityId: string, authorId: string, dto: CreateComplaintDto) {
     if (!universityId) {
       throw new BadRequestException('Institutional university workspace required.');
@@ -1381,6 +1556,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Updates a complaint's resolution status after confirming it belongs to the given university.
+   */
   async updateComplaintStatus(
     id: string,
     universityId: string,
@@ -1403,6 +1581,9 @@ export class UniversityService {
   // FACULTY & LOST-FOUND WRITES + SUMMARY
   // ==========================================
 
+  /**
+   * Adds a faculty member entry to the university directory with defaults for optional fields.
+   */
   async createFaculty(universityId: string, dto: CreateFacultyDto) {
     if (!universityId) {
       throw new BadRequestException('Institutional university workspace required.');
@@ -1419,6 +1600,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Creates a new lost-or-found campus item with today's date as the default `reportedDate`.
+   */
   async createLostFound(universityId: string, dto: CreateLostFoundDto) {
     if (!universityId) {
       throw new BadRequestException('Institutional university workspace required.');
@@ -1438,6 +1622,9 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Updates a lost-and-found item's status (`Found`, `Lost`, or `Claimed`) within the given university.
+   */
   async updateLostFoundStatus(
     id: string,
     universityId: string,
@@ -1455,7 +1642,12 @@ export class UniversityService {
     });
   }
 
+  /**
+   * Aggregates dashboard counters (average attendance, courses, pending coursework/tasks/practicals,
+   * exams, notices, events, and open complaints) for a student.
+   */
   async getStudentSummary(universityId: string, userId: string) {
+    // Personal-only fallback when the student has no institutional university workspace
     if (!universityId) {
       const openTasksCount = await (this.prisma as any).studentTask.count({
         where: { userId, isCompleted: false },
@@ -1473,6 +1665,7 @@ export class UniversityService {
       };
     }
 
+    // Step 1: Query attendance records and all campus/personal counters concurrently
     const [
       attendance,
       assignmentsCount,
@@ -1503,6 +1696,7 @@ export class UniversityService {
       }),
     ]);
 
+    // Step 2: Calculate aggregate attendance percentage across all tracked courses
     const attList = Array.isArray(attendance) ? attendance : [];
     const totalAttended = attList.reduce((acc, r) => acc + (r.attended || 0), 0);
     const totalClasses = attList.reduce((acc, r) => acc + (r.totalClasses || 0), 0);

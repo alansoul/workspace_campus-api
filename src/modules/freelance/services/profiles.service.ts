@@ -1,3 +1,9 @@
+/**
+ * @file profiles.service.ts
+ * @description Manages unified freelancer and client profiles, public talent discovery, saved talent shortlists, reviews, and live hiring/freelancing analytics.
+ * @architecture Service in the Freelance module (`campus-api/src/modules/freelance`); queries PostgreSQL via `PrismaService` and sanitizes profile payloads via `../utils/profile-sanitizer.js`.
+ */
+
 import {
   BadRequestException,
   ConflictException,
@@ -24,6 +30,9 @@ import {
   sanitizeStringList,
 } from '../utils/profile-sanitizer.js';
 
+/**
+ * Explicit Prisma select projection for public talent directories, omitting sensitive or internal-only profile fields.
+ */
 const PUBLIC_TALENT_PROFILE_SELECT = {
   id: true,
   userId: true,
@@ -82,6 +91,9 @@ const PUBLIC_TALENT_PROFILE_SELECT = {
   createdAt: true,
 } as const;
 
+/**
+ * Scrubbed public user projection for talent cards, excluding email, phone, and auth/session fields.
+ */
 const PUBLIC_TALENT_USER_SELECT = {
   id: true,
   fullName: true,
@@ -91,6 +103,9 @@ const PUBLIC_TALENT_USER_SELECT = {
   university: { select: { id: true, name: true, shortCode: true } },
 } as const;
 
+/**
+ * Handles freelancer/client profile updates, publish and visibility controls, public directory search, saved talent, and user analytics.
+ */
 @Injectable()
 export class ProfilesService {
   constructor(private readonly prisma: PrismaService) {}
@@ -130,6 +145,7 @@ export class ProfilesService {
       throw new NotFoundException('User account not found');
     }
 
+    // Step 1: Load optional portfolio projects and active service listings dynamically when those Prisma delegates exist.
     const portfolioRepo = (this.prisma as any).portfolioProject;
     const serviceRepo = (this.prisma as any).serviceListing;
     const [portfolioProjects, servicesCount] = await Promise.all([
@@ -145,6 +161,7 @@ export class ProfilesService {
         : Promise.resolve(0),
     ]);
 
+    // Step 2: Compute profile completeness score across media, bio, skills, portfolio, experience, education, and services.
     const fp = user.freelancerProfile as Record<string, any> | null;
     const expList = Array.isArray(fp?.workHistory) ? fp!.workHistory : [];
     const eduList = Array.isArray(fp?.education) ? fp!.education : user.universityId ? [user.university] : [];
@@ -180,6 +197,7 @@ export class ProfilesService {
    * Updates only allowlisted freelancer fields and prevents mass assignment of KYC, university, or rating metrics.
    */
   async upsertFreelancerProfile(userId: string, dto: UpsertFreelancerProfileDto) {
+    // Step 1: Sanitize skills, languages, social links, certifications, and safe HTTP(S) URLs to prevent XSS or oversized inputs.
     const structuredSkills =
       dto.skillsDetailJson !== undefined ? sanitizeSkillsDetail(dto.skillsDetailJson) : undefined;
     const flatFromDetail = structuredSkills?.map((s) => s.name) ?? [];
@@ -215,6 +233,7 @@ export class ProfilesService {
           ? sanitizeSafeHttpUrl(dto.avatarUrl)
           : undefined;
 
+    // Step 2: Validate custom profileSlug format and enforce uniqueness across other freelancer profiles.
     let resolvedSlug: string | undefined;
     if (dto.profileSlug !== undefined) {
       const normalized = normalizeProfileSlug(dto.profileSlug);
@@ -239,6 +258,7 @@ export class ProfilesService {
       resolvedSlug = normalized;
     }
 
+    // Step 3: Load existing profile/user fields plus portfolio and service counts to recompute completeness.
     const portfolioRepo = (this.prisma as any).portfolioProject;
     const serviceRepo = (this.prisma as any).serviceListing;
     const [existingProfile, currentUser, portfolioCount, servicesCount] = await Promise.all([
@@ -312,6 +332,7 @@ export class ProfilesService {
       resolvedSlug = normalizeProfileSlug(currentUser.username) ?? undefined;
     }
 
+    // Step 4: Build an explicit allowlisted payload (never accepting kycStatus, ratings, or universityId) and upsert profile + user flags.
     const safePayload: Record<string, unknown> = {
       headline: dto.headline.trim(),
       bio: dto.bio?.trim() || null,
@@ -507,6 +528,7 @@ export class ProfilesService {
     const limit = Math.min(50, Math.max(1, query.limit ?? 20));
     const skip = (page - 1) * limit;
 
+    // Step 1: Enforce CAMPUS directory isolation and restrict results to ACTIVE users with published profiles.
     if (query.scope === 'CAMPUS' && !viewerUniversityId) {
       return {
         items: [],
@@ -548,6 +570,7 @@ export class ProfilesService {
         : {}),
     };
 
+    // Step 2: Query paginated talent sorted by completed jobs and rating using strictly scrubbed public projections.
     const [items, total] = await Promise.all([
       this.prisma.freelancerProfile.findMany({
         where,
@@ -574,6 +597,7 @@ export class ProfilesService {
    * Bookmarks a verified freelancer profile to the client's Saved Talent shortlist.
    */
   async saveTalent(clientId: string, freelancerUserId: string, note?: string) {
+    // Why: Prevent self-bookmarking and verify the target freelancer profile exists before upserting SavedTalent.
     if (clientId === freelancerUserId) {
       throw new BadRequestException('You cannot save your own profile to Saved Talent.');
     }
@@ -635,6 +659,7 @@ export class ProfilesService {
       },
     });
 
+    // Why: Flatten the nested freelancerProfile onto each saved entry while keeping scrubbed user fields intact.
     const mapped = rows
       .filter((row) => row.freelancerUser?.freelancerProfile != null)
       .map((row) => ({
@@ -659,6 +684,7 @@ export class ProfilesService {
    * Computes live PostgreSQL-backed Hiring & Freelancing analytics for the authenticated account.
    */
   async getMyAnalytics(userId: string) {
+    // Step 1: Fetch client and freelancer jobs, proposals, contracts, logged minutes, and non-moderated reviews in parallel.
     const [
       clientJobs,
       clientProposals,
@@ -720,6 +746,7 @@ export class ProfilesService {
       categoryCounts[j.category] = (categoryCounts[j.category] ?? 0) + 1;
     }
 
+    // Step 2: Tally settled spend vs. funds currently held in escrow across client contracts, and earnings across freelancer contracts.
     let totalSpentMinor = 0n;
     let escrowHeldMinor = 0n;
     const clientMilestones = { funded: 0, submitted: 0, settled: 0, pending: 0 };
@@ -799,6 +826,7 @@ export class ProfilesService {
       }
     }
 
+    // Step 3: Compute average review ratings and hiring conversion / proposal win percentages.
     const avg = (list: Array<{ rating: number }>) =>
       list.length === 0
         ? 0
@@ -929,6 +957,7 @@ export class ProfilesService {
       },
     };
 
+    // Step 1: Look up the profile by userId, lowercase profileSlug, or case-insensitive username.
     let profile: any = null;
     if (fpRepo?.findFirst) {
       profile = await fpRepo.findFirst({
@@ -952,6 +981,7 @@ export class ProfilesService {
       throw new NotFoundException('Freelancer profile not found');
     }
 
+    // Step 2: Enforce draft/private/campus-only visibility gates (profile owners bypass visibility restrictions).
     const isOwner = Boolean(viewerUser?.sub && viewerUser.sub === profile.userId);
     const visibility = profile.profileVisibility ?? 'PUBLIC';
     const isPublished = profile.isPublished ?? true;
@@ -969,6 +999,7 @@ export class ProfilesService {
       );
     }
 
+    // Step 3: Fetch visible portfolio items, active service listings, and contract/order histories in parallel.
     const portfolioRepo = (this.prisma as any).portfolioProject;
     const serviceRepo = (this.prisma as any).serviceListing;
     const contractRepo = (this.prisma as any).contract;
@@ -1021,6 +1052,7 @@ export class ProfilesService {
         : Promise.resolve([]),
     ]);
 
+    // Step 4: Derive repeat-client %, on-time delivery %, and verified review averages from completed work.
     const completedContracts = (freelancerContracts as Array<{ status: string; clientId: string }>).filter(
       (c) => c.status === 'COMPLETED',
     );
@@ -1054,6 +1086,7 @@ export class ProfilesService {
           )
         : profile.averageRating;
 
+    // Step 5: Scrub optional fields (location, social links, resume, university badge) according to the profile's privacy toggles.
     const sanitized = {
       ...profile,
       location: profile.showLocation !== false || isOwner ? profile.location : null,

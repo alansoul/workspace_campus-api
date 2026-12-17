@@ -1,3 +1,8 @@
+/**
+ * @file auth.service.ts
+ * @description Core Identity & Access Management (IAM) service for domain resolution, OTP/password/OAuth login, account linking, session rotation, and workspace switching.
+ * @architecture Injected into `AuthController` and exported by `IamModule`; persists users, sessions, and linked emails in PostgreSQL via `PrismaService`, hashes passwords with `PasswordService`, and manages OTP/challenge state via `OtpService`.
+ */
 import {
   BadRequestException,
   ConflictException,
@@ -7,12 +12,42 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
+/**
+ * @file auth.service.ts
+ * @description Core Identity & Access Management (IAM) service for domain resolution, OTP/password/OAuth login, account linking, session rotation, and workspace switching.
+ * @architecture Injected into `AuthController` and exported by `IamModule`; persists users, sessions, and linked emails in PostgreSQL via `PrismaService`, hashes passwords with `PasswordService`, and manages OTP/challenge state via `OtpService`.
+ */
 import { JwtService } from '@nestjs/jwt';
+/**
+ * @file auth.service.ts
+ * @description Core Identity & Access Management (IAM) service for domain resolution, OTP/password/OAuth login, account linking, session rotation, and workspace switching.
+ * @architecture Injected into `AuthController` and exported by `IamModule`; persists users, sessions, and linked emails in PostgreSQL via `PrismaService`, hashes passwords with `PasswordService`, and manages OTP/challenge state via `OtpService`.
+ */
 import { OrganizationMemberStatus, Prisma, WorkspaceMode } from '@prisma/client';
 import * as crypto from 'crypto';
+/**
+ * @file auth.service.ts
+ * @description Core Identity & Access Management (IAM) service for domain resolution, OTP/password/OAuth login, account linking, session rotation, and workspace switching.
+ * @architecture Injected into `AuthController` and exported by `IamModule`; persists users, sessions, and linked emails in PostgreSQL via `PrismaService`, hashes passwords with `PasswordService`, and manages OTP/challenge state via `OtpService`.
+ */
 import { PrismaService } from '../../../prisma.service.js';
+/**
+ * @file auth.service.ts
+ * @description Core Identity & Access Management (IAM) service for domain resolution, OTP/password/OAuth login, account linking, session rotation, and workspace switching.
+ * @architecture Injected into `AuthController` and exported by `IamModule`; persists users, sessions, and linked emails in PostgreSQL via `PrismaService`, hashes passwords with `PasswordService`, and manages OTP/challenge state via `OtpService`.
+ */
 import { PasswordService } from './password.service.js';
+/**
+ * @file auth.service.ts
+ * @description Core Identity & Access Management (IAM) service for domain resolution, OTP/password/OAuth login, account linking, session rotation, and workspace switching.
+ * @architecture Injected into `AuthController` and exported by `IamModule`; persists users, sessions, and linked emails in PostgreSQL via `PrismaService`, hashes passwords with `PasswordService`, and manages OTP/challenge state via `OtpService`.
+ */
 import { OtpService } from './otp.service.js';
+/**
+ * @file auth.service.ts
+ * @description Core Identity & Access Management (IAM) service for domain resolution, OTP/password/OAuth login, account linking, session rotation, and workspace switching.
+ * @architecture Injected into `AuthController` and exported by `IamModule`; persists users, sessions, and linked emails in PostgreSQL via `PrismaService`, hashes passwords with `PasswordService`, and manages OTP/challenge state via `OtpService`.
+ */
 import {
   RequestOtpDto,
   VerifyOtpDto,
@@ -24,6 +59,7 @@ import {
   SwitchWorkspaceModeDto,
 } from '../dto/auth.dto.js';
 
+/** User roles allowed to enter the `ADMIN` workspace mode or lead an account merge. */
 const ADMIN_CAPABLE_ROLES = new Set([
   'ADMIN',
   'CAMPUS_ADMIN',
@@ -32,10 +68,12 @@ const ADMIN_CAPABLE_ROLES = new Set([
   'FINANCE_OPERATOR',
 ]);
 
+/** Prisma `User` record joined with its optional `university` workspace and `password` credential. */
 type UserWithRelations = Prisma.UserGetPayload<{
   include: { university: true; password: true };
 }>;
 
+/** Response returned by `resolveDomain` describing whether an email/domain can authenticate and whether an account already exists. */
 export interface DomainResolutionResult {
   allowed: boolean;
   isRegistered: boolean;
@@ -55,6 +93,7 @@ export interface DomainResolutionResult {
   accountRole?: string | null;
 }
 
+/** Minimal user fields needed to build the sanitized auth payload sent to web/mobile clients. */
 type SerializableAuthUser = {
   id: string;
   email: string;
@@ -74,8 +113,15 @@ type SerializableAuthUser = {
   isEmailVerified?: boolean | null;
 };
 
+/**
+ * Orchestrates all authentication flows, multi-email account unification, and stateful JWT/refresh-token sessions.
+ */
 @Injectable()
 export class AuthService {
+  /**
+   * Short-lived (15s) in-flight coalescing cache keyed by hashed refresh token so parallel
+   * browser tabs refreshing at the same moment share one rotation instead of triggering reuse detection.
+   */
   private static readonly refreshGraceCache = new Map<
     string,
     {
@@ -88,8 +134,10 @@ export class AuthService {
     }
   >();
 
+  /** Replay-prevention set tracking `sid` values whose one-time Google OAuth bridge code was already exchanged. */
   private static readonly consumedBridgeSessions = new Map<string, number>();
 
+  /** Injects database access (`PrismaService`), Argon2 password hashing, OTP storage, and JWT signing. */
   constructor(
     private readonly prisma: PrismaService,
     private readonly passwordService: PasswordService,
@@ -97,7 +145,12 @@ export class AuthService {
     private readonly jwtService: JwtService,
   ) {}
 
+  /**
+   * Converts a database user record into the sanitized client payload, preserving the active login email
+   * and computing workspace capability flags.
+   */
   private serializeAuthUser(user: SerializableAuthUser, activeEmail: string) {
+    // Why: Default workspace capabilities to enabled (`true`) when legacy rows have null flags.
     const isClientEnabled = user.isClientEnabled ?? true;
     const isFreelancerEnabled = user.isFreelancerEnabled ?? true;
     return {
@@ -170,6 +223,7 @@ export class AuthService {
    * Accepts either full email ("rohan@nancy.edu.in") or domain ("nancy.edu.in")
    */
   async resolveDomain(emailOrDomain: string): Promise<DomainResolutionResult> {
+    // Step 1: Extract the domain portion whether the caller passed a full email or bare hostname.
     const normalized = emailOrDomain.toLowerCase().trim();
     const domain = normalized.includes('@')
       ? normalized.split('@')[1]?.trim()
@@ -183,6 +237,7 @@ export class AuthService {
       };
     }
 
+    // Step 2: Allow personal `@gmail.com` accounts as individual (non-campus) users.
     // RULE 1: Gmail = individual (never attach a default university)
     if (domain === 'gmail.com') {
       const accountInfo = normalized.includes('@')
@@ -200,6 +255,7 @@ export class AuthService {
       };
     }
 
+    // Step 3: Match non-Gmail domains against verified, non-suspended university domain records.
     // RULE 2: Registered campus domain
     const domainRecord = await this.prisma.universityDomain.findFirst({
       where: {
@@ -219,6 +275,7 @@ export class AuthService {
       };
     }
 
+    // Step 4: When a full email was given, include safe flags indicating whether the user already exists.
     const accountInfo = normalized.includes('@')
       ? await this.getSafeAccountFlags(normalized, true)
       : undefined;
@@ -239,6 +296,10 @@ export class AuthService {
     };
   }
 
+  /**
+   * Returns minimal login-routing flags (`accountExists`, `hasPassword`, role hint) for a specific email
+   * without fetching or exposing any sensitive user attributes.
+   */
   private async getSafeAccountFlags(
     normalizedEmail: string,
     isUniversity: boolean,
@@ -261,6 +322,7 @@ export class AuthService {
         },
       });
     } catch {
+      // Why: Fall back if a test mock or pre-migration DB lacks the `linkedEmails` relation.
       existing = await this.prisma.user.findFirst({
         where: {
           OR: [
@@ -283,9 +345,14 @@ export class AuthService {
     };
   }
 
+  /**
+   * Issues a short-lived (2-minute) Proof-of-Work challenge for native desktop/mobile clients
+   * so they can prove automated-abuse resistance without rendering a browser Turnstile widget.
+   */
   async issueNativeOtpChallenge(clientIp?: string) {
     const jti = crypto.randomUUID();
     const nonce = crypto.randomBytes(16).toString('hex');
+    // Why: Difficulty 3 requires SHA-256(`${nonce}:${solution}`) to start with `000` (~4,096 hashes avg).
     const difficulty = 3;
     const challengeToken = await this.jwtService.signAsync(
       {
@@ -300,6 +367,10 @@ export class AuthService {
     return { challengeToken, nonce, difficulty };
   }
 
+  /**
+   * Verifies a native client's Proof-of-Work solution against the signed challenge JWT
+   * and atomically consumes its `jti` so the proof cannot be replayed.
+   */
   async verifyNativeOtpChallenge(
     challengeToken: string | undefined,
     solution: string | undefined,
@@ -311,6 +382,7 @@ export class AuthService {
       );
     }
 
+    // Step 1: Verify JWT signature and expiration.
     let payload: {
       type?: string;
       jti?: string;
@@ -325,6 +397,7 @@ export class AuthService {
       );
     }
 
+    // Step 2: Validate required challenge claims and optional client IP binding.
     if (
       payload.type !== 'native-otp-challenge' ||
       !payload.jti ||
@@ -337,6 +410,7 @@ export class AuthService {
       throw new ForbiddenException('Client IP changed. Please try again.');
     }
 
+    // Step 3: Check the SHA-256 Proof-of-Work (`000` prefix) before touching Redis.
     const digest = crypto
       .createHash('sha256')
       .update(`${payload.nonce}:${solution}`)
@@ -346,6 +420,7 @@ export class AuthService {
       throw new ForbiddenException('Invalid security challenge proof.');
     }
 
+    // Step 4: Mark this challenge ID (`jti`) as used so it can never be submitted twice.
     const fresh = await this.otpService.consumeNativeChallenge(payload.jti);
     if (!fresh) {
       throw new ForbiddenException(
@@ -354,7 +429,11 @@ export class AuthService {
     }
   }
 
+  /**
+   * Validates domain rules and account eligibility for the requested OTP flow, then generates and mails a 6-digit code.
+   */
   async requestOtp(dto: RequestOtpDto) {
+    // Step 1: Ensure the email belongs to Gmail or an active registered university domain.
     const normalizedEmail = dto.email.toLowerCase().trim();
     const purpose = (dto.purpose || 'LOGIN').toUpperCase();
 
@@ -365,6 +444,7 @@ export class AuthService {
       );
     }
 
+    // Step 2: Enforce purpose-specific account preconditions (e.g., prevent duplicate signup, block suspended accounts).
     const existingUser = await this.findUserByAnyEmail(normalizedEmail);
 
     // 1. RESET_PASSWORD always requires an existing account
@@ -394,6 +474,7 @@ export class AuthService {
       }
     }
 
+    // Step 3: Generate, persist, and email the OTP; only echo `devOtp` in explicit non-production dev mode.
     const otp = await this.otpService.generateAndSaveOtp(
       normalizedEmail,
       purpose,
@@ -409,7 +490,12 @@ export class AuthService {
     };
   }
 
+  /**
+   * Verifies an email OTP, provisions new accounts when permitted, and either initiates
+   * mandatory password setup or signs returning users directly into a session.
+   */
   async verifyOtp(dto: VerifyOtpDto) {
+    // Step 1: Validate domain and verify the 6-digit OTP against Redis/memory.
     const normalizedEmail = dto.email.toLowerCase().trim();
 
     const resolution = await this.resolveDomain(normalizedEmail);
@@ -439,8 +525,11 @@ export class AuthService {
       );
     }
 
+    // Step 2: Look up the account across primary, institutional, and linked aliases.
     let user = await this.findUserByAnyEmail(normalizedEmail);
 
+    // Step 3: Auto-create new accounts for Gmail signup (`fullName` supplied) or verified campus users;
+    // otherwise enforce active account/university checks and sync verification state.
     // Block unregistered @gmail.com on Sign In; allow signup (fullName present) or verified university email
     if (!user) {
       if (!dto.fullName?.trim() && resolution.isGmail) {
@@ -514,6 +603,7 @@ export class AuthService {
 
     const hasPassword = Boolean(user.password);
 
+    // Step 4: Users without a password yet receive a 10-minute setup grant instead of a full session.
     // First-time: force password setup
     if (!hasPassword) {
       await this.otpService.markPasswordSetupVerified(normalizedEmail);
@@ -524,6 +614,7 @@ export class AuthService {
       };
     }
 
+    // Step 5: Returning passworded users get an authenticated session bound to the email they signed in with.
     // Returning user with password: full login using the exact email they signed in with
     const { accessToken, refreshToken } = await this.issueAuthSession(
       user.id,
@@ -543,7 +634,11 @@ export class AuthService {
     };
   }
 
+  /**
+   * Creates an initial Argon2id password credential for a freshly OTP-verified account and issues session tokens.
+   */
   async setPassword(dto: SetPasswordDto) {
+    // Step 1: Verify the account exists, has a verified email, and does not already have a password.
     const normalizedEmail = dto.email.toLowerCase().trim();
 
     const user = await this.findUserByAnyEmail(normalizedEmail);
@@ -566,6 +661,7 @@ export class AuthService {
       );
     }
 
+    // Step 2: Consume the one-time setup proof left by `verifyOtp` so nobody can hijack a passwordless account directly.
     const isAuthorized =
       await this.otpService.consumePasswordSetupVerified(normalizedEmail);
     if (!isAuthorized) {
@@ -574,6 +670,7 @@ export class AuthService {
       );
     }
 
+    // Step 3: Hash and persist the password credential (plus optional name update) inside one DB transaction.
     const passwordHash = await this.passwordService.hash(dto.password);
 
     await this.prisma.$transaction(async (tx) => {
@@ -589,6 +686,7 @@ export class AuthService {
       }
     });
 
+    // Step 4: Reload the finalized user and issue full login session tokens.
     const refreshed = await this.prisma.user.findUnique({
       where: { id: user.id },
       include: { university: true },
@@ -615,6 +713,9 @@ export class AuthService {
     };
   }
 
+  /**
+   * Records one or more verified email aliases in `userLinkedEmail`, skipping internal `merged+` placeholders.
+   */
   private async ensureLinkedEmailsRecorded(
     db: any,
     userId: string,
@@ -623,6 +724,7 @@ export class AuthService {
     if (!db?.userLinkedEmail?.upsert) return;
     for (const entry of entries) {
       const normalized = entry.email?.toLowerCase().trim();
+      // Why: Skip synthetic `merged+...` emails created when deactivating merged duplicate accounts.
       if (!normalized || normalized.startsWith('merged+')) continue;
       const kind =
         entry.kind || (normalized.endsWith('@gmail.com') ? 'GMAIL' : 'INSTITUTIONAL');
@@ -636,6 +738,10 @@ export class AuthService {
     }
   }
 
+  /**
+   * Counts financial contracts, payments, and payouts on an account to block unsafe automatic merges
+   * when two separate accounts both hold active financial history.
+   */
   private async countAccountActivity(userId: string): Promise<number> {
     try {
       const u = await (this.prisma.user as any).findUnique({
@@ -664,7 +770,11 @@ export class AuthService {
     }
   }
 
+  /**
+   * Validates a university email address and sends a 6-digit OTP to link (or merge) it onto the caller's account.
+   */
   async requestLinkCampus(userId: string, institutionalEmail: string) {
+    // Step 1: Reject Gmail and verify that the email domain belongs to a registered university.
     const normalized = institutionalEmail.toLowerCase().trim();
     const domain = normalized.split('@')[1]?.trim();
 
@@ -681,6 +791,7 @@ export class AuthService {
       );
     }
 
+    // Step 2: Check whether the caller already has this or another institutional email linked.
     const me = await this.prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -704,6 +815,7 @@ export class AuthService {
       );
     }
 
+    // Step 3: Check if another user owns this campus email so the UI can explain that verifying the OTP will merge accounts.
     // Security guarantee: the 6-digit OTP is sent EXCLUSIVELY to `normalized`'s university inbox.
     // Even if `normalized` already has an account on another Gmail/device, only the real inbox owner can verify it.
     let existingOwner: { id: string } | null = null;
@@ -740,11 +852,16 @@ export class AuthService {
     };
   }
 
+  /**
+   * Verifies the campus OTP and either links the institutional email directly to the caller
+   * or safely merges the caller's Gmail account with an existing campus account via a DB transaction.
+   */
   async verifyLinkCampus(
     userId: string,
     institutionalEmail: string,
     otp: string,
   ) {
+    // Step 1: Validate campus domain and confirm the 6-digit OTP sent to the university inbox.
     const normalized = institutionalEmail.toLowerCase().trim();
 
     const resolution = await this.resolveDomain(normalized);
@@ -786,6 +903,7 @@ export class AuthService {
       })) as UserWithRelations | null;
     }
 
+    // Step 2: Fast path when no other account owns this campus email—simply attach it to `me`.
     // Standard first-time link
     if (!existingOwner) {
       const updated = await this.prisma.user.update({
@@ -822,6 +940,7 @@ export class AuthService {
       };
     }
 
+    // Step 3: Conflict check before merging two existing accounts—refuse if both hold financial history.
     // Ownership verified via campus inbox OTP: connect caller's Gmail alias to their unified campus account
     const meFinance = await this.countAccountActivity(me.id);
     const ownerFinance = await this.countAccountActivity(existingOwner.id);
@@ -831,12 +950,14 @@ export class AuthService {
       );
     }
 
+    // Why: Keep the account with admin privileges or existing financial history as `targetUser`, and retire `sourceUser`.
     const meShouldLead =
       (ADMIN_CAPABLE_ROLES.has(me.role) && !ADMIN_CAPABLE_ROLES.has(existingOwner.role)) ||
       (meFinance > 0 && ownerFinance === 0);
     const targetUser = meShouldLead ? me : existingOwner;
     const sourceUser = meShouldLead ? existingOwner : me;
 
+    // Step 4: Atomically deactivate `sourceUser`, revoke its sessions, migrate profile/emails, and promote `targetUser`.
     const mergedUser = await this.prisma.$transaction(async (tx: any) => {
       // 1. Preserve all email aliases (both primary emails + campus email) on targetUser
       const existingSourceAliases: Array<{ email: string; kind: string }> =
@@ -849,6 +970,7 @@ export class AuthService {
               .catch(() => [])
           : [];
 
+      // Why: Rewrite `email` and `username` on the retired user with unique `merged+` prefixes so unique constraints stay free.
       const mergedMarkerEmail = `merged+${sourceUser.id.slice(0, 8)}+${sourceUser.email}`;
       const mergedUsername = `merged_${sourceUser.id.slice(0, 8)}_${crypto.randomInt(100, 999)}`;
 
@@ -869,6 +991,7 @@ export class AuthService {
         });
       }
 
+      // Why: Preserve the student academic profile when moving from a source account onto a target without one.
       if (tx.studentProfile?.findUnique) {
         const sourceProfile = await tx.studentProfile
           .findUnique({ where: { userId: sourceUser.id } })
@@ -938,7 +1061,11 @@ export class AuthService {
     };
   }
 
+  /**
+   * Registers a new institutional student account with email, OTP, username, and Argon2id password in one transaction.
+   */
   async verifyAndRegister(dto: VerifyAndRegisterDto) {
+    // Step 1: Ensure the email belongs to an active registered campus workspace and verify the OTP.
     const resolution = await this.resolveDomain(dto.email);
     if (!resolution.allowed || !resolution.university) {
       throw new BadRequestException(
@@ -951,6 +1078,7 @@ export class AuthService {
       throw new BadRequestException('Invalid or expired code.');
     }
 
+    // Step 2: Hash the password and atomically create both `User` and `PasswordCredential`.
     const passwordHash = await this.passwordService.hash(dto.password);
 
     try {
@@ -974,6 +1102,7 @@ export class AuthService {
         return created;
       });
 
+      // Step 3: Issue an authenticated session immediately after registration succeeds.
       const { accessToken, refreshToken } = await this.issueAuthSession(
         user.id,
         user.email,
@@ -993,6 +1122,7 @@ export class AuthService {
         },
       };
     } catch (error) {
+      // Why: Translate Prisma unique constraint violation (`P2002`) into an HTTP 409 Conflict.
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === 'P2002'
@@ -1003,11 +1133,17 @@ export class AuthService {
     }
   }
 
+  /** Convenience alias delegating legacy OTP login calls to `verifyOtp`. */
   async verifyOtpAndLogin(email: string, otp: string, fullName?: string) {
     return this.verifyOtp({ email, otp, fullName });
   }
 
+  /**
+   * Authenticates a user with email and password across primary, institutional, or linked email aliases
+   * and issues a stateful DB-backed session.
+   */
   async login(dto: LoginDto, deviceInfo?: string, ipAddress?: string) {
+    // Step 1: Look up user by any connected email and confirm they have a password credential.
     const normalizedEmail = dto.email.toLowerCase().trim();
     const user = await this.findUserByAnyEmail(normalizedEmail);
 
@@ -1017,6 +1153,7 @@ export class AuthService {
       );
     }
 
+    // Step 2: Block suspended users and suspended university workspaces before verifying password hash.
     if (user.status !== 'ACTIVE') {
       throw new UnauthorizedException(
         'Your account has been deactivated or suspended.',
@@ -1028,6 +1165,7 @@ export class AuthService {
       );
     }
 
+    // Step 3: Verify Argon2id password hash and issue session tokens bound to the login email used.
     const isMatch = await this.passwordService.verify(
       user.password.passwordHash,
       dto.password,
@@ -1054,6 +1192,9 @@ export class AuthService {
     };
   }
 
+  /**
+   * Loads the authenticated user's profile, academic metadata, and linked sign-in emails for `GET /auth/me`.
+   */
   async getProfile(userId: string, sessionEmail?: string) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
@@ -1089,6 +1230,7 @@ export class AuthService {
 
     if (!user) throw new UnauthorizedException('User no longer exists.');
 
+    // Step 1: Safely load linked email aliases (returns empty array on legacy mocks without `userLinkedEmail`).
     let linkedEmails: Array<{ id: string; email: string; kind: string; createdAt: Date }> = [];
     try {
       const repo = (this.prisma as any).userLinkedEmail;
@@ -1103,6 +1245,7 @@ export class AuthService {
       linkedEmails = [];
     }
 
+    // Step 2: Keep displaying whichever verified alias the user logged in with on this session.
     // Preserve the email used for the current login session (primary, campus, or linked Gmail alias).
     const activeLoginEmail =
       sessionEmail &&
@@ -1129,11 +1272,15 @@ export class AuthService {
     };
   }
 
+  /**
+   * Applies partial profile and academic updates (trimming text, deduplicating skills) and returns the refreshed profile.
+   */
   async updateProfile(
   userId: string,
   dto: UpdateProfileDto,
   sessionEmail?: string,
 ) {
+  // Step 1: Build a partial Prisma update object containing only explicitly supplied DTO fields.
   const data: Prisma.UserUpdateInput = {
     ...(dto.fullName !== undefined && {
       fullName: dto.fullName.trim(),
@@ -1148,6 +1295,7 @@ export class AuthService {
     }),
 
     ...(dto.skills !== undefined && {
+      // Why: Normalize skill tags by trimming whitespace, dropping blanks, and deduplicating via `Set`.
       skills: [
         ...new Set(
           dto.skills
@@ -1186,6 +1334,7 @@ export class AuthService {
     }),
   };
 
+  // Step 2: Guard against empty PATCH payloads or blank display names.
   if (Object.keys(data).length === 0) {
     throw new BadRequestException('No profile fields provided.');
   }
@@ -1203,7 +1352,11 @@ export class AuthService {
   return this.getProfile(userId, sessionEmail);
 }
 
+  /**
+   * Unlinks the user's university email and workspace membership, rotating tokens to reflect `INDIVIDUAL` status.
+   */
   async unlinkCampus(userId: string) {
+    // Step 1: Clear university association on the User row and remove the institutional alias record.
     const existing = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { institutionalEmail: true },
@@ -1229,6 +1382,7 @@ export class AuthService {
         .catch(() => null);
     }
 
+    // Step 2: Issue fresh tokens with `universityId: null` so subsequent requests immediately drop campus claims.
     const { accessToken, refreshToken } = await this.issueAuthSession(
       updated.id,
       updated.email,
@@ -1251,6 +1405,9 @@ export class AuthService {
     };
   }
 
+  /**
+   * Returns the user's primary email, active institutional email, and all verified linked aliases.
+   */
   async listLinkedEmails(userId: string) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
@@ -1281,6 +1438,9 @@ export class AuthService {
     };
   }
 
+  /**
+   * Sends a 6-digit OTP to connect a secondary Gmail (or delegates university emails to `requestLinkCampus`).
+   */
   async requestAddLinkedEmail(userId: string, rawEmail: string) {
     const normalized = rawEmail.toLowerCase().trim();
     const resolution = await this.resolveDomain(normalized);
@@ -1289,6 +1449,7 @@ export class AuthService {
         'Only @gmail.com or admin-registered university emails can be linked.',
       );
     }
+    // Why: Linking an institutional email must go through the campus-linking workflow to attach `universityId`.
     if (resolution.isUniversity) {
       return this.requestLinkCampus(userId, normalized);
     }
@@ -1301,6 +1462,7 @@ export class AuthService {
       };
     }
 
+    // Why: Refuse linking a Gmail already attached to another campus, admin, or financially active account.
     if (existingOwner) {
       const ownerFinance = await this.countAccountActivity(existingOwner.id);
       if (
@@ -1320,7 +1482,11 @@ export class AuthService {
     };
   }
 
+  /**
+   * Verifies the secondary-email OTP and attaches the alias to the caller, retiring any empty duplicate Gmail account.
+   */
   async verifyAddLinkedEmail(userId: string, rawEmail: string, otp: string) {
+    // Step 1: Validate domain (delegating campus domains) and verify the 6-digit OTP.
     const normalized = rawEmail.toLowerCase().trim();
     const resolution = await this.resolveDomain(normalized);
     if (!resolution.allowed) {
@@ -1341,6 +1507,7 @@ export class AuthService {
     });
     if (!me) throw new UnauthorizedException('User no longer exists.');
 
+    // Step 2: If another bare Gmail account holds this address, retire it atomically before recording the alias.
     const existingOwner = await this.findUserByAnyEmail(normalized);
     if (existingOwner && existingOwner.id !== userId) {
       const ownerFinance = await this.countAccountActivity(existingOwner.id);
@@ -1355,6 +1522,7 @@ export class AuthService {
       }
 
       await this.prisma.$transaction(async (tx: any) => {
+        // Why: Rename the deactivated account's email/username so unique DB constraints remain valid.
         const marker = `merged+${existingOwner.id.slice(0, 8)}+${existingOwner.email}`;
         await tx.user.update({
           where: { id: existingOwner.id },
@@ -1388,6 +1556,9 @@ export class AuthService {
     };
   }
 
+  /**
+   * Removes a secondary linked email alias after verifying ownership and protecting primary/campus emails.
+   */
   async removeLinkedEmail(userId: string, emailId: string) {
     const me = await this.prisma.user.findUnique({
       where: { id: userId },
@@ -1400,6 +1571,7 @@ export class AuthService {
     if (!record || record.userId !== userId) {
       throw new NotFoundException('Linked email not found.');
     }
+    // Why: Deleting the primary or active campus email would break account recovery or campus access.
     if (
       record.email === me.email ||
       (me.institutionalEmail && record.email === me.institutionalEmail)
@@ -1416,7 +1588,11 @@ export class AuthService {
     };
   }
 
+  /**
+   * Replaces (or creates) an account's Argon2id password after verifying an OTP and issues a fresh session.
+   */
   async resetPassword(dto: ResetPasswordDto) {
+    // Step 1: Locate the user across any connected email and verify the reset OTP.
     const normalizedEmail = dto.email.toLowerCase().trim();
 
     const user = await this.findUserByAnyEmail(normalizedEmail);
@@ -1433,6 +1609,7 @@ export class AuthService {
       throw new BadRequestException('Invalid or expired verification code.');
     }
 
+    // Step 2: Hash and upsert the `PasswordCredential` row inside a transaction.
     const passwordHash = await this.passwordService.hash(dto.newPassword);
 
     await this.prisma.$transaction(async (tx) => {
@@ -1448,6 +1625,7 @@ export class AuthService {
       }
     });
 
+    // Step 3: Sign the user in with fresh access and refresh tokens.
     const { accessToken, refreshToken } = await this.issueAuthSession(
       user.id,
       user.email,
@@ -1465,6 +1643,10 @@ export class AuthService {
     };
   }
 
+  /**
+   * Completes Google OAuth login by enforcing domain rules, auto-provisioning new users,
+   * creating a DB session, and minting a short-lived `bridgeCode` for the Next.js cookie bridge.
+   */
   async handleGoogleOAuthLogin(profile: {
     email?: string;
     fullName: string;
@@ -1474,6 +1656,7 @@ export class AuthService {
       throw new BadRequestException('Google account did not provide an email.');
     }
 
+    // Step 1: Confirm the Google email is `@gmail.com` or an admin-registered campus domain.
     const normalizedEmail = profile.email.toLowerCase().trim();
     const resolution = await this.resolveDomain(normalizedEmail);
 
@@ -1483,6 +1666,7 @@ export class AuthService {
       );
     }
 
+    // Step 2: Look up existing user by any alias or provision a new verified student account.
     let user: any = await this.findUserByAnyEmail(normalizedEmail);
 
     if (!user) {
@@ -1512,6 +1696,7 @@ export class AuthService {
       throw new UnauthorizedException('Your account has been suspended.');
     }
 
+    // Step 3: Issue the session and wrap its `sid` in a 2-minute signed bridge token for web cookie handoff.
     const activeLoginEmail = normalizedEmail;
     const { accessToken, refreshToken, sessionId } = await this.issueAuthSession(
       user.id,
@@ -1557,6 +1742,7 @@ export class AuthService {
     if (!code) {
       throw new UnauthorizedException('OAuth bridge code is required.');
     }
+    // Step 1: Verify the signed 2-minute bridge JWT and its `google-cookie-bridge` payload type.
     let payload: {
       type?: string;
       sub?: string;
@@ -1576,6 +1762,7 @@ export class AuthService {
       throw new UnauthorizedException('Invalid OAuth bridge payload.');
     }
 
+    // Step 2: Sweep expired entries and reject bridge code replays via the in-memory consumed set.
     const now = Date.now();
     for (const [k, exp] of AuthService.consumedBridgeSessions.entries()) {
       if (exp <= now) AuthService.consumedBridgeSessions.delete(k);
@@ -1585,6 +1772,7 @@ export class AuthService {
     }
     AuthService.consumedBridgeSessions.set(payload.sid, now + 3 * 60_000);
 
+    // Step 3: Confirm the temporary session and user are still valid and unrevoked in Postgres.
     const session = await this.prisma.session.findUnique({
       where: { id: payload.sid },
       include: {
@@ -1611,6 +1799,7 @@ export class AuthService {
       throw new UnauthorizedException('OAuth session is no longer active.');
     }
 
+    // Step 4: Revoke the temporary bridge session and rotate into a fresh session bound to the browser's metadata.
     await this.prisma.session.update({
       where: { id: session.id },
       data: { isRevoked: true },
@@ -1631,6 +1820,7 @@ export class AuthService {
     };
   }
 
+  /** Signs a stateless JWT when no `Session` repository is present (e.g., minimal unit-test mocks). */
   private signToken(
     userId: string,
     email: string,
@@ -1647,6 +1837,10 @@ export class AuthService {
     });
   }
 
+  /**
+   * Issues a DB-backed session (`createSession`) when `prisma.session.create` exists,
+   * falling back to a stateless JWT in stripped-down test environments.
+   */
   private async issueAuthSession(
     userId: string,
     email: string,
@@ -1656,6 +1850,7 @@ export class AuthService {
     deviceInfo?: string,
     ipAddress?: string,
   ): Promise<{ accessToken: string; refreshToken: string | null; sessionId: string | null }> {
+    // Why: Checking for `session.create` lets unit tests mock `prisma.user` without mocking `prisma.session`.
     const sessionDelegate = (this.prisma as { session?: { create?: unknown } } | undefined)
       ?.session;
     if (typeof sessionDelegate?.create === 'function') {
@@ -1681,8 +1876,8 @@ export class AuthService {
   }
 
   /**
-   * Generates a short-lived 15-minute Access Token bound to the database Session ID (`sid`)
-   * and a secure random Refresh Token stored hashed in `Session`.
+   * Generates a JWT Access Token (24h default via `JWT_ACCESS_EXPIRES_IN`) bound to the database
+   * Session ID (`sid`) and a secure random 7-day Refresh Token stored SHA-256 hashed in `Session`.
    */
   async createSession(
     userId: string,
@@ -1749,11 +1944,13 @@ export class AuthService {
       throw new UnauthorizedException('Refresh token is required');
     }
 
+    // Step 1: Hash the incoming raw refresh token with SHA-256 to match the stored DB digest.
     const incomingHash = crypto
       .createHash('sha256')
       .update(rawRefreshToken)
       .digest('hex');
 
+    // Step 2: Sweep expired entries from the 15s multi-tab grace cache and reuse any active rotation promise.
     const now = Date.now();
     for (const [hashKey, entry] of AuthService.refreshGraceCache.entries()) {
       if (entry.expiresAt <= now) {
@@ -1766,6 +1963,7 @@ export class AuthService {
       return cached.sessionPromise;
     }
 
+    // Step 3: Perform atomic DB lookup, token-reuse detection, revocation, and new session creation.
     const sessionPromise = (async () => {
       const existingSession = await this.prisma.session.findUnique({
         where: { refreshTokenHash: incomingHash },
@@ -1788,6 +1986,7 @@ export class AuthService {
 
       if (existingSession.isRevoked || existingSession.expiresAt < new Date()) {
         // Security Incident: Only triggered outside the 15s multi-tab grace window
+        // Why: Reuse of an already-rotated token suggests theft, so revoke ALL sessions for that user.
         await this.prisma.session.updateMany({
           where: { userId: existingSession.userId },
           data: { isRevoked: true },
@@ -1811,6 +2010,7 @@ export class AuthService {
       );
     })();
 
+    // Step 4: Cache the in-flight rotation for 15 seconds; evict immediately if rotation fails.
     AuthService.refreshGraceCache.set(incomingHash, {
       expiresAt: now + 15_000,
       sessionPromise,
@@ -1830,6 +2030,7 @@ export class AuthService {
   async revokeSession(rawRefreshToken: string) {
     if (!rawRefreshToken) return;
 
+    // Why: Only the SHA-256 hash of a refresh token is stored in the `Session` table.
     const hash = crypto
       .createHash('sha256')
       .update(rawRefreshToken)
@@ -1855,6 +2056,7 @@ export class AuthService {
    * Switches a single user account between CLIENT, FREELANCER, AGENCY, and verified ADMIN modes.
    */
   async switchWorkspaceMode(userId: string, dto: SwitchWorkspaceModeDto) {
+    // Step 1: Load the user's role and per-mode capability flags.
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -1870,6 +2072,7 @@ export class AuthService {
       throw new UnauthorizedException('User no longer exists.');
     }
 
+    // Step 2: Verify the user holds permission/capability to enter the requested mode.
     if (dto.mode === WorkspaceMode.ADMIN && !ADMIN_CAPABLE_ROLES.has(user.role)) {
       throw new ForbiddenException(
         'Admin workspace requires verified administrator privileges.',
@@ -1884,9 +2087,11 @@ export class AuthService {
       throw new ForbiddenException('Freelancer workspace mode is disabled for this account.');
     }
 
+    // Step 3: For AGENCY mode (or explicit `organizationId`), verify active organization membership.
     let nextOrganizationId = user.activeOrganizationId ?? null;
     if (dto.mode === WorkspaceMode.AGENCY || dto.organizationId) {
       let targetOrganizationId = dto.organizationId ?? user.activeOrganizationId;
+      // Why: Default to the user's earliest active agency membership when switching into AGENCY without an explicit org ID.
       if (!targetOrganizationId && typeof this.prisma.organizationMember?.findFirst === 'function') {
         const firstMembership = await this.prisma.organizationMember.findFirst({
           where: { userId, status: OrganizationMemberStatus.ACTIVE },
@@ -1918,6 +2123,7 @@ export class AuthService {
       nextOrganizationId = membership.organizationId;
     }
 
+    // Step 4: Persist the active workspace mode and organization on the User record.
     const updated = await this.prisma.user.update({
       where: { id: userId },
       data: {
@@ -1967,6 +2173,7 @@ export class AuthService {
    * Revokes a single session owned by the authenticated user.
    */
   async revokeUserSessionById(userId: string, sessionId: string) {
+    // Why: Confirm ownership (`existing.userId === userId`) so users cannot revoke another user's session ID.
     const existing = await this.prisma.session.findUnique({
       where: { id: sessionId },
       select: { id: true, userId: true, isRevoked: true },

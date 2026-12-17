@@ -1,3 +1,9 @@
+/**
+ * @file circle-communities.service.ts
+ * @description Implements Circle community workspaces: onboarding, channels, role hierarchy & channel overrides, invite links, moderation, unread counts, threads, and forum posts.
+ * @architecture Called by `CircleCommunitiesController`; reads and writes community/channel/thread/forum models in `PrismaService`, resolves effective permissions via `circle-permissions.ts`, validates channel membership with `ChatService`, and broadcasts updates through `ChatGateway`.
+ */
+
 import { randomBytes } from 'node:crypto';
 import {
   BadRequestException,
@@ -37,6 +43,9 @@ import type {
   UpsertChannelOverrideDto,
 } from './dto/circle.dto.js';
 
+/**
+ * Orchestrates Circle community management, role-based access control, moderation, threads, and forums.
+ */
 @Injectable()
 export class CircleCommunitiesService {
   constructor(
@@ -45,6 +54,7 @@ export class CircleCommunitiesService {
     private readonly chatGateway: ChatGateway,
   ) {}
 
+  /** Generates a URL-friendly community slug with a random 6-character hex suffix to prevent collisions. */
   private buildSlug(name: string): string {
     const base = name
       .toLowerCase()
@@ -56,10 +66,12 @@ export class CircleCommunitiesService {
     return `${base || 'space'}-${suffix}`;
   }
 
+  /** Generates an 8-character uppercase alphanumeric invite code. */
   private generateInviteCode(): string {
     return randomBytes(5).toString('base64url').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toUpperCase();
   }
 
+  /** Looks up a friendly display name for a user (`fullName`, email local-part, or `'Campus Peer'`). */
   private async resolveUserDisplayName(userId: string): Promise<string> {
     const userRepo = (this.prisma as any).user;
     if (!userRepo?.findUnique) return 'Campus Peer';
@@ -70,6 +82,9 @@ export class CircleCommunitiesService {
     return user?.fullName || user?.email?.split('@')[0] || 'Campus Peer';
   }
 
+  /**
+   * Verifies that a community exists, the user is an unbanned member (or owner), and their roles grant `requiredPermission`.
+   */
   private async assertCommunityPermission(
     communityId: string,
     userId: string,
@@ -87,6 +102,7 @@ export class CircleCommunitiesService {
       throw new NotFoundException('Community not found.');
     }
 
+    // Step 1: Load membership, any ban record, and community roles in parallel.
     const [member, ban, allRoles] = await Promise.all([
       memberRepo.findUnique({
         where: { communityId_userId: { communityId, userId } },
@@ -103,6 +119,7 @@ export class CircleCommunitiesService {
       }),
     ]);
 
+    // Step 2: Block actively banned users and non-members (except the owner).
     const now = new Date();
     const isBanned = Boolean(ban && (!ban.expiresAt || new Date(ban.expiresAt) > now));
     if (isBanned) {
@@ -113,6 +130,7 @@ export class CircleCommunitiesService {
       throw new ForbiddenException('You must join this community first.');
     }
 
+    // Step 3: Resolve community-wide role permissions and enforce the required flag.
     const assignedRoleIds = Array.isArray(member?.roleAssignments)
       ? member.roleAssignments.map((r: { roleId: string }) => r.roleId)
       : [];
@@ -139,6 +157,9 @@ export class CircleCommunitiesService {
     return { community, member, allRoles, resolution };
   }
 
+  /**
+   * Estimates unread message counts (capped at 99 per channel) by comparing recent top-level messages against each channel's latest read receipt.
+   */
   private async computeChannelUnreadCounts(
     userId: string,
     channelIds: string[],
@@ -150,6 +171,7 @@ export class CircleCommunitiesService {
     const msgRepo = (this.prisma as any).chatMessage;
     if (!msgRepo?.findMany) return counts;
 
+    // Step 1: Find the most recent read receipt timestamp per channel for this user.
     const latestReadByChannel = new Map<string, number>();
     if (receiptRepo?.findMany) {
       const receipts = await receiptRepo.findMany({
@@ -164,6 +186,7 @@ export class CircleCommunitiesService {
       }
     }
 
+    // Step 2: Count top-level messages from other senders created after that channel's last read time.
     const recentMessages = await msgRepo.findMany({
       where: {
         channelId: { in: channelIds },
@@ -187,6 +210,9 @@ export class CircleCommunitiesService {
     return counts;
   }
 
+  /**
+   * Counts currently connected (`leftAt: null`) call participants per channel for voice/stage presence badges.
+   */
   private async computeActiveVoiceParticipants(
     channelIds: string[],
   ): Promise<Map<string, number>> {
@@ -221,10 +247,14 @@ export class CircleCommunitiesService {
     return counts;
   }
 
+  /**
+   * Lists communities visible to the user (joined, owned, `PUBLIC`, or same-campus `CAMPUS_ONLY`) with unread badge totals.
+   */
   async listCommunities(user: AuthenticatedUser) {
     const communityRepo = (this.prisma as any).community;
     if (!communityRepo?.findMany) return [];
 
+    // Step 1: Query all non-archived communities matching membership or visibility rules.
     const rows = await communityRepo.findMany({
       where: {
         isArchived: false,
@@ -248,6 +278,7 @@ export class CircleCommunitiesService {
       orderBy: { createdAt: 'desc' },
     });
 
+    // Step 2: Compute unread counts only for communities the user actually belongs to.
     const memberChannelIds = rows
       .filter(
         (c: any) =>
@@ -294,6 +325,9 @@ export class CircleCommunitiesService {
     });
   }
 
+  /**
+   * Creates a community space, seeds Admin/Moderator/@everyone roles, creates starter categories/channels, and enrolls the creator.
+   */
   async createCommunity(user: AuthenticatedUser, dto: CreateCommunityDto) {
     const communityRepo = (this.prisma as any).community;
     const roleRepo = (this.prisma as any).communityRole;
@@ -348,6 +382,7 @@ export class CircleCommunitiesService {
       }),
     ]);
 
+    // Seed default category folders and starter channels (#welcome, #general, #discussions, #voice-lounge)
     const [generalCat, collabCat] = await Promise.all([
       categoryRepo.create({
         data: { communityId: community.id, name: 'General', position: 0 },
@@ -404,6 +439,7 @@ export class CircleCommunitiesService {
       }),
     ]);
 
+    // Enroll the community creator as a member holding both Admin and @everyone roles
     await memberRepo.create({
       data: {
         communityId: community.id,
@@ -417,6 +453,9 @@ export class CircleCommunitiesService {
     return this.getCommunityDetail(user, community.id);
   }
 
+  /**
+   * Returns a community's categories, roles, permission-filtered channels (with unread/voice counts), and hydrated member directory.
+   */
   async getCommunityDetail(user: AuthenticatedUser, communityId: string) {
     const communityRepo = (this.prisma as any).community;
     const community = await communityRepo.findUnique({
@@ -441,6 +480,7 @@ export class CircleCommunitiesService {
       throw new NotFoundException('Community not found.');
     }
 
+    // Step 1: Reject actively banned users and enforce PRIVATE / CAMPUS_ONLY visibility rules for non-members.
     const now = new Date();
     const myBan = (community.bans || []).find(
       (b: any) =>
@@ -628,6 +668,9 @@ export class CircleCommunitiesService {
     };
   }
 
+  /**
+   * Marks every active channel in a community as read by upserting a receipt on each channel's latest top-level message.
+   */
   async markCommunityRead(userId: string, communityId: string) {
     const channelRepo = (this.prisma as any).channel;
     const msgRepo = (this.prisma as any).chatMessage;
@@ -661,6 +704,9 @@ export class CircleCommunitiesService {
     return { markedChannels, readAt: now };
   }
 
+  /**
+   * Enrolls the user into a `PUBLIC` or same-university `CAMPUS_ONLY` community if they are not banned.
+   */
   async joinCommunity(user: AuthenticatedUser, communityId: string) {
     const communityRepo = (this.prisma as any).community;
     const memberRepo = (this.prisma as any).communityMember;
@@ -674,6 +720,7 @@ export class CircleCommunitiesService {
       throw new NotFoundException('Community not found.');
     }
 
+    // Check whether the user is actively banned before allowing direct join.
     const ban = banRepo?.findUnique
       ? await banRepo.findUnique({
           where: { communityId_userId: { communityId, userId: user.sub } },
@@ -697,7 +744,11 @@ export class CircleCommunitiesService {
     return this.upsertCommunityMembership(communityId, user.sub, roleRepo, memberRepo);
   }
 
+  /**
+   * Validates an invite code (not revoked, expired, or exhausted), increments its usage count, joins the community, and returns community details.
+   */
   async joinByInviteCode(user: AuthenticatedUser, rawCode: string) {
+    // Step 1: Normalize the invite code and verify it is active, unexpired, and under maxUses.
     const code = rawCode.trim().toUpperCase();
     const inviteRepo = (this.prisma as any).communityInvite;
     const banRepo = (this.prisma as any).communityBan;
@@ -718,6 +769,7 @@ export class CircleCommunitiesService {
       throw new BadRequestException('This invite has reached its maximum uses.');
     }
 
+    // Step 2: Enforce ban checks, record the invite redemption, and create the membership row.
     const ban = banRepo?.findUnique
       ? await banRepo.findUnique({
           where: {
@@ -743,6 +795,9 @@ export class CircleCommunitiesService {
     return this.getCommunityDetail(user, invite.communityId);
   }
 
+  /**
+   * Idempotently adds a user to a community with its default `@everyone` role and broadcasts a `MEMBER_JOINED` event.
+   */
   private async upsertCommunityMembership(
     communityId: string,
     userId: string,
@@ -779,6 +834,9 @@ export class CircleCommunitiesService {
     return created;
   }
 
+  /**
+   * Removes a user from a community (blocked if the user is the community owner).
+   */
   async leaveCommunity(userId: string, communityId: string) {
     const community = await (this.prisma as any).community.findUnique({
       where: { id: communityId },
@@ -795,6 +853,9 @@ export class CircleCommunitiesService {
     return { left: true, communityId };
   }
 
+  /**
+   * Adds a new channel category folder to a community (requires `MANAGE_CHANNELS`).
+   */
   async createCategory(userId: string, communityId: string, dto: CreateCategoryDto) {
     await this.assertCommunityPermission(communityId, userId, 'MANAGE_CHANNELS');
     return (this.prisma as any).communityCategory.create({
@@ -806,6 +867,9 @@ export class CircleCommunitiesService {
     });
   }
 
+  /**
+   * Creates a uniquely named channel inside a community and broadcasts `CHANNEL_CREATED` (requires `MANAGE_CHANNELS`).
+   */
   async createCommunityChannel(
     userId: string,
     communityId: string,
@@ -851,6 +915,9 @@ export class CircleCommunitiesService {
     return created;
   }
 
+  /**
+   * Updates settings (name, topic, type, privacy, lock, slow mode) on a community or standalone channel.
+   */
   async updateChannelSettings(
     userId: string,
     channelId: string,
@@ -882,6 +949,9 @@ export class CircleCommunitiesService {
     });
   }
 
+  /**
+   * Creates a custom role inside a community with normalized permission flags (requires `MANAGE_ROLES`).
+   */
   async createRole(userId: string, communityId: string, dto: CreateCommunityRoleDto) {
     await this.assertCommunityPermission(communityId, userId, 'MANAGE_ROLES');
     const perms = normalizePermissionList(dto.permissions);
@@ -898,6 +968,9 @@ export class CircleCommunitiesService {
     return { ...created, permissions: perms };
   }
 
+  /**
+   * Updates a role's color, permissions, or name (the default `@everyone` role cannot be renamed).
+   */
   async updateRole(
     userId: string,
     communityId: string,
@@ -931,6 +1004,9 @@ export class CircleCommunitiesService {
     };
   }
 
+  /**
+   * Replaces a member's assigned role list after filtering IDs to roles belonging to the same community.
+   */
   async assignMemberRoles(
     userId: string,
     communityId: string,
@@ -965,6 +1041,9 @@ export class CircleCommunitiesService {
     return { memberId: member.id, targetUserId, roleIds: validIds };
   }
 
+  /**
+   * Upserts a role-specific allow/deny permission override on a community channel (requires `MANAGE_ROLES`).
+   */
   async upsertChannelOverride(
     userId: string,
     channelId: string,
@@ -1007,6 +1086,9 @@ export class CircleCommunitiesService {
     return { ...saved, allow, deny };
   }
 
+  /**
+   * Resolves the caller's effective permissions for a channel, falling back to basic view/send flags for non-community channels.
+   */
   async getEffectivePermissionsForChannel(userId: string, channelId: string) {
     await this.chatService.assertChannelAccess(channelId, userId);
     const resolved = await this.chatService.getEffectiveChannelPermissions(
@@ -1034,6 +1116,7 @@ export class CircleCommunitiesService {
     );
   }
 
+  /** Lists non-revoked invite links for a community (requires `MANAGE_INVITES`). */
   async listInvites(userId: string, communityId: string) {
     await this.assertCommunityPermission(communityId, userId, 'MANAGE_INVITES');
     return (this.prisma as any).communityInvite.findMany({
@@ -1042,6 +1125,7 @@ export class CircleCommunitiesService {
     });
   }
 
+  /** Creates a new invite link with an optional expiration window and maximum redemption count. */
   async createInvite(
     userId: string,
     communityId: string,
@@ -1064,6 +1148,7 @@ export class CircleCommunitiesService {
     });
   }
 
+  /** Marks an invite link as revoked so future redemptions fail. */
   async revokeInvite(userId: string, communityId: string, inviteId: string) {
     await this.assertCommunityPermission(communityId, userId, 'MANAGE_INVITES');
     const invite = await (this.prisma as any).communityInvite.findUnique({
@@ -1078,6 +1163,7 @@ export class CircleCommunitiesService {
     });
   }
 
+  /** Kicks a non-owner member from the community and pushes a moderation notice to their socket. */
   async kickMember(
     userId: string,
     communityId: string,
@@ -1102,6 +1188,7 @@ export class CircleCommunitiesService {
     return { kicked: true, targetUserId: dto.targetUserId };
   }
 
+  /** Bans a non-owner user from the community, deletes their membership, and notifies their socket. */
   async banMember(
     userId: string,
     communityId: string,
@@ -1141,6 +1228,7 @@ export class CircleCommunitiesService {
     return ban;
   }
 
+  /** Sets or clears a timed mute (`mutedUntil`) on a non-owner community member. */
   async muteMember(
     userId: string,
     communityId: string,
@@ -1170,6 +1258,7 @@ export class CircleCommunitiesService {
   // Threads & Structured Forums
   // ---------------------------------------------------------------------------
 
+  /** Lists non-archived discussion threads inside a channel ordered by latest activity. */
   async listChannelThreads(userId: string, channelId: string) {
     await this.chatService.assertChannelAccess(channelId, userId);
     return (this.prisma as any).chatThread.findMany({
@@ -1178,6 +1267,9 @@ export class CircleCommunitiesService {
     });
   }
 
+  /**
+   * Opens a new thread in a channel (returning an existing thread if `parentMessageId` already has one) and optionally posts its first message.
+   */
   async createThread(userId: string, channelId: string, dto: CreateThreadDto) {
     await this.chatService.assertChannelAccess(channelId, userId);
     const resolved = await this.chatService.getEffectiveChannelPermissions(
@@ -1188,6 +1280,7 @@ export class CircleCommunitiesService {
       throw new ForbiddenException('You do not have permission to create threads here.');
     }
 
+    // Why: Multiple users clicking "Start Thread" on the same parent message should share one thread rather than creating duplicates.
     const threadRepo = (this.prisma as any).chatThread;
     if (dto.parentMessageId) {
       const existing = await threadRepo.findUnique({
@@ -1226,6 +1319,7 @@ export class CircleCommunitiesService {
     return created;
   }
 
+  /** Loads thread metadata alongside up to 100 hydrated messages in chronological order. */
   async getThreadMessages(userId: string, threadId: string) {
     const thread = await (this.prisma as any).chatThread.findUnique({
       where: { id: threadId },
@@ -1244,6 +1338,9 @@ export class CircleCommunitiesService {
     return { thread, messages };
   }
 
+  /**
+   * Posts a reply inside a thread after checking `canSendInThread` and lock status, then updates thread and forum reply counters.
+   */
   async sendThreadMessage(
     userId: string,
     threadId: string,
@@ -1287,6 +1384,7 @@ export class CircleCommunitiesService {
       data: { messageCount: { increment: 1 }, lastMessageAt: new Date() },
     });
 
+    // Keep linked forum post reply counts in sync when this thread backs a forum topic
     if ((this.prisma as any).forumPost?.updateMany) {
       await (this.prisma as any).forumPost.updateMany({
         where: { threadId: thread.id },
@@ -1299,6 +1397,7 @@ export class CircleCommunitiesService {
     return msg;
   }
 
+  /** Locks/unlocks or archives/unarchives a thread (restricted to thread author or channel moderators). */
   async updateThread(userId: string, threadId: string, dto: UpdateThreadDto) {
     const threadRepo = (this.prisma as any).chatThread;
     const thread = await threadRepo.findUnique({ where: { id: threadId } });
@@ -1324,6 +1423,7 @@ export class CircleCommunitiesService {
     });
   }
 
+  /** Lists forum posts in a channel (pinned posts first) with safely parsed tag arrays. */
   async listForumPosts(userId: string, channelId: string) {
     await this.chatService.assertChannelAccess(channelId, userId);
     const posts = await (this.prisma as any).forumPost.findMany({
@@ -1342,6 +1442,9 @@ export class CircleCommunitiesService {
     }));
   }
 
+  /**
+   * Creates a structured forum post alongside a dedicated `chatThread` so replies use the shared thread pipeline.
+   */
   async createForumPost(
     userId: string,
     channelId: string,
@@ -1386,6 +1489,9 @@ export class CircleCommunitiesService {
     return formatted;
   }
 
+  /**
+   * Updates a forum post's pinned/locked flags and mirrors `isLocked` onto its underlying `chatThread`.
+   */
   async updateForumPost(
     userId: string,
     postId: string,

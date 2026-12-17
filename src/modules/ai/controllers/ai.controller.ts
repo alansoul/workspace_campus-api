@@ -1,4 +1,10 @@
 // campus-api/src/modules/ai/controllers/ai.controller.ts
+/**
+ * @file ai.controller.ts
+ * @description HTTP controller exposing Campus AI chat, BYO API key validation, and capability checks.
+ * @architecture Mounted at `/ai` inside `AiModule`. All routes require a valid JWT (`JwtAuthGuard`),
+ * apply per-IP rate limiting via `@Throttle`, and delegate business logic to `AiService`.
+ */
 import {
   Body,
   Controller,
@@ -13,8 +19,12 @@ import { AiService } from '../services/ai.service.js';
 import { JwtAuthGuard } from '../../iam/guards/jwt-auth.guard.js';
 import { ChatRequestDto, ValidateApiKeyDto } from '../dto/ai.dto.js';
 
+/**
+ * Handles `/ai/*` HTTP endpoints for Atlas AI chat, key validation, and server capability checks.
+ */
 @Controller('ai')
 export class AiController {
+  /** Injects AiService for chat completion, key verification, and provider status auditing. */
   constructor(private readonly aiService: AiService) {}
 
   /**
@@ -26,6 +36,8 @@ export class AiController {
   @Throttle({ default: { limit: 20, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   async chatWithCampusAi(@Body() payload: ChatRequestDto) {
+    // Step 1: Forward validated messages and optional overrides (model, thinking depth, BYO key, screen context) to AiService.
+    // Why: Apply friendly fallback defaults when optional client fields are omitted.
     const reply = await this.aiService.chat(
       payload.messages,
       payload.model || 'gemini-2.5-flash',
@@ -35,6 +47,7 @@ export class AiController {
       payload.pageContext,
     );
 
+    // Step 2: Return the normalized response shape expected by the frontend chat drawer.
     return {
       success: true,
       model: payload.modelName || '3.5 Flash-Lite',

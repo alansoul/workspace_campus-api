@@ -1,3 +1,8 @@
+/**
+ * @file health.controller.ts
+ * @description Exposes operational health-check (`GET /health`) and Prometheus metrics (`GET /metrics`) endpoints for Northstar Campus.
+ * @architecture Root NestJS controller (`@Controller()`) injected with `PrismaService` (PostgreSQL), `MailService`, and optional `CloudStorageService`, `MongoService`, and `CacheService` to report dependency readiness and process telemetry without throttling.
+ */
 import { Controller, Get, HttpStatus, Optional, Res } from '@nestjs/common';
 import { SkipThrottle } from '@nestjs/throttler';
 import type { Response } from 'express';
@@ -7,6 +12,9 @@ import { CloudStorageService } from '../../common/storage/cloud-storage.service.
 import { MongoService } from '../../common/mongo/mongo.service.js';
 import { CacheService } from '../../common/cache/cache.service.js';
 
+/**
+ * Controller serving unthrottled liveness/readiness probes and Prometheus metrics for infrastructure monitoring.
+ */
 @Controller()
 export class HealthController {
   constructor(
@@ -17,7 +25,12 @@ export class HealthController {
     @Optional() private readonly cache?: CacheService,
   ) {}
 
+  /**
+   * Runs a lightweight `SELECT 1` probe against PostgreSQL and measures query latency in milliseconds.
+   * Returns `{ ok: false, latencyMs: 0 }` instead of throwing so health endpoints stay responsive during DB outages.
+   */
   private async probePostgres(): Promise<{ ok: boolean; latencyMs: number }> {
+    // Why: Use monotonic nanosecond timing so latency measurement is unaffected by wall-clock drift.
     const dbStart = process.hrtime.bigint();
     try {
       await this.prisma.$queryRawUnsafe('SELECT 1');
@@ -29,14 +42,20 @@ export class HealthController {
     }
   }
 
+  /**
+   * Readiness/health check endpoint (`GET /health`) summarizing database, cache, MongoDB, mail, storage, and memory status.
+   * Returns HTTP 200 when PostgreSQL is reachable, or HTTP 503 (`SERVICE_UNAVAILABLE`) when degraded.
+   */
   @Get('health')
   @SkipThrottle()
   async checkHealth(@Res() res: Response) {
+    // Step 1: Probe primary PostgreSQL database and gather mail/memory diagnostics.
     const db = await this.probePostgres();
     const mail = this.mailService.getTransportStatus();
     const mem = process.memoryUsage();
     const status = db.ok ? 'ok' : 'degraded';
 
+    // Step 2: Respond with HTTP 503 if the core database is down so load balancers can route traffic away.
     return res.status(db.ok ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE).json({
       status,
       service: 'campus-api',
@@ -89,6 +108,7 @@ export class HealthController {
   @Get('metrics')
   @SkipThrottle()
   async getMetrics(@Res() res: Response) {
+    // Step 1: Collect live metrics from PostgreSQL and optional infrastructure services (using safe defaults when disabled).
     const db = await this.probePostgres();
     const mem = process.memoryUsage();
     const mongo = this.mongo?.getStatus() ?? {
@@ -107,6 +127,7 @@ export class HealthController {
     };
     const storage = this.cloudStorage?.getStatus() ?? { persistent: false };
 
+    // Step 2: Format gauges and counters according to the Prometheus 0.0.4 plain-text exposition specification.
     const lines = [
       '# HELP northstar_process_uptime_seconds Process uptime in seconds',
       '# TYPE northstar_process_uptime_seconds gauge',

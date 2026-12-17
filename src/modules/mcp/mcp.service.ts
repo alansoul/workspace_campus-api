@@ -1,3 +1,8 @@
+/**
+ * @file mcp.service.ts
+ * @description Implements MCP connector discovery, GitHub OAuth and Personal Access Token connections, GitHub REST API wrappers, and unified MCP tool execution in Northstar Campus.
+ * @architecture Called by McpController. Reads/writes GitHub tokens via PrismaService (`universityIntegration` and `user`), calls `api.github.com` / `github.com` over HTTP, and delegates Gmail and Circle tools to UniversityService, CircleService, and CircleCommerceService.
+ */
 import {
   BadRequestException,
   Injectable,
@@ -8,7 +13,12 @@ import { CircleService } from '../circle/circle.service.js';
 import { CircleCommerceService } from '../circle/circle-commerce.service.js';
 import { UniversityService } from '../university/services/university.service.js';
 
+/**
+ * Reads GitHub OAuth credentials and callback URL settings from environment variables.
+ * Supports both `GITHUB_CLIENT_*` and `GITHUB_OAUTH_CLIENT_*` naming variants and derives a default callback URL when none is configured.
+ */
 function getGithubOAuthConfig() {
+  // Strip accidental surrounding double quotes and whitespace from .env values.
   const clean = (val?: string) => (val ? val.replace(/^"|"$/g, '').trim() : '');
   const clientId = clean(process.env.GITHUB_CLIENT_ID) || clean(process.env.GITHUB_OAUTH_CLIENT_ID);
   const clientSecret =
@@ -30,11 +40,18 @@ function getGithubOAuthConfig() {
   };
 }
 
+/**
+ * Encodes the user ID and post-login return destination into a URL-safe base64url OAuth `state` token.
+ */
 function encodeMcpOAuthState(userId: string, returnTo?: string): string {
   const target = (returnTo || 'academics').trim().toLowerCase();
   return Buffer.from(JSON.stringify({ u: userId, r: target }), 'utf8').toString('base64url');
 }
 
+/**
+ * Decodes the GitHub OAuth `state` parameter back into `{ userId, returnTo }`.
+ * Falls back to treating a plain non-JSON `state` string as the `userId` for backwards compatibility.
+ */
 function decodeMcpOAuthState(rawState?: string): { userId: string; returnTo: string } {
   const state = (rawState || '').trim();
   if (!state) return { userId: '', returnTo: 'academics' };
@@ -50,6 +67,9 @@ function decodeMcpOAuthState(rawState?: string): { userId: string; returnTo: str
   return { userId: state, returnTo: 'academics' };
 }
 
+/**
+ * Service managing MCP connector integrations (GitHub, Gmail, Circle) and tool dispatch.
+ */
 @Injectable()
 export class McpService {
   constructor(
@@ -59,7 +79,11 @@ export class McpService {
     private readonly circleCommerceService: CircleCommerceService,
   ) {}
 
+  /**
+   * Fetches the user's stored GitHub integration row from Prisma, returning `null` if unavailable or missing.
+   */
   private async getGithubIntegration(userId: string) {
+    // Why: Access `universityIntegration` dynamically so missing/unmigrated client types fail gracefully with null.
     const repo = (this.prisma as any).universityIntegration;
     if (!repo?.findUnique || !userId) return null;
     try {
@@ -71,6 +95,10 @@ export class McpService {
     }
   }
 
+  /**
+   * Performs an authenticated GitHub REST API request with standard headers and a 10-second timeout.
+   * Translates HTTP 401 into `UnauthorizedException` and other non-2xx statuses into `BadRequestException`.
+   */
   private async fetchGithubJson<T>(path: string, accessToken: string, init?: RequestInit): Promise<T> {
     const headers = new Headers(init?.headers);
     headers.set('Accept', 'application/vnd.github+json');
@@ -93,7 +121,11 @@ export class McpService {
     return (await res.json()) as T;
   }
 
+  /**
+   * Aggregates connection status, account labels, and supported tool names across Gmail, GitHub, and Circle MCP connectors.
+   */
   async getConnectorsOverview(userId: string) {
+    // Step 1: Load Gmail credentials, GitHub integration, and synced Gmail events concurrently.
     const [gmailCred, githubCred, syncedEvents] = await Promise.all([
       this.universityService.getUserGmailCredential(userId).catch(() => null),
       this.getGithubIntegration(userId),
@@ -101,6 +133,7 @@ export class McpService {
     ]);
 
     const ghCfg = getGithubOAuthConfig();
+    // Step 2: Parse cached GitHub profile metadata JSON defensively so corrupt metadata does not break the overview.
     let githubMeta: Record<string, unknown> = {};
     if (githubCred?.metadataJson) {
       try {
@@ -110,6 +143,7 @@ export class McpService {
       }
     }
 
+    // Step 3: Return normalized connector cards consumed by the UI and agent connector picker.
     return {
       connectors: [
         {
@@ -144,6 +178,9 @@ export class McpService {
     };
   }
 
+  /**
+   * Builds the GitHub OAuth authorization URL with encoded `state`, or indicates that only Personal Access Token auth is available.
+   */
   getGithubConnectUrl(userId: string, returnTo?: string) {
     const cfg = getGithubOAuthConfig();
     if (!cfg.configured) {
@@ -168,7 +205,11 @@ export class McpService {
     };
   }
 
+  /**
+   * Validates a GitHub OAuth or Personal Access Token against `/user`, stores it in Prisma, and updates the user's profile GitHub link.
+   */
   async saveGithubTokenConnection(userId: string, rawToken: string) {
+    // Step 1: Reject blank tokens and verify the token by fetching the GitHub user's profile.
     const token = rawToken.trim();
     if (!token) {
       throw new BadRequestException('A valid GitHub access token is required.');
@@ -198,6 +239,7 @@ export class McpService {
       publicRepos: profile.public_repos ?? 0,
     };
 
+    // Step 2: Upsert the encrypted/stored token and profile snapshot keyed by (userId, 'github').
     await repo.upsert({
       where: { userId_provider: { userId, provider: 'github' } },
       create: {
@@ -216,6 +258,7 @@ export class McpService {
       },
     });
 
+    // Step 3: Best-effort sync of the user's public GitHub profile URL; ignore failure if the user row cannot be updated.
     const userRepo = (this.prisma as any).user;
     if (userRepo?.update && profile.html_url) {
       await userRepo
@@ -233,10 +276,15 @@ export class McpService {
     };
   }
 
+  /**
+   * Completes the GitHub OAuth callback by exchanging the temporary authorization `code` for an access token and saving it.
+   */
   async handleGithubCallback(code: string, rawState?: string) {
     const cfg = getGithubOAuthConfig();
+    // Step 1: Decode `state` to identify which Northstar user started OAuth and where to redirect afterward.
     const { userId, returnTo } = decodeMcpOAuthState(rawState);
 
+    // Step 2: Exchange the OAuth authorization code for a GitHub access token when all required params and server credentials exist.
     if (code && userId && cfg.configured) {
       const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
         method: 'POST',
@@ -261,6 +309,9 @@ export class McpService {
     return { returnTo };
   }
 
+  /**
+   * Removes the user's saved GitHub integration credentials from the database.
+   */
   async disconnectGithub(userId: string) {
     const repo = (this.prisma as any).universityIntegration;
     if (repo?.deleteMany) {
@@ -269,6 +320,9 @@ export class McpService {
     return { disconnected: true };
   }
 
+  /**
+   * Lists the user's GitHub repositories sorted by most recently updated, clamping `limit` between 1 and 40.
+   */
   async listGithubRepos(userId: string, limit = 15) {
     const cred = await this.getGithubIntegration(userId);
     if (!cred?.accessToken) {
@@ -279,6 +333,7 @@ export class McpService {
       };
     }
 
+    // Clamp `limit` to [1, 40] to avoid invalid or overly large GitHub API page requests.
     const safeLimit = Math.min(Math.max(limit, 1), 40);
     const repos = await this.fetchGithubJson<
       Array<{
@@ -315,6 +370,9 @@ export class McpService {
     };
   }
 
+  /**
+   * Fetches up to 20 unread/active GitHub notifications for the connected user.
+   */
   async listGithubNotifications(userId: string) {
     const cred = await this.getGithubIntegration(userId);
     if (!cred?.accessToken) {
@@ -347,6 +405,9 @@ export class McpService {
     };
   }
 
+  /**
+   * Creates a new GitHub issue in `owner/repoName` using the user's connected GitHub token.
+   */
   async createGithubIssue(
     userId: string,
     owner: string,
@@ -359,6 +420,7 @@ export class McpService {
       throw new BadRequestException('Connect your GitHub account before creating issues.');
     }
 
+    // URL-encode owner and repo segments to safely build the GitHub REST path.
     const cleanOwner = encodeURIComponent(owner.trim());
     const cleanRepo = encodeURIComponent(repoName.trim());
     const created = await this.fetchGithubJson<{
@@ -387,11 +449,15 @@ export class McpService {
     };
   }
 
+  /**
+   * Routes a named MCP tool invocation (`github.*`, `gmail.*`, `circle.*`) to its corresponding service handler.
+   */
   async executeTool(
     userId: string,
     toolName: string,
     args: Record<string, unknown> = {},
   ) {
+    // Dispatch based on trimmed tool name; reject unknown tools explicitly.
     switch (toolName.trim()) {
       case 'github.list_repos': {
         const limit = typeof args.limit === 'number' ? args.limit : 15;

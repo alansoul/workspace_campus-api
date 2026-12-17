@@ -1,3 +1,12 @@
+/**
+ * @file location-helper.ts
+ * @description Geocoding, coordinate/map-URL parsing, campus landmark suggestions, and IP-based coarse location helpers for Circle location sharing.
+ * @architecture Pure utility module called by `CircleService`; uses native `fetch` with short `AbortController` timeouts against OpenStreetMap Nominatim, Komoot Photon, Open-Meteo, and IP geolocation providers.
+ */
+
+/**
+ * Standardized location suggestion returned by search and IP-detection endpoints.
+ */
 export interface LocationSuggestionItem {
   label: string;
   address: string;
@@ -8,6 +17,9 @@ export interface LocationSuggestionItem {
   mapUrl: string;
 }
 
+/**
+ * Normalized metadata object persisted inside a `LOCATION` chat message's `metadata` JSON column.
+ */
 export interface NormalizedLocationMetadata {
   kind: 'LOCATION';
   label: string;
@@ -20,6 +32,10 @@ export interface NormalizedLocationMetadata {
   source: string;
 }
 
+/**
+ * Built-in Northstar Campus landmarks returned immediately for empty queries
+ * and offline/local search matches without waiting on external geocoders.
+ */
 const DEFAULT_LANDMARKS: Array<{
   label: string;
   address: string;
@@ -57,10 +73,16 @@ const DEFAULT_LANDMARKS: Array<{
   },
 ];
 
+/**
+ * Builds a shareable Google Maps pin URL rounded to 6 decimal places (~0.11 m precision).
+ */
 export function buildGoogleMapsUrl(lat: number, lng: number): string {
   return `https://www.google.com/maps?q=${Number(lat.toFixed(6))},${Number(lng.toFixed(6))}`;
 }
 
+/**
+ * Checks that `lat` is within [-90, 90] and `lng` is within [-180, 180] and both are finite numbers.
+ */
 export function isValidCoordinatePair(lat: number, lng: number): boolean {
   return (
     Number.isFinite(lat) &&
@@ -81,6 +103,7 @@ export function parseCoordinatesOrMapUrl(
   const raw = (rawInput || '').trim();
   if (!raw) return null;
 
+  // Step 1: Check for a plain "lat, lng" (or semicolon/space-separated) coordinate string.
   const coordPairRegex =
     /^\s*(-?\d{1,2}(?:\.\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:\.\d+)?)\s*$/;
   const direct = raw.match(coordPairRegex);
@@ -114,6 +137,7 @@ export function parseCoordinatesOrMapUrl(
 
   // Matches ?q=lat,lng, ?ll=lat,lng, ?center=lat,lng, or #map=zoom/lat/lng
   try {
+    // Step 2: Check standard URL query parameters (?q=, ?ll=, ?center=, ?mlat=&mlon=) and OSM #map= hashes.
     const parsed = new URL(raw);
     for (const key of ['q', 'query', 'll', 'sll', 'center']) {
       const val = parsed.searchParams.get(key);
@@ -156,6 +180,9 @@ export function parseCoordinatesOrMapUrl(
   return null;
 }
 
+/**
+ * Sanitizes and normalizes user-submitted location fields into a consistent `NormalizedLocationMetadata` payload.
+ */
 export function normalizeLocationMetadata(input: {
   label?: string;
   address?: string;
@@ -167,6 +194,7 @@ export function normalizeLocationMetadata(input: {
 }): NormalizedLocationMetadata {
   const lat = Number(Number(input.lat).toFixed(6));
   const lng = Number(Number(input.lng).toFixed(6));
+  // Clamp label/address lengths and round accuracyMeters to a non-negative integer if supplied.
   const cleanLabel =
     (input.label || '').trim().slice(0, 140) ||
     (input.isLive ? 'My Live Location' : 'Pinned Location');
@@ -194,6 +222,10 @@ export function normalizeLocationMetadata(input: {
   };
 }
 
+/**
+ * Searches campus landmarks, pasted coordinates/map links, and free public geocoders
+ * (Nominatim -> Photon -> Open-Meteo) with graceful offline fallback and coordinate deduplication.
+ */
 export async function searchLocationsCatalog(
   rawQuery?: string,
   limit = 8,
@@ -201,6 +233,7 @@ export async function searchLocationsCatalog(
   const safeLimit = Math.min(Math.max(limit, 1), 15);
   const query = (rawQuery || '').trim();
 
+  // Step 1: Return default campus landmarks when the search box is empty.
   if (!query) {
     return DEFAULT_LANDMARKS.slice(0, safeLimit).map((item) => ({
       ...item,
@@ -209,6 +242,7 @@ export async function searchLocationsCatalog(
     }));
   }
 
+  // Step 2: If the query is a coordinate pair or map link, reverse-geocode it first.
   const parsedCoords = parseCoordinatesOrMapUrl(query);
   const out: LocationSuggestionItem[] = [];
   if (parsedCoords) {
@@ -224,6 +258,7 @@ export async function searchLocationsCatalog(
     });
   }
 
+  // Step 3: Always include matching campus landmarks before hitting external APIs.
   const qLower = query.toLowerCase();
   const landmarkMatches = DEFAULT_LANDMARKS.filter(
     (item) =>
@@ -236,8 +271,9 @@ export async function searchLocationsCatalog(
   }));
   out.push(...landmarkMatches);
 
+  // Step 4: Query external geocoding providers in sequence if more results are needed.
   if (out.length < safeLimit && query.length >= 2 && !parsedCoords) {
-    // Provider 1: OpenStreetMap Nominatim
+    // Provider 1: OpenStreetMap Nominatim (4s timeout so slow geocoding falls back quickly)
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 4000);
@@ -285,6 +321,7 @@ export async function searchLocationsCatalog(
 
     // Provider 2: Komoot Photon geocoder (reliable if Nominatim throttles shared cloud IPs)
     if (out.length === 0) {
+      // Why: 4s timeout prevents Photon stalls from blocking the Open-Meteo fallback.
       try {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 4000);
@@ -344,6 +381,7 @@ export async function searchLocationsCatalog(
 
     // Provider 3: Open-Meteo Geocoding API (zero-key reliable global city/town lookup)
     if (out.length === 0) {
+      // Why: 4s timeout keeps offline or throttled queries responsive.
       try {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 4000);
@@ -390,6 +428,7 @@ export async function searchLocationsCatalog(
     }
   }
 
+  // Step 5: Deduplicate near-identical coordinates/labels across providers and cap at `safeLimit`.
   const seen = new Set<string>();
   const deduped: LocationSuggestionItem[] = [];
   for (const item of out) {
@@ -402,6 +441,10 @@ export async function searchLocationsCatalog(
   return deduped;
 }
 
+/**
+ * Resolves a latitude/longitude pair into a human-readable label and street address via Nominatim,
+ * falling back to formatted coordinate text if the request times out or fails.
+ */
 export async function reverseGeocodeLocation(
   lat: number,
   lng: number,
@@ -410,6 +453,7 @@ export async function reverseGeocodeLocation(
   const safeLng = Number(Number(lng).toFixed(6));
   const mapUrl = buildGoogleMapsUrl(safeLat, safeLng);
 
+  // Why: Abort after 3.5s so slow upstream reverse-geocoding never stalls location sharing.
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 3500);
@@ -470,10 +514,16 @@ export async function reverseGeocodeLocation(
   };
 }
 
+/**
+ * Estimates coarse city-level coordinates from a client IP address (used when browser GPS is unavailable).
+ * Falls back across `ipwho.is` and `ipapi.co`, returning `null` if all providers fail.
+ */
 export async function detectLocationByIp(
   rawIp?: string | null,
 ): Promise<LocationSuggestionItem | null> {
+  // Step 1: Extract the leftmost client IP from X-Forwarded-For and strip IPv6-mapped IPv4 prefixes.
   const cleanedIp = (rawIp || '').split(',')[0]?.trim().replace(/^::ffff:/, '');
+  // Why: Private/loopback IPs cannot be geolocated; omit the IP path segment so the provider uses the server's public IP in dev.
   const isPrivateIp =
     !cleanedIp ||
     cleanedIp === '127.0.0.1' ||
@@ -489,7 +539,9 @@ export async function detectLocationByIp(
     ipSegment ? `https://ipapi.co/${ipSegment}/json/` : 'https://ipapi.co/json/',
   ];
 
+  // Step 2: Try free IP geolocation providers in order until one returns valid coordinates.
   for (const url of providers) {
+    // Why: 3.5s timeout ensures fast fallback from ipwho.is to ipapi.co.
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 3500);

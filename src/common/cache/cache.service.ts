@@ -1,14 +1,26 @@
+/**
+ * @file cache.service.ts
+ * @description Provides a two-tier cache (L1 in-memory LRU + L2 Redis/Upstash) with single-flight stampede protection.
+ * @architecture Exported globally by CacheModule; supports self-hosted TCP Redis (`REDIS_URL`), Upstash REST (`UPSTASH_REDIS_REST_*`), or local memory fallback, always failing open on Redis errors.
+ */
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Redis as UpstashRedis } from '@upstash/redis';
 import { Redis as IoRedis } from 'ioredis';
 
+/**
+ * Single entry stored in the local L1 Map with an epoch-millisecond expiration timestamp.
+ */
 interface L1Entry<T = unknown> {
   value: T;
   expiresAt: number;
 }
 
+/** Upper bound on L1 map entries to keep process heap usage predictable. */
 const MAX_L1_ENTRIES = 250;
 
+/**
+ * Snapshot of active cache backend configuration and hit/miss counters exposed for diagnostics.
+ */
 export interface CacheStats {
   backend: 'ioredis' | 'upstash' | 'memory';
   redisConfigured: boolean;
@@ -42,13 +54,18 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
   private l2Hits = 0;
   private misses = 0;
 
+  /**
+   * Selects the L2 Redis transport from environment variables on Nest module startup.
+   */
   onModuleInit() {
     const redisUrl = process.env.REDIS_URL?.trim();
     const upstashUrl = process.env.UPSTASH_REDIS_REST_URL?.trim();
     const upstashToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
 
+    // Step 1: Prefer self-hosted TCP Redis when REDIS_URL is provided.
     if (redisUrl) {
       this.tcpRedis = new IoRedis(redisUrl, {
+        // Why: Fail fast instead of queuing commands when Redis is offline so API latency stays bounded.
         maxRetriesPerRequest: 1,
         enableOfflineQueue: false,
         connectTimeout: 2500,
@@ -57,25 +74,32 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
       this.tcpRedis.on('error', () => {
         /* fail open; logged on initial connect attempt if needed */
       });
+      // Warm TCP connection asynchronously without blocking NestJS boot.
       void this.tcpRedis.connect().catch((err: Error) => {
         this.logger.warn(`TCP Redis initial connect deferred: ${err.message}`);
       });
       this.backend = 'ioredis';
       this.logger.log('Two-tier cache active (L1 LRU + L2 Self-Hosted TCP Redis).');
     } else if (upstashUrl && upstashToken) {
+      // Step 2: Otherwise use Upstash HTTP REST client for serverless/managed cloud deployments.
       this.upstashRedis = new UpstashRedis({ url: upstashUrl, token: upstashToken });
       this.backend = 'upstash';
       this.logger.log('Two-tier cache active (L1 LRU + L2 Upstash Redis).');
     } else {
+      // Step 3: Fall back to L1 in-memory LRU when no Redis credentials are configured.
       this.backend = 'memory';
       this.logger.log('Cache running in L1 in-memory mode (no Redis env configured).');
     }
   }
 
+  /**
+   * Gracefully closes any active TCP Redis connection and clears in-memory state on shutdown.
+   */
   async onModuleDestroy() {
     try {
       await this.tcpRedis?.quit();
     } catch {
+      // Force-close socket if graceful QUIT fails during shutdown.
       this.tcpRedis?.disconnect();
     }
     this.tcpRedis = null;
@@ -83,17 +107,23 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
     this.inflight.clear();
   }
 
+  /**
+   * Inserts or refreshes a key in the bounded L1 LRU cache using Map insertion order.
+   */
   private setL1<T>(key: string, value: T, ttlSeconds: number): void {
     if (ttlSeconds <= 0) return;
     const now = Date.now();
     if (this.l1.has(key)) {
+      // Delete before re-inserting so JS Map keeps the key at the most-recently-used tail.
       this.l1.delete(key);
     } else if (this.l1.size >= MAX_L1_ENTRIES) {
+      // Step 1: Purge already-expired entries before evicting live keys.
       for (const [k, entry] of this.l1.entries()) {
         if (entry.expiresAt <= now) {
           this.l1.delete(k);
         }
       }
+      // Step 2: If still at capacity, evict the least-recently-used entry from the Map head.
       while (this.l1.size >= MAX_L1_ENTRIES) {
         const oldestKey = this.l1.keys().next().value;
         if (oldestKey === undefined) break;
@@ -103,19 +133,26 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
     this.l1.set(key, { value, expiresAt: now + ttlSeconds * 1000 });
   }
 
+  /**
+   * Reads a cached value by key from L1 first, then L2 Redis/Upstash, returning null on miss or error.
+   */
   async get<T>(key: string): Promise<T | null> {
     const now = Date.now();
+    // Step 1: Check process-local L1 cache first for sub-millisecond reads.
     const local = this.l1.get(key);
     if (local) {
       if (local.expiresAt > now) {
+        // Refresh LRU position on hit by moving entry to the Map tail.
         this.l1.delete(key);
         this.l1.set(key, local);
         this.l1Hits += 1;
         return local.value as T;
       }
+      // Remove stale expired entry lazily.
       this.l1.delete(key);
     }
 
+    // Step 2: Fall back to L2 Redis and backfill L1 briefly (10s) to absorb hot read bursts.
     if (this.tcpRedis) {
       try {
         const raw = await this.tcpRedis.get(key);
@@ -141,13 +178,18 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
+    // Step 3: Record miss when neither L1 nor L2 returned a live entry.
     this.misses += 1;
     return null;
   }
 
+  /**
+   * Writes a value into both L1 and L2 (when configured) with a TTL in seconds.
+   */
   async set<T>(key: string, value: T, ttlSeconds: number): Promise<void> {
     this.setL1(key, value, ttlSeconds);
     if (ttlSeconds <= 0) return;
+    // Redis EX/ex requires a positive integer >= 1 second.
     const ttl = Math.max(1, Math.round(ttlSeconds));
     if (this.tcpRedis) {
       try {
@@ -169,12 +211,15 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
    * the same key share ONE loader invocation instead of stampeding the DB.
    */
   async getOrSet<T>(key: string, ttlSeconds: number, loader: () => Promise<T>): Promise<T> {
+    // Step 1: Return immediately if L1 or L2 already holds a fresh value.
     const cached = await this.get<T>(key);
     if (cached !== null) return cached;
 
+    // Step 2: Join an already-running loader promise for the same key if one exists.
     const existing = this.inflight.get(key);
     if (existing) return existing as Promise<T>;
 
+    // Step 3: Invoke loader once, cache non-nullish results, and clear inflight tracking afterward.
     const promise = loader()
       .then(async (value) => {
         if (value !== null && value !== undefined) {
@@ -190,6 +235,9 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
     return promise;
   }
 
+  /**
+   * Deletes a single key from both L1 memory and L2 Redis (failing open on Redis errors).
+   */
   async del(key: string): Promise<void> {
     this.l1.delete(key);
     if (this.tcpRedis) {
@@ -209,6 +257,7 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
 
   /** Clears matching keys in L1 immediately (prefix invalidation). */
   invalidatePrefix(prefix: string): void {
+    // Why: Scans only the bounded L1 map to avoid expensive Redis KEYS scans in production.
     for (const key of this.l1.keys()) {
       if (key.startsWith(prefix)) {
         this.l1.delete(key);
@@ -216,8 +265,12 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Returns current backend mode, entry count, and hit-rate metrics rounded to one decimal place.
+   */
   getStats(): CacheStats {
     const total = this.l1Hits + this.l2Hits + this.misses;
+    // Multiply by 1000 before rounding and dividing by 10 to yield a 0.1% precision percentage.
     const hitRatePct = total > 0 ? Math.round(((this.l1Hits + this.l2Hits) / total) * 1000) / 10 : 0;
     return {
       backend: this.backend,

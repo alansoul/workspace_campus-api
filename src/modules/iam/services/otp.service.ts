@@ -1,3 +1,8 @@
+/**
+ * @file otp.service.ts
+ * @description Generates, stores, rate-limits, and verifies 6-digit OTPs, password-setup tokens, and native PoW nonces.
+ * @architecture Provided by `IamModule` and used by `AuthService`; backs onto TCP Redis (`ioredis`), Upstash REST Redis, or an in-memory `Map` fallback in local dev, and dispatches mail via `MailService`.
+ */
 import {
   Injectable,
   BadRequestException,
@@ -11,11 +16,16 @@ import * as crypto from 'crypto';
 import { MailService } from './mail.service.js';
 import { maskEmail } from '../../../common/security/security-audit.service.js';
 
+/** Stored OTP state tracking the 6-digit code and failed verification attempts. */
 interface OtpRecord {
   code: string;
   attempts: number;
 }
 
+/**
+ * Manages short-lived OTPs, resend cooldowns, brute-force lockouts, password-setup grants,
+ * and single-use native Proof-of-Work challenge tokens across Redis or local memory.
+ */
 @Injectable()
 export class OtpService implements OnModuleDestroy {
   private readonly logger = new Logger(OtpService.name);
@@ -26,12 +36,16 @@ export class OtpService implements OnModuleDestroy {
     { code: string; expiresAt: number; attempts: number }
   >();
 
+  /**
+   * Selects the Redis backend (`REDIS_URL` TCP > Upstash REST > in-memory dev fallback).
+   */
   constructor(private readonly mailService: MailService) {
     const redisUrl = process.env.REDIS_URL?.trim();
     const upstashUrl = process.env.UPSTASH_REDIS_REST_URL?.trim();
     const upstashToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
 
     if (redisUrl) {
+      // Why: `lazyConnect` + non-fatal initial connect prevent app boot from failing if Redis warms up slowly.
       this.tcpRedis = new IoRedis(redisUrl, {
         maxRetriesPerRequest: 2,
         connectTimeout: 3000,
@@ -57,6 +71,9 @@ export class OtpService implements OnModuleDestroy {
     }
   }
 
+  /**
+   * Gracefully closes the TCP Redis socket when NestJS shuts down.
+   */
   async onModuleDestroy() {
     try {
       await this.tcpRedis?.quit();
@@ -66,10 +83,12 @@ export class OtpService implements OnModuleDestroy {
     this.tcpRedis = null;
   }
 
+  /** Returns `true` when either TCP Redis or Upstash REST Redis is configured. */
   private get hasRedis(): boolean {
     return this.tcpRedis !== null || this.upstashRedis !== null;
   }
 
+  /** Reads and deserializes a key from the active Redis backend. */
   private async kvGet<T>(key: string): Promise<T | null> {
     if (this.tcpRedis) {
       const raw = await this.tcpRedis.get(key);
@@ -86,6 +105,7 @@ export class OtpService implements OnModuleDestroy {
     return null;
   }
 
+  /** Writes a key with an integer expiration TTL (minimum 1 second) to the active Redis backend. */
   private async kvSet(key: string, value: unknown, ttlSeconds: number): Promise<void> {
     const ttl = Math.max(1, Math.round(ttlSeconds));
     if (this.tcpRedis) {
@@ -97,6 +117,10 @@ export class OtpService implements OnModuleDestroy {
     }
   }
 
+  /**
+   * Updates an existing Redis key while preserving its remaining TTL.
+   * Why: Incrementing failed OTP attempts must not extend the original 10-minute expiry window.
+   */
   private async kvSetKeepTtl(key: string, value: unknown): Promise<void> {
     if (this.tcpRedis) {
       await this.tcpRedis.set(key, JSON.stringify(value), 'KEEPTTL');
@@ -107,6 +131,7 @@ export class OtpService implements OnModuleDestroy {
     }
   }
 
+  /** Deletes a key from the active Redis backend. */
   private async kvDel(key: string): Promise<void> {
     if (this.tcpRedis) {
       await this.tcpRedis.del(key);
@@ -117,6 +142,10 @@ export class OtpService implements OnModuleDestroy {
     }
   }
 
+  /**
+   * Generates a cryptographically random 6-digit OTP, enforces cooldown and attempt limits,
+   * persists it for 10 minutes, and emails it via `MailService`.
+   */
   async generateAndSaveOtp(email: string, purpose?: string): Promise<string> {
     const normalizedEmail = email.toLowerCase().trim();
     const key = `otp:${normalizedEmail}`;
@@ -125,7 +154,7 @@ export class OtpService implements OnModuleDestroy {
     const ttlSeconds = 600; // 10 minutes
     const cooldownSeconds = 25;
 
-    // Enforce per-email resend cooldown to prevent abuse across web and native clients
+    // Step 1: Enforce per-email resend cooldown to prevent abuse across web and native clients
     if (this.hasRedis) {
       const activeCooldown = await this.kvGet(cooldownKey);
       if (activeCooldown) {
@@ -142,6 +171,7 @@ export class OtpService implements OnModuleDestroy {
       }
     }
 
+    // Step 2: Check whether an active brute-force lockout exists before saving the new OTP and cooldown.
     // 1. Rate-limit and persist in Redis / Fallback Store
     if (this.hasRedis) {
       const existing = await this.kvGet<OtpRecord>(key);
@@ -184,6 +214,7 @@ export class OtpService implements OnModuleDestroy {
         : `🔐 [AUTH_AUDIT] OTP issued for ${maskEmail(normalizedEmail)} (${purpose || 'AUTH'})`,
     );
 
+    // Step 3: Dispatch transactional email via MailService; roll back OTP + cooldown on failure so the user can retry immediately.
     // 3. Dispatch transactional email via MailService
     try {
       await this.mailService.sendVerificationOtp(normalizedEmail, otp);
@@ -207,6 +238,10 @@ export class OtpService implements OnModuleDestroy {
     return otp;
   }
 
+  /**
+   * Verifies a user-submitted OTP against stored state, tracking failed attempts
+   * (max 5) and consuming the code immediately on success.
+   */
   async verifyOtp(email: string, inputOtp: string): Promise<boolean> {
     const key = `otp:${email.toLowerCase().trim()}`;
     const trimmedInput = inputOtp.trim();
@@ -224,6 +259,7 @@ export class OtpService implements OnModuleDestroy {
       }
 
       if (record.code !== trimmedInput) {
+        // Why: Preserve original TTL while incrementing the failed attempt count.
         await this.kvSetKeepTtl(key, { ...record, attempts: record.attempts + 1 });
         return false;
       }
@@ -253,6 +289,9 @@ export class OtpService implements OnModuleDestroy {
     return true;
   }
 
+  /**
+   * Records a 10-minute authorization flag proving the user verified an OTP before calling `/auth/password/set`.
+   */
   async markPasswordSetupVerified(email: string): Promise<void> {
     const key = `pwd_setup:${email.toLowerCase().trim()}`;
     if (this.hasRedis) {
@@ -266,6 +305,9 @@ export class OtpService implements OnModuleDestroy {
     }
   }
 
+  /**
+   * Checks and deletes the one-time password-setup verification flag so `/auth/password/set` cannot be replayed.
+   */
   async consumePasswordSetupVerified(email: string): Promise<boolean> {
     const key = `pwd_setup:${email.toLowerCase().trim()}`;
     if (this.hasRedis) {

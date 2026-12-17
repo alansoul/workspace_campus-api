@@ -1,3 +1,8 @@
+/**
+ * @file workflow-growth.service.ts
+ * @description Implements freelancer portfolio case studies, notifications, pre-hire chat, 7-day milestone auto-approval, talent invitations, saved searches, hourly work sessions, contract change orders, transparent reputation scoring, and workflow AI drafting in Northstar Campus.
+ * @architecture NestJS `@Injectable()` service in the `freelance` module; integrates with `PrismaService` (PostgreSQL), optional `ChatService` (direct messaging), URL sanitization (`../utils/profile-sanitizer.js`), and optional LLM routing (`OLLAMA_BASE_URL`, `GEMINI_API_KEY`, or built-in templates).
+ */
 import {
   BadRequestException,
   ForbiddenException,
@@ -10,12 +15,17 @@ import { PrismaService } from '../../../prisma.service.js';
 import { ChatService } from '../../chat/chat.service.js';
 import { sanitizeSafeHttpUrl } from '../utils/profile-sanitizer.js';
 
+/**
+ * Recursively clones a value while converting `bigint` fields (e.g., hourly rates or price deltas) to numbers for JSON serialization.
+ */
 function toJsonSafe<T>(value: T): T {
+  // Why: JSON.stringify fails on native BigInt values returned by Prisma models.
   return JSON.parse(
     JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? Number(v) : v)),
   ) as T;
 }
 
+/** Input payload accepted when creating or updating a freelancer portfolio project / case study. */
 export interface PortfolioProjectPayload {
   title: string;
   summary?: string;
@@ -41,6 +51,9 @@ export interface PortfolioProjectPayload {
   isVisible?: boolean;
 }
 
+/**
+ * Service handling freelance workflow productivity, trust/reputation calculations, time tracking, change orders, and AI drafting.
+ */
 @Injectable()
 export class WorkflowGrowthService {
   constructor(
@@ -51,6 +64,9 @@ export class WorkflowGrowthService {
   // ---------------------------------------------------------------------------
   // P0: Rich Public Portfolio Projects & Case Studies
   // ---------------------------------------------------------------------------
+  /**
+   * Lists up to 30 portfolio projects for a user, ordered by pinned status, custom sort order, and creation date.
+   */
   async listPortfolio(userId: string) {
     const items = await (this.prisma as any).portfolioProject.findMany({
       where: { userId },
@@ -60,7 +76,11 @@ export class WorkflowGrowthService {
     return toJsonSafe(items);
   }
 
+  /**
+   * Normalizes and sanitizes partial portfolio fields (safe URLs, length limits, and trimmed tech stack tags) before DB writes.
+   */
   private buildPortfolioData(body: Partial<PortfolioProjectPayload>) {
+    // Why: Filter gallery URLs through sanitizeSafeHttpUrl to strip unsafe protocols or placeholder domains.
     const cleanGallery = Array.isArray(body.galleryJson)
       ? body.galleryJson
           .map((u) => sanitizeSafeHttpUrl(u))
@@ -123,6 +143,9 @@ export class WorkflowGrowthService {
     };
   }
 
+  /**
+   * Creates a new portfolio project or case study for the given user after validating required fields.
+   */
   async createPortfolioProject(userId: string, body: PortfolioProjectPayload) {
     if (!body.title?.trim() || !body.description?.trim()) {
       throw new BadRequestException('Portfolio project title and description are required.');
@@ -143,6 +166,9 @@ export class WorkflowGrowthService {
     return toJsonSafe(created);
   }
 
+  /**
+   * Updates an existing portfolio project after verifying the caller owns it.
+   */
   async updatePortfolioProject(
     projectId: string,
     userId: string,
@@ -165,10 +191,14 @@ export class WorkflowGrowthService {
     return toJsonSafe(updated);
   }
 
+  /**
+   * Re-sequences `sortOrder` across a user's portfolio projects according to `orderedIds`.
+   */
   async reorderPortfolioProjects(userId: string, orderedIds: string[]) {
     if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
       throw new BadRequestException('Provide an ordered list of project IDs.');
     }
+    // Why: Verify project ownership in one query so callers cannot reorder projects owned by others.
     const existing = await (this.prisma as any).portfolioProject.findMany({
       where: { userId, id: { in: orderedIds } },
       select: { id: true },
@@ -185,6 +215,9 @@ export class WorkflowGrowthService {
     return this.listPortfolio(userId);
   }
 
+  /**
+   * Deletes a portfolio project after verifying ownership.
+   */
   async deletePortfolioProject(projectId: string, userId: string) {
     const existing = await (this.prisma as any).portfolioProject.findUnique({
       where: { id: projectId },
@@ -200,6 +233,9 @@ export class WorkflowGrowthService {
   // ---------------------------------------------------------------------------
   // P0: Freelance Notifications
   // ---------------------------------------------------------------------------
+  /**
+   * Lists the 40 most recent freelance notifications for a user along with the unread count.
+   */
   async listNotifications(userId: string) {
     const items = await (this.prisma as any).freelanceNotification.findMany({
       where: { userId },
@@ -210,6 +246,9 @@ export class WorkflowGrowthService {
     return toJsonSafe({ items, unreadCount });
   }
 
+  /**
+   * Marks all unread freelance notifications for the user as read.
+   */
   async markAllNotificationsRead(userId: string) {
     await (this.prisma as any).freelanceNotification.updateMany({
       where: { userId, isRead: false },
@@ -221,6 +260,9 @@ export class WorkflowGrowthService {
   // ---------------------------------------------------------------------------
   // P0: Pre-Hire Messaging (Direct chat before accepting a proposal)
   // ---------------------------------------------------------------------------
+  /**
+   * Opens or retrieves a 1:1 direct chat channel between two users prior to forming a contract.
+   */
   async startPreHireChat(actorId: string, targetUserId: string) {
     if (!targetUserId || targetUserId === actorId) {
       throw new BadRequestException('Choose another user to message.');
@@ -240,7 +282,11 @@ export class WorkflowGrowthService {
   // ---------------------------------------------------------------------------
   // P0: Milestone Auto-Approve (7-Day Anti-Ghosting Protection)
   // ---------------------------------------------------------------------------
+  /**
+   * Auto-approves a `SUBMITTED` milestone once its 7-day client review window has expired to protect freelancers against ghosting.
+   */
   async triggerMilestoneAutoApprove(milestoneId: string, actorId: string) {
+    // Step 1: Load the milestone with its parent contract and verify the caller is a contract party.
     const milestone = await this.prisma.milestone.findUnique({
       where: { id: milestoneId },
       include: { contract: true },
@@ -252,6 +298,7 @@ export class WorkflowGrowthService {
     ) {
       throw new ForbiddenException('Not authorized on this contract.');
     }
+    // Step 2: Enforce SUBMITTED state and verify the 7-day review grace window has elapsed.
     if (milestone.status !== MilestoneStatus.SUBMITTED) {
       throw new BadRequestException('Only SUBMITTED milestones can be auto-approved.');
     }
@@ -264,6 +311,7 @@ export class WorkflowGrowthService {
       );
     }
 
+    // Step 3: Transition the milestone to APPROVED now that the waiting period has passed.
     const updated = await this.prisma.milestone.update({
       where: { id: milestoneId },
       data: { status: MilestoneStatus.APPROVED },
@@ -274,6 +322,9 @@ export class WorkflowGrowthService {
   // ---------------------------------------------------------------------------
   // P1: Direct Talent Invitations & Saved Searches
   // ---------------------------------------------------------------------------
+  /**
+   * Sends a direct invitation from a client to a freelancer for a specific job and dispatches a best-effort notification.
+   */
   async sendTalentInvitation(
     clientId: string,
     body: { jobId: string; freelancerId: string; message?: string },
@@ -281,6 +332,7 @@ export class WorkflowGrowthService {
     if (!body.jobId || !body.freelancerId) {
       throw new BadRequestException('jobId and freelancerId are required.');
     }
+    // Step 1: Persist the invitation record.
     const created = await (this.prisma as any).talentInvitation.create({
       data: {
         jobId: body.jobId,
@@ -289,6 +341,7 @@ export class WorkflowGrowthService {
         message: body.message?.trim().slice(0, 600) || 'Invited you to apply for this project.',
       },
     });
+    // Step 2: Send an in-app alert without failing the request if notification creation throws.
     try {
       await (this.prisma as any).freelanceNotification?.create?.({
         data: {
@@ -305,12 +358,16 @@ export class WorkflowGrowthService {
     return toJsonSafe(created);
   }
 
+  /**
+   * Lists the 40 most recent talent invitations sent by or received by a user, hydrated with job summary fields.
+   */
   async listInvitations(userId: string) {
     const rows = await (this.prisma as any).talentInvitation.findMany({
       where: { OR: [{ freelancerId: userId }, { clientId: userId }] },
       orderBy: { createdAt: 'desc' },
       take: 40,
     });
+    // Why: Batch-load referenced jobs in a single query to avoid N+1 lookups across rows.
     const jobIds: string[] = Array.from(
       new Set<string>(rows.map((r: any) => String(r.jobId))),
     );
@@ -326,6 +383,9 @@ export class WorkflowGrowthService {
     );
   }
 
+  /**
+   * Records an invited freelancer's `ACCEPTED` or `DECLINED` response to a talent invitation.
+   */
   async respondInvitation(
     invitationId: string,
     freelancerId: string,
@@ -335,6 +395,7 @@ export class WorkflowGrowthService {
       where: { id: invitationId },
     });
     if (!row) throw new NotFoundException('Invitation not found.');
+    // Why: Only the invited freelancer may accept or decline the invitation.
     if (row.freelancerId !== freelancerId) {
       throw new ForbiddenException('Only the invited freelancer can respond.');
     }
@@ -345,6 +406,9 @@ export class WorkflowGrowthService {
     return toJsonSafe(updated);
   }
 
+  /**
+   * Lists up to 25 saved search queries belonging to the user.
+   */
   async listSavedSearches(userId: string) {
     const rows = await (this.prisma as any).savedSearch.findMany({
       where: { userId },
@@ -354,6 +418,9 @@ export class WorkflowGrowthService {
     return toJsonSafe(rows);
   }
 
+  /**
+   * Persists a labeled search query and filter preset (`JOBS`, `SERVICES`, or `TALENT`) for quick reuse and alerts.
+   */
   async createSavedSearch(
     userId: string,
     body: {
@@ -379,6 +446,9 @@ export class WorkflowGrowthService {
     return toJsonSafe(created);
   }
 
+  /**
+   * Deletes a saved search owned by the requesting user.
+   */
   async deleteSavedSearch(id: string, userId: string) {
     await (this.prisma as any).savedSearch.deleteMany({ where: { id, userId } });
     return { deleted: true };
@@ -387,6 +457,9 @@ export class WorkflowGrowthService {
   // ---------------------------------------------------------------------------
   // P2: Privacy-First Hourly Work Tracker & Weekly Timesheets
   // ---------------------------------------------------------------------------
+  /**
+   * Starts an active hourly work session on a contract for its assigned freelancer.
+   */
   async startWorkSession(
     contractId: string,
     userId: string,
@@ -398,6 +471,7 @@ export class WorkflowGrowthService {
       consentScreenshots?: boolean;
     },
   ) {
+    // Step 1: Verify contract existence and restrict time tracking to the assigned freelancer.
     const contract = await this.prisma.contract.findUnique({
       where: { id: contractId },
     });
@@ -406,6 +480,7 @@ export class WorkflowGrowthService {
       throw new ForbiddenException('Only the assigned freelancer can track work sessions.');
     }
 
+    // Step 2: Create an ACTIVE work session with normalized hourly rate and explicit screenshot consent flag.
     const session = await (this.prisma as any).workSession.create({
       data: {
         contractId,
@@ -421,7 +496,11 @@ export class WorkflowGrowthService {
     return toJsonSafe(session);
   }
 
+  /**
+   * Stops a running work session, calculates elapsed minutes (minimum 1), and marks it `SUBMITTED`.
+   */
   async stopWorkSession(sessionId: string, userId: string, memo?: string) {
+    // Step 1: Verify session ownership before closing out the timer.
     const session = await (this.prisma as any).workSession.findUnique({
       where: { id: sessionId },
     });
@@ -429,6 +508,7 @@ export class WorkflowGrowthService {
     if (session.userId !== userId) {
       throw new ForbiddenException('Not authorized to stop this session.');
     }
+    // Step 2: Compute elapsed duration (clamped to at least 1 minute) and transition status to SUBMITTED.
     const endedAt = new Date();
     const durationMinutes = Math.max(
       1,
@@ -446,7 +526,11 @@ export class WorkflowGrowthService {
     return toJsonSafe(updated);
   }
 
+  /**
+   * Lists up to 60 work sessions for a contract along with total logged and client-approved minutes.
+   */
   async listWorkSessions(contractId: string, actorId: string) {
+    // Step 1: Ensure only the contract client or freelancer can view the work diary.
     const contract = await this.prisma.contract.findUnique({
       where: { id: contractId },
     });
@@ -459,6 +543,7 @@ export class WorkflowGrowthService {
       orderBy: { startedAt: 'desc' },
       take: 60,
     });
+    // Step 2: Sum overall and approved session minutes for timesheet summaries.
     const totalMinutes = sessions.reduce(
       (sum: number, s: any) => sum + Number(s.durationMinutes || 0),
       0,
@@ -469,11 +554,15 @@ export class WorkflowGrowthService {
     return toJsonSafe({ sessions, totalMinutes, approvedMinutes });
   }
 
+  /**
+   * Allows the contract client to `APPROVED` or `DISPUTED` a tracked work session.
+   */
   async reviewWorkSession(
     sessionId: string,
     clientId: string,
     decision: 'APPROVED' | 'DISPUTED',
   ) {
+    // Step 1: Look up the session and its parent contract to enforce client-only review authority.
     const session = await (this.prisma as any).workSession.findUnique({
       where: { id: sessionId },
     });
@@ -494,6 +583,9 @@ export class WorkflowGrowthService {
   // ---------------------------------------------------------------------------
   // P2: Contract Change Orders (Formal Scope Modifications -> Auto-Milestone)
   // ---------------------------------------------------------------------------
+  /**
+   * Proposes a formal contract scope/budget change order, pre-approved by whichever party initiated it.
+   */
   async createChangeOrder(
     contractId: string,
     actorId: string,
@@ -505,6 +597,7 @@ export class WorkflowGrowthService {
       additionalDays?: number;
     },
   ) {
+    // Step 1: Verify the caller is either the client or freelancer on the contract.
     const contract = await this.prisma.contract.findUnique({
       where: { id: contractId },
     });
@@ -515,6 +608,7 @@ export class WorkflowGrowthService {
       throw new ForbiddenException('Only contract parties can create a change order.');
     }
 
+    // Why: Auto-mark the initiator's side as approved so only the counterparty needs to sign off.
     const created = await (this.prisma as any).changeOrder.create({
       data: {
         contractId,
@@ -534,6 +628,9 @@ export class WorkflowGrowthService {
     return toJsonSafe(created);
   }
 
+  /**
+   * Lists change orders attached to a contract for either the client or freelancer.
+   */
   async listChangeOrders(contractId: string, actorId: string) {
     const contract = await this.prisma.contract.findUnique({
       where: { id: contractId },
@@ -549,11 +646,15 @@ export class WorkflowGrowthService {
     return toJsonSafe(items);
   }
 
+  /**
+   * Records a party's `APPROVE` or `REJECT` decision on a change order; mutual approval atomically creates an escrow milestone and bumps contract value.
+   */
   async respondChangeOrder(
     changeOrderId: string,
     actorId: string,
     decision: 'APPROVE' | 'REJECT',
   ) {
+    // Step 1: Load the change order and parent contract, then verify caller membership.
     const co = await (this.prisma as any).changeOrder.findUnique({
       where: { id: changeOrderId },
     });
@@ -570,6 +671,7 @@ export class WorkflowGrowthService {
       throw new ForbiddenException('Not authorized on this change order.');
     }
 
+    // Step 2: Reject immediately if either party declines the scope modification.
     if (decision === 'REJECT') {
       const rejected = await (this.prisma as any).changeOrder.update({
         where: { id: changeOrderId },
@@ -578,6 +680,7 @@ export class WorkflowGrowthService {
       return toJsonSafe(rejected);
     }
 
+    // Step 3: Merge the caller's approval flag; once both parties approve, atomically add a milestone if priced > 0.
     const nextClientApproved = co.clientApproved || isClient;
     const nextFreelancerApproved = co.freelancerApproved || isFreelancer;
     const fullyApproved = nextClientApproved && nextFreelancerApproved;
@@ -619,6 +722,7 @@ export class WorkflowGrowthService {
       return toJsonSafe(updated);
     }
 
+    // Step 4: Only one party has approved so far; save partial approval state while keeping status PENDING.
     const updated = await (this.prisma as any).changeOrder.update({
       where: { id: changeOrderId },
       data: {
@@ -632,7 +736,11 @@ export class WorkflowGrowthService {
   // ---------------------------------------------------------------------------
   // P2: Transparent Northstar Reputation Level & Badges
   // ---------------------------------------------------------------------------
+  /**
+   * Calculates a freelancer's transparent merit-based tier, reliability score (0-100), repeat-client metrics, and verification badges.
+   */
   async getReputationSummary(userId: string) {
+    // Step 1: Load user, profile, contract history, reviews, portfolio count, and active services in parallel.
     const [user, profile, contracts, reviews, portfolioCount, serviceCount] =
       await Promise.all([
         this.prisma.user.findUnique({
@@ -663,6 +771,7 @@ export class WorkflowGrowthService {
         }),
       ]);
 
+    // Step 2: Derive completion count, average rating, repeat-client percentage, and KYC verification flag.
     const completedCount =
       profile?.completedJobs ||
       contracts.filter((c) => c.status === 'COMPLETED').length;
@@ -677,6 +786,7 @@ export class WorkflowGrowthService {
         : 0;
     const kycVerified = profile?.kycStatus === 'VERIFIED';
 
+    // Step 3: Map verified completions, rating, and KYC status to reputation tier thresholds.
     let level = 'NEWCOMER';
     let levelLabel = 'Newcomer';
     if (kycVerified && completedCount >= 15 && avgRating >= 4.8) {
@@ -696,6 +806,7 @@ export class WorkflowGrowthService {
       levelLabel = 'Rising Talent';
     }
 
+    // Step 4: Collect non-paid trust badges earned via campus verification, KYC, or portfolio showcases.
     const badges: Array<{ id: string; label: string; tone: string }> = [];
     if (user?.universityId) {
       badges.push({
@@ -713,6 +824,7 @@ export class WorkflowGrowthService {
       badges.push({ id: 'VERIFIED_PORTFOLIO', label: `${portfolioCount} Portfolio Showcase`, tone: 'slate' });
     }
 
+    // Step 5: Compute weighted 0-100 reliability score (60 pts rating, 25 pts completions, 10 pts KYC, 5 pts university).
     const reliabilityScore = Math.min(
       100,
       Math.round(
@@ -744,6 +856,10 @@ export class WorkflowGrowthService {
   // ---------------------------------------------------------------------------
   // P3: Context-Aware Workflow AI Assistant
   // ---------------------------------------------------------------------------
+  /**
+   * Generates structured freelance copy (job briefs, proposals, milestone plans, service copy, or portfolio highlights),
+   * routing first to local Ollama, then Google Gemini, and falling back to deterministic templates if neither responds.
+   */
   async generateWorkflowAiAssist(body: {
     mode:
       | 'JOB_DESCRIPTION'
@@ -755,6 +871,7 @@ export class WorkflowGrowthService {
     budgetRupees?: number;
     skills?: string[];
   }) {
+    // Step 1: Validate prompt input, normalize budget/skills, and assemble the shared prompt string.
     const prompt = (body.prompt || '').trim();
     if (!prompt) {
       throw new BadRequestException('Provide a short prompt or project topic.');
@@ -820,6 +937,7 @@ export class WorkflowGrowthService {
       }
     }
 
+    // 3. Deterministic structured fallback template when neither Ollama nor Gemini is configured/reachable
     let output = '';
     switch (body.mode) {
       case 'JOB_DESCRIPTION':

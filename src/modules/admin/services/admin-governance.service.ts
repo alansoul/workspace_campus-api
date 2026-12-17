@@ -1,3 +1,10 @@
+/**
+ * @file admin-governance.service.ts
+ * @description Core business logic for the Northstar Campus Admin Control Centre and user support/report intake.
+ * @architecture Enforces campus-level isolation (`CAMPUS_ADMIN` scoping) and role hierarchy guards,
+ * reads financial ledger balances via `LedgerService`, probes system health via `AdminSystemHealthService`,
+ * and executes state mutations atomically inside PostgreSQL transactions (`PrismaService`) with immutable `AuditLog` entries.
+ */
 import {
   BadRequestException,
   ConflictException,
@@ -36,6 +43,9 @@ import {
   ReviewStudentVerificationDto,
 } from '../dto/admin-governance.dto.js';
 
+/**
+ * Staff and admin roles that support operators and campus admins are forbidden from modifying.
+ */
 const PROTECTED_PRIVILEGED_ROLES = new Set<string>([
   'ADMIN',
   'SUPER_ADMIN',
@@ -44,6 +54,9 @@ const PROTECTED_PRIVILEGED_ROLES = new Set<string>([
   'CAMPUS_ADMIN',
 ]);
 
+/**
+ * Baseline platform configuration returned by `getPlatformSettings` until overridden in the `PlatformSetting` table.
+ */
 const DEFAULT_PLATFORM_SETTINGS: Record<
   string,
   { category: string; valueJson: Record<string, unknown> }
@@ -78,6 +91,9 @@ const DEFAULT_PLATFORM_SETTINGS: Record<
   },
 };
 
+/**
+ * Converts a category name or custom slug into a lowercase, hyphenated URL slug (max 80 chars).
+ */
 function sanitizeSlug(input: string): string {
   return input
     .toLowerCase()
@@ -86,15 +102,24 @@ function sanitizeSlug(input: string): string {
     .slice(0, 80);
 }
 
+/**
+ * Central governance service powering user moderation, campus isolation, marketplace curation,
+ * support ticket handling, security overview feeds, and immutable audit logging.
+ */
 @Injectable()
 export class AdminGovernanceService {
+  /** Injects Prisma for database queries/transactions, LedgerService for escrow/fee balances, and system health probes. */
   constructor(
     private readonly prisma: PrismaService,
     private readonly ledgerService: LedgerService,
     private readonly systemHealthService: AdminSystemHealthService,
   ) {}
 
+  /**
+   * Returns the actor's university ID when they are a `CAMPUS_ADMIN`, or `null` for global platform roles.
+   */
   private assertCampusScope(actor: AuthenticatedUser): string | null {
+    // Why: CAMPUS_ADMIN accounts must only inspect and manage records within their assigned campus.
     if (actor.role === 'CAMPUS_ADMIN') {
       if (!actor.universityId || actor.universityId.trim().length === 0) {
         throw new ForbiddenException(
@@ -106,10 +131,14 @@ export class AdminGovernanceService {
     return null;
   }
 
+  /**
+   * Enforces campus boundaries and role-hierarchy protection before mutating a target user account.
+   */
   private assertCanModifyTargetUser(
     actor: AuthenticatedUser,
     target: { id: string; role: string; universityId: string | null },
   ) {
+    // Step 1: Block cross-campus actions if the actor is campus-scoped.
     const scopedUniId = this.assertCampusScope(actor);
     if (scopedUniId && target.universityId !== scopedUniId) {
       throw new ForbiddenException(
@@ -117,6 +146,7 @@ export class AdminGovernanceService {
       );
     }
 
+    // Step 2: Prevent lower-privilege admins/operators from touching SUPER_ADMIN accounts.
     if (
       target.role === 'SUPER_ADMIN' &&
       actor.role !== 'SUPER_ADMIN'
@@ -126,6 +156,7 @@ export class AdminGovernanceService {
       );
     }
 
+    // Step 3: Prevent operators/campus admins from altering any privileged staff account (except themselves).
     if (
       (actor.role === 'SUPPORT_OPERATOR' || actor.role === 'CAMPUS_ADMIN') &&
       PROTECTED_PRIVILEGED_ROLES.has(target.role) &&
@@ -141,6 +172,7 @@ export class AdminGovernanceService {
    * Live Control Centre Dashboard telemetry backed strictly by PostgreSQL and Ledger balances.
    */
   async getPlatformOverview(actor: AuthenticatedUser) {
+    // Step 1: Determine campus isolation scope and 30-day lookback window for active users.
     const scopedUniId = this.assertCampusScope(actor);
     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
@@ -151,6 +183,7 @@ export class AdminGovernanceService {
       ? { universityId: scopedUniId }
       : {};
 
+    // Step 2: Query counts, ledger balances, aggregates, recent records, and system health in parallel.
     const [
       totalUsers,
       activeUsers30d,
@@ -299,6 +332,7 @@ export class AdminGovernanceService {
       this.systemHealthService.getSystemHealthSnapshot(),
     ]);
 
+    // Step 3: Merge recent domain events into one sorted timeline capped at 18 entries.
     const activityFeed = [
       ...recentUsers.map((u) => ({
         id: `user:${u.id}`,
@@ -352,6 +386,7 @@ export class AdminGovernanceService {
       .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
       .slice(0, 18);
 
+    // Step 4: Normalize nullable BigInt sums and clamp ledger balances before JSON-safe serialization.
     const grossTransactionVolumeMinor = capturedGrossAgg._sum.amountMinor ?? 0n;
     const settledPayoutsMinor = settledPayoutAgg._sum.amountMinor ?? 0n;
 
@@ -400,11 +435,13 @@ export class AdminGovernanceService {
       limit?: number;
     },
   ) {
+    // Step 1: Clamp pagination parameters and apply campus isolation if actor is CAMPUS_ADMIN.
     const scopedUniId = this.assertCampusScope(actor);
     const page = Math.max(1, Number(query.page || 1));
     const limit = Math.min(100, Math.max(1, Number(query.limit || 25)));
     const skip = (page - 1) * limit;
 
+    // Step 2: Build Prisma filters for status, role, verification state, segment, and search text.
     const where: Prisma.UserWhereInput = {};
     if (scopedUniId) {
       where.universityId = scopedUniId;
@@ -449,6 +486,7 @@ export class AdminGovernanceService {
       ];
     }
 
+    // Step 3: Fetch the paginated user rows and total match count together.
     const [items, total] = await Promise.all([
       this.prisma.user.findMany({
         where,
@@ -488,6 +526,9 @@ export class AdminGovernanceService {
     return toJsonSafe({ items, total, page, limit });
   }
 
+  /**
+   * Returns a detailed user dossier (profiles, org memberships, payout accounts, sessions, counts, and recent audit logs).
+   */
   async getUserDetail(actor: AuthenticatedUser, userId: string) {
     const scopedUniId = this.assertCampusScope(actor);
     const user = await this.prisma.user.findUnique({
@@ -566,6 +607,7 @@ export class AdminGovernanceService {
       },
     });
 
+    // Step 1: Verify the user exists and falls within the actor's campus boundary.
     if (!user) {
       throw new NotFoundException('User account not found.');
     }
@@ -573,6 +615,7 @@ export class AdminGovernanceService {
       throw new ForbiddenException('Access denied: user belongs to a different university.');
     }
 
+    // Step 2: Load recent audit events where this user was either the target or the actor.
     const recentAudits = await this.prisma.auditLog.findMany({
       where: {
         OR: [{ targetId: userId }, { actorId: userId }],
@@ -587,11 +630,15 @@ export class AdminGovernanceService {
     return toJsonSafe({ user, recentAudits });
   }
 
+  /**
+   * Updates user account status and restriction flags atomically, revoking active sessions on lockouts.
+   */
   async updateUserGovernance(
     actor: AuthenticatedUser,
     userId: string,
     dto: UpdateUserGovernanceDto,
   ) {
+    // Step 1: Load target user and verify campus/role authorization plus self-suspension guard.
     const target = await this.prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -611,6 +658,7 @@ export class AdminGovernanceService {
       throw new BadRequestException('You cannot suspend or ban your own active admin account.');
     }
 
+    // Step 2: Persist governance changes, revoke active sessions if suspended/banned/deactivated, and log the action.
     const updated = await this.prisma.$transaction(async (tx) => {
       const next = await tx.user.update({
         where: { id: userId },
@@ -676,11 +724,15 @@ export class AdminGovernanceService {
     return toJsonSafe(updated);
   }
 
+  /**
+   * Toggles a student's `isEmailVerified` status directly and writes an immutable audit log entry.
+   */
   async verifyStudentAccount(
     actor: AuthenticatedUser,
     userId: string,
     dto: VerifyStudentDto,
   ) {
+    // Step 1: Load target student and verify the actor is authorized to modify them.
     const target = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { id: true, role: true, universityId: true, isEmailVerified: true },
@@ -690,6 +742,7 @@ export class AdminGovernanceService {
     }
     this.assertCanModifyTargetUser(actor, target);
 
+    // Step 2: Update verification flag and record audit event in a single transaction.
     const updated = await this.prisma.$transaction(async (tx) => {
       const next = await tx.user.update({
         where: { id: userId },
@@ -712,6 +765,9 @@ export class AdminGovernanceService {
     return toJsonSafe(updated);
   }
 
+  /**
+   * Force-revokes one specific session (if `sessionId` is supplied) or all active sessions for a user.
+   */
   async revokeUserSessions(
     actor: AuthenticatedUser,
     userId: string,
@@ -726,6 +782,7 @@ export class AdminGovernanceService {
     }
     this.assertCanModifyTargetUser(actor, target);
 
+    // Step 1: Mark matching unrevoked sessions as revoked and record an audit log entry.
     return this.prisma.$transaction(async (tx) => {
       const res = await tx.session.updateMany({
         where: {
@@ -750,6 +807,9 @@ export class AdminGovernanceService {
     });
   }
 
+  /**
+   * Lists up to 80 student ID verification records, filtered by status and campus scope when applicable.
+   */
   async listStudentVerifications(
     actor: AuthenticatedUser,
     status?: string,
@@ -765,6 +825,7 @@ export class AdminGovernanceService {
       where.universityId = scopedUniId;
     }
 
+    // Why: studentProfile is accessed via dynamic property on PrismaService for schema-flexibility across environments.
     const items = await (this.prisma as any).studentProfile.findMany({
       where,
       orderBy: [{ verificationSubmittedAt: 'desc' }, { updatedAt: 'desc' }],
@@ -786,11 +847,15 @@ export class AdminGovernanceService {
     return toJsonSafe(items);
   }
 
+  /**
+   * Approves, rejects, or expires a student ID verification submission and syncs `user.isEmailVerified`.
+   */
   async reviewStudentVerification(
     actor: AuthenticatedUser,
     userId: string,
     dto: ReviewStudentVerificationDto,
   ) {
+    // Step 1: Validate target user, campus permissions, and existing verification submission.
     const target = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { id: true, role: true, universityId: true },
@@ -805,6 +870,7 @@ export class AdminGovernanceService {
       throw new NotFoundException('Student verification submission not found.');
     }
 
+    // Step 2: Update the student profile (defaulting approval validity to 365 days), sync user flag, and audit.
     const updated = await this.prisma.$transaction(async (tx) => {
       const nextProfile = await (tx as any).studentProfile.update({
         where: { userId },
@@ -846,11 +912,15 @@ export class AdminGovernanceService {
     return toJsonSafe(updated);
   }
 
+  /**
+   * Assigns an RBAC role (and optional university assignment) to a user, with SUPER_ADMIN safeguards.
+   */
   async assignStaffRole(
     actor: AuthenticatedUser,
     userId: string,
     dto: AssignStaffRoleDto,
   ) {
+    // Step 1: Enforce ADMIN / SUPER_ADMIN authorization and prevent unauthorized SUPER_ADMIN escalation.
     if (actor.role !== 'ADMIN' && actor.role !== 'SUPER_ADMIN') {
       throw new ForbiddenException(
         'Only platform administrators may modify staff RBAC roles.',
@@ -863,6 +933,7 @@ export class AdminGovernanceService {
       );
     }
 
+    // Step 2: Verify target exists and prevent non-SUPER_ADMINs from altering a SUPER_ADMIN account.
     const target = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { id: true, role: true, universityId: true },
@@ -877,6 +948,7 @@ export class AdminGovernanceService {
       );
     }
 
+    // Step 3: Guard against locking the platform out by demoting the last SUPER_ADMIN.
     if (target.role === Role.SUPER_ADMIN && dto.role !== Role.SUPER_ADMIN) {
       const remainingSuperAdmins = await this.prisma.user.count({
         where: { role: Role.SUPER_ADMIN, id: { not: userId } },
@@ -886,6 +958,7 @@ export class AdminGovernanceService {
       }
     }
 
+    // Step 4: Persist the new role and audit the change atomically.
     const updated = await this.prisma.$transaction(async (tx) => {
       const next = await tx.user.update({
         where: { id: userId },
@@ -922,7 +995,11 @@ export class AdminGovernanceService {
     return toJsonSafe(updated);
   }
 
+  /**
+   * Lists up to 60 agency organizations matching an optional name or slug search term.
+   */
   async listAgencies(actor: AuthenticatedUser, search?: string) {
+    // Validates CAMPUS_ADMIN university assignment even though organizations are global records.
     this.assertCampusScope(actor);
     const items = await this.prisma.organization.findMany({
       where: search?.trim()
@@ -950,13 +1027,18 @@ export class AdminGovernanceService {
     return toJsonSafe(items);
   }
 
+  /**
+   * Grants or revokes verified status on an agency organization (global admins only).
+   */
   async verifyAgency(actor: AuthenticatedUser, orgId: string, verified: boolean) {
+    // Why: Agencies operate platform-wide across campuses, so CAMPUS_ADMIN accounts cannot verify them.
     if (actor.role === 'CAMPUS_ADMIN') {
       throw new ForbiddenException('Campus admins cannot verify global agencies.');
     }
     const existing = await this.prisma.organization.findUnique({ where: { id: orgId } });
     if (!existing) throw new NotFoundException('Agency organization not found.');
 
+    // Atomically update verification state and record an immutable audit entry.
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.organization.update({
         where: { id: orgId },
@@ -974,6 +1056,9 @@ export class AdminGovernanceService {
     });
   }
 
+  /**
+   * Lists universities with their verified domains and user/job/complaint counts (filtered to the actor's campus if scoped).
+   */
   async listUniversities(actor: AuthenticatedUser) {
     const scopedUniId = this.assertCampusScope(actor);
     const items = await this.prisma.university.findMany({
@@ -987,6 +1072,9 @@ export class AdminGovernanceService {
     return toJsonSafe(items);
   }
 
+  /**
+   * Updates a university's approval/onboarding status and records the reason in the audit log.
+   */
   async updateUniversityStatus(
     actor: AuthenticatedUser,
     universityId: string,
@@ -998,6 +1086,7 @@ export class AdminGovernanceService {
     const uni = await this.prisma.university.findUnique({ where: { id: universityId } });
     if (!uni) throw new NotFoundException('University not found.');
 
+    // Atomically change status and preserve previous/next values in the audit metadata.
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.university.update({
         where: { id: universityId },
@@ -1016,6 +1105,9 @@ export class AdminGovernanceService {
     });
   }
 
+  /**
+   * Registers a new institutional email domain under a university after verifying uniqueness.
+   */
   async addUniversityDomain(
     actor: AuthenticatedUser,
     universityId: string,
@@ -1024,10 +1116,12 @@ export class AdminGovernanceService {
     if (actor.role !== 'ADMIN' && actor.role !== 'SUPER_ADMIN') {
       throw new ForbiddenException('Only platform admins may manage institutional domains.');
     }
+    // Step 1: Normalize domain to lowercase and reject duplicates across universities.
     const domain = dto.domain.trim().toLowerCase();
     const existing = await this.prisma.universityDomain.findUnique({ where: { domain } });
     if (existing) throw new ConflictException('Domain is already registered.');
 
+    // Step 2: Create the domain record and audit entry together.
     return this.prisma.$transaction(async (tx) => {
       const created = await tx.universityDomain.create({
         data: {
@@ -1053,6 +1147,9 @@ export class AdminGovernanceService {
   // MARKETPLACE MANAGEMENT (JOBS, SERVICES, PORTFOLIOS, REVIEWS, CATEGORIES)
   // ---------------------------------------------------------------------------
 
+  /**
+   * Lists up to 60 marketplace job listings filtered by campus scope, status, and title/category search.
+   */
   async listJobs(actor: AuthenticatedUser, search?: string, status?: string) {
     const scopedUniId = this.assertCampusScope(actor);
     const where: Prisma.JobWhereInput = {};
@@ -1077,6 +1174,9 @@ export class AdminGovernanceService {
     return toJsonSafe(items);
   }
 
+  /**
+   * Lists up to 60 marketplace service listings with pricing packages and manually joined seller details.
+   */
   async listServices(actor: AuthenticatedUser, search?: string, status?: string) {
     const scopedUniId = this.assertCampusScope(actor);
     const where: Prisma.ServiceListingWhereInput = {};
@@ -1097,6 +1197,7 @@ export class AdminGovernanceService {
         packages: { orderBy: { priceMinor: 'asc' }, take: 3 },
       },
     });
+    // Why: Batch-load distinct seller summaries in one query to avoid N+1 database round-trips.
     const sellerIds = Array.from(new Set(items.map((s) => s.sellerId)));
     const sellers = sellerIds.length
       ? await this.prisma.user.findMany({
@@ -1114,6 +1215,9 @@ export class AdminGovernanceService {
     );
   }
 
+  /**
+   * Lists up to 60 marketplace reviews with author, target user, and contract details (campus-scoped if applicable).
+   */
   async listReviews(actor: AuthenticatedUser) {
     const scopedUniId = this.assertCampusScope(actor);
     const items = await this.prisma.review.findMany({
@@ -1136,12 +1240,16 @@ export class AdminGovernanceService {
     return toJsonSafe(items);
   }
 
+  /**
+   * Lists up to 60 portfolio projects with manually joined owner details for moderation review.
+   */
   async listPortfolioProjects(actor: AuthenticatedUser) {
     this.assertCampusScope(actor);
     const items = await this.prisma.portfolioProject.findMany({
       orderBy: { createdAt: 'desc' },
       take: 60,
     });
+    // Batch-load distinct project owners into a lookup map to avoid N+1 user queries.
     const userIds = Array.from(new Set(items.map((p) => p.userId)));
     const users = userIds.length
       ? await this.prisma.user.findMany({
@@ -1158,6 +1266,9 @@ export class AdminGovernanceService {
     );
   }
 
+  /**
+   * Moderates or restores a marketplace entity (`JOB`, `SERVICE`, `REVIEW`, or `PORTFOLIO`) inside a transaction.
+   */
   async moderateMarketplaceEntity(
     actor: AuthenticatedUser,
     dto: ModerateMarketplaceEntityDto,
@@ -1166,6 +1277,7 @@ export class AdminGovernanceService {
     return this.prisma.$transaction(async (tx) => {
       let updated: unknown;
 
+      // Step 1: Apply moderation state to the matching entity table (enforcing campus isolation on jobs/services).
       if (dto.entityType === 'JOB') {
         const job = await tx.job.findUnique({ where: { id: dto.entityId } });
         if (!job) throw new NotFoundException('Job listing not found.');
@@ -1206,12 +1318,14 @@ export class AdminGovernanceService {
           },
         });
       } else {
+        // Step 2 (Review branch): Toggle moderation and recalculate the target user's public average rating.
         const rev = await tx.review.findUnique({ where: { id: dto.entityId } });
         if (!rev) throw new NotFoundException('Review not found.');
         updated = await tx.review.update({
           where: { id: dto.entityId },
           data: { isModerated: moderated },
         });
+        // Why: Only unmoderated reviews should count toward freelancer and client average ratings.
         const agg = await tx.review.aggregate({
           where: { targetUserId: rev.targetUserId, isModerated: false },
           _avg: { rating: true },
@@ -1227,6 +1341,7 @@ export class AdminGovernanceService {
         });
       }
 
+      // Step 3: Append an immutable moderation audit entry before committing.
       await tx.auditLog.create({
         data: {
           actorId: actor.sub,
@@ -1241,6 +1356,9 @@ export class AdminGovernanceService {
     });
   }
 
+  /**
+   * Lists all marketplace categories ordered alphabetically along with their linked skills and job counts.
+   */
   async listCategories() {
     const items = await this.prisma.category.findMany({
       orderBy: { name: 'asc' },
@@ -1252,13 +1370,18 @@ export class AdminGovernanceService {
     return toJsonSafe(items);
   }
 
+  /**
+   * Creates or updates a marketplace category, links any submitted skill tags, and records an audit entry.
+   */
   async upsertCategory(actor: AuthenticatedUser, dto: ManageCategoryDto) {
+    // Step 1: Restrict taxonomy edits to platform administrators and validate the normalized slug.
     if (actor.role !== 'ADMIN' && actor.role !== 'SUPER_ADMIN') {
       throw new ForbiddenException('Only platform administrators may manage categories.');
     }
     const slug = sanitizeSlug(dto.slug || dto.name);
     if (!slug) throw new BadRequestException('Valid category name or slug required.');
 
+    // Step 2: Update by ID or upsert by slug, attach skills, log the change, and return the hydrated category.
     return this.prisma.$transaction(async (tx) => {
       const category = dto.id
         ? await tx.category.update({
@@ -1304,10 +1427,14 @@ export class AdminGovernanceService {
   // WORK & SUPPORT (CONTRACTS, TICKETS, CONTENT REPORTS)
   // ---------------------------------------------------------------------------
 
+  /**
+   * Lists up to 60 contracts with milestone summaries and dispute/invoice counts, scoped to campus if needed.
+   */
   async listContracts(actor: AuthenticatedUser, status?: string, search?: string) {
     const scopedUniId = this.assertCampusScope(actor);
     const where: Prisma.ContractWhereInput = {};
     if (status && status !== 'ALL') where.status = status as any;
+    // Why: A campus admin can inspect contracts where either party belongs to their university.
     if (scopedUniId) {
       where.OR = [
         { client: { universityId: scopedUniId } },
@@ -1335,6 +1462,9 @@ export class AdminGovernanceService {
     return toJsonSafe(items);
   }
 
+  /**
+   * Loads full contract details (parties, milestones, deliverables, payments, disputes, invoices) with campus check.
+   */
   async getContractDetail(actor: AuthenticatedUser, contractId: string) {
     const contract = await this.prisma.contract.findUnique({
       where: { id: contractId },
@@ -1368,6 +1498,7 @@ export class AdminGovernanceService {
     });
     if (!contract) throw new NotFoundException('Contract not found.');
 
+    // Enforce campus isolation unless either contract party belongs to the CAMPUS_ADMIN's university.
     const scopedUniId = this.assertCampusScope(actor);
     if (
       scopedUniId &&
@@ -1380,6 +1511,9 @@ export class AdminGovernanceService {
     return toJsonSafe(contract);
   }
 
+  /**
+   * Lists up to 60 support tickets with manually joined requester and assignee summaries.
+   */
   async listSupportTickets(actor: AuthenticatedUser, status?: string) {
     const scopedUniId = this.assertCampusScope(actor);
     const where: Prisma.SupportTicketWhereInput = {};
@@ -1393,6 +1527,7 @@ export class AdminGovernanceService {
       orderBy: [{ createdAt: 'desc' }],
       take: 60,
     });
+    // Deduplicate requester and assignee IDs so we only run a single batched user lookup.
     const userIds = Array.from(
       new Set(items.flatMap((t) => [t.requesterId, t.assignedToId].filter(Boolean) as string[])),
     );
@@ -1413,6 +1548,9 @@ export class AdminGovernanceService {
     );
   }
 
+  /**
+   * Persists a new user-submitted support ticket with normalized defaults (`GENERAL` category, `NORMAL` priority).
+   */
   async createSupportTicket(
     requesterId: string,
     universityId: string | null | undefined,
@@ -1432,11 +1570,15 @@ export class AdminGovernanceService {
     return toJsonSafe(created);
   }
 
+  /**
+   * Updates a support ticket's status, priority, assignee, or notes and stamps `resolvedAt` when resolved/closed.
+   */
   async updateSupportTicket(
     actor: AuthenticatedUser,
     ticketId: string,
     dto: UpdateSupportTicketDto,
   ) {
+    // Step 1: Ensure ticket exists and falls within the actor's campus boundary.
     const existing = await this.prisma.supportTicket.findUnique({ where: { id: ticketId } });
     if (!existing) throw new NotFoundException('Support ticket not found.');
     const scopedUniId = this.assertCampusScope(actor);
@@ -1444,6 +1586,7 @@ export class AdminGovernanceService {
       throw new ForbiddenException('Access denied: ticket is outside your campus scope.');
     }
 
+    // Step 2: Update ticket fields (setting or clearing resolvedAt based on terminal status) and write audit log.
     return this.prisma.$transaction(async (tx) => {
       const nextStatus = dto.status ?? existing.status;
       const updated = await tx.supportTicket.update({
@@ -1472,6 +1615,9 @@ export class AdminGovernanceService {
     });
   }
 
+  /**
+   * Lists up to 60 user-submitted content/abuse reports with joined reporter user profiles.
+   */
   async listContentReports(status?: string) {
     const where: Prisma.ContentReportWhereInput = {};
     if (status && status !== 'ALL' && Object.values(ReportStatus).includes(status as ReportStatus)) {
@@ -1498,6 +1644,9 @@ export class AdminGovernanceService {
     );
   }
 
+  /**
+   * Records a new content/abuse report submitted by a user against a marketplace entity.
+   */
   async createContentReport(reporterId: string, dto: CreateContentReportDto) {
     const created = await this.prisma.contentReport.create({
       data: {
@@ -1511,6 +1660,9 @@ export class AdminGovernanceService {
     return toJsonSafe(created);
   }
 
+  /**
+   * Updates a content report's resolution status and note, and logs the moderation decision.
+   */
   async updateContentReport(
     actor: AuthenticatedUser,
     reportId: string,
@@ -1519,6 +1671,7 @@ export class AdminGovernanceService {
     const existing = await this.prisma.contentReport.findUnique({ where: { id: reportId } });
     if (!existing) throw new NotFoundException('Content report not found.');
 
+    // Record reviewer identity, resolution status/note, and audit trail atomically.
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.contentReport.update({
         where: { id: reportId },
@@ -1550,8 +1703,12 @@ export class AdminGovernanceService {
   // SECURITY CENTRE, SESSIONS, SETTINGS & IMMUTABLE AUDIT LOGS
   // ---------------------------------------------------------------------------
 
+  /**
+   * Returns a live Security Centre snapshot: active sessions, failed webhooks/payments, restricted users, and key audits.
+   */
   async listSecurityOverview(actor: AuthenticatedUser) {
     const scopedUniId = this.assertCampusScope(actor);
+    // Run all five security telemetry queries concurrently (campus-scoped for sessions and restricted users).
     const [activeSessions, failedWebhooks, failedPayments, restrictedUsers, recentSecurityAudits] =
       await Promise.all([
         this.prisma.session.findMany({
@@ -1654,16 +1811,21 @@ export class AdminGovernanceService {
     });
   }
 
+  /**
+   * Returns all platform settings by overlaying persisted database rows onto `DEFAULT_PLATFORM_SETTINGS`.
+   */
   async getPlatformSettings(actor: AuthenticatedUser) {
     if (actor.role === 'CAMPUS_ADMIN') {
       throw new ForbiddenException('Global platform settings require platform administrator access.');
     }
 
+    // Step 1: Load saved overrides from PostgreSQL and index them by key.
     const stored = await this.prisma.platformSetting.findMany({
       orderBy: { key: 'asc' },
     });
     const storedMap = new Map(stored.map((s) => [s.key, s]));
 
+    // Step 2: Merge built-in defaults with any stored overrides.
     const merged = Object.entries(DEFAULT_PLATFORM_SETTINGS).map(([key, def]) => {
       const row = storedMap.get(key);
       return {
@@ -1675,6 +1837,7 @@ export class AdminGovernanceService {
       };
     });
 
+    // Step 3: Append any custom database-only setting keys not defined in DEFAULT_PLATFORM_SETTINGS.
     for (const row of stored) {
       if (!DEFAULT_PLATFORM_SETTINGS[row.key]) {
         merged.push({
@@ -1690,19 +1853,25 @@ export class AdminGovernanceService {
     return toJsonSafe(merged);
   }
 
+  /**
+   * Creates or updates a platform setting/feature flag while blocking secret-like keys from being stored in DB JSON.
+   */
   async upsertPlatformSetting(actor: AuthenticatedUser, dto: UpsertPlatformSettingDto) {
+    // Step 1: Restrict settings mutations to ADMIN / SUPER_ADMIN.
     if (actor.role !== 'ADMIN' && actor.role !== 'SUPER_ADMIN') {
       throw new ForbiddenException(
         'Only platform administrators may update platform settings or feature flags.',
       );
     }
 
+    // Step 2: Normalize the key and reject credential/secret names (Why: secrets belong in env/vault, not DB settings).
     const cleanKey = dto.key.trim().toLowerCase();
     const forbiddenSecretPattern = /(secret|password|token|private_key|api_key)/i;
     if (forbiddenSecretPattern.test(cleanKey)) {
       throw new BadRequestException('Secrets and credentials cannot be stored in platform settings.');
     }
 
+    // Step 3: Upsert the setting row and append an audit entry atomically.
     return this.prisma.$transaction(async (tx) => {
       const saved = await tx.platformSetting.upsert({
         where: { key: cleanKey },
@@ -1736,15 +1905,20 @@ export class AdminGovernanceService {
     });
   }
 
+  /**
+   * Returns paginated immutable audit log entries filtered by action, target type, or free-text search.
+   */
   async listAuditLogs(
     actor: AuthenticatedUser,
     query: { action?: string; targetType?: string; search?: string; page?: number; limit?: number },
   ) {
+    // Step 1: Validate campus scope and clamp pagination bounds (max 100 rows per page).
     this.assertCampusScope(actor);
     const page = Math.max(1, Number(query.page || 1));
     const limit = Math.min(100, Math.max(1, Number(query.limit || 40)));
     const skip = (page - 1) * limit;
 
+    // Step 2: Assemble dynamic filters for action, targetType, and case-insensitive search.
     const where: Prisma.AuditLogWhereInput = {};
     if (query.action?.trim()) {
       where.action = { contains: query.action.trim(), mode: 'insensitive' };

@@ -1,3 +1,8 @@
+/**
+ * @file chat.service.ts
+ * @description Core business logic for campus chat channels, 1-to-1 DMs, permissions, message hydration, media access control, and presence.
+ * @architecture Called by `ChatController`, `ChatGateway`, and Circle modules; persists canonical data in PostgreSQL via `PrismaService`, caches access/conversations via `CacheService`, and syncs read pointers/search to optional MongoDB stores.
+ */
 import {
   Injectable,
   OnModuleInit,
@@ -15,6 +20,7 @@ import {
   resolveChannelPermissions,
 } from '../circle/circle-permissions.js';
 
+/** Allowed real-time presence statuses supported by Circle and chat clients. */
 export const CIRCLE_PRESENCE_STATUSES = [
   'ONLINE',
   'IDLE',
@@ -26,10 +32,15 @@ export const CIRCLE_PRESENCE_STATUSES = [
   'FOCUS',
 ] as const;
 
+/** Union type of valid presence status strings. */
 export type CirclePresenceStatus = (typeof CIRCLE_PRESENCE_STATUSES)[number];
 
+/**
+ * Coordinates chat channels, direct messages, channel/community permission checks, message CRUD/hydration, file access rules, and user presence.
+ */
 @Injectable()
 export class ChatService implements OnModuleInit {
+  /** Bounded map (`filename -> uploaderId`) granting preview access before a newly uploaded file is linked to a message. */
   private readonly pendingUploadOwners = new Map<string, string>();
 
   constructor(
@@ -48,6 +59,7 @@ export class ChatService implements OnModuleInit {
     this.invalidateConversationCache(userId);
   }
 
+  /** Syncs a created or edited message into the optional MongoDB full-text search index. */
   private indexMessageForSearch(msg: any): void {
     const searchStore = this.messageSearch as Partial<ChatMessageSearchStore> | undefined;
     if (searchStore && typeof searchStore.indexMessage === 'function' && msg?.id) {
@@ -55,6 +67,7 @@ export class ChatService implements OnModuleInit {
     }
   }
 
+  /** Updates the MongoDB search projection when a message is soft- or hard-deleted. */
   private markMessageDeletedInSearch(messageId: string, hard: boolean): void {
     const searchStore = this.messageSearch as Partial<ChatMessageSearchStore> | undefined;
     if (searchStore && typeof searchStore.markDeleted === 'function' && messageId) {
@@ -62,6 +75,7 @@ export class ChatService implements OnModuleInit {
     }
   }
 
+  /** Evicts cached conversation lists for one user or across all users after message/read changes. */
   invalidateConversationCache(userId?: string): void {
     const cache = this.cache as Partial<CacheService> | undefined;
     if (!cache) return;
@@ -72,6 +86,7 @@ export class ChatService implements OnModuleInit {
     }
   }
 
+  /** Evicts cached channel-access decisions whenever memberships, roles, or locks change. */
   invalidateChannelAccessCache(channelId?: string): void {
     const cache = this.cache as Partial<CacheService> | undefined;
     if (cache && typeof cache.invalidatePrefix === 'function') {
@@ -79,6 +94,7 @@ export class ChatService implements OnModuleInit {
     }
   }
 
+  /** NestJS lifecycle hook: ensures default campus channels (`general`, `announcements`, `random`) exist. */
   async onModuleInit() {
     const defaultChannels = ['general', 'announcements', 'random'];
     for (const name of defaultChannels) {
@@ -98,6 +114,7 @@ export class ChatService implements OnModuleInit {
     }
   }
 
+  /** Returns standalone (non-DM, non-community) campus channels visible to a user. */
   // 1. Get standard standalone campus channels
   async getUserChannels(userId: string) {
     return (this.prisma as any).channel.findMany({
@@ -115,8 +132,10 @@ export class ChatService implements OnModuleInit {
     });
   }
 
+  /** Returns all 1-to-1 direct message channels for a user enriched with the peer's profile and latest message. */
   // 2. Get direct 1-to-1 conversations for a user
   async getDirectConversations(userId: string) {
+    // Step 1: Load all DM channels the user belongs to, along with each channel's most recent message.
     const dmChannels = await (this.prisma as any).channel.findMany({
       where: {
         isDirect: true,
@@ -132,6 +151,7 @@ export class ChatService implements OnModuleInit {
       orderBy: { createdAt: 'desc' },
     });
 
+    // Step 2: Batch-fetch all peer user profiles in one query to avoid an N+1 query per conversation.
     const peerIds = Array.from(
       new Set(
         dmChannels
@@ -154,6 +174,7 @@ export class ChatService implements OnModuleInit {
       }
     }
 
+    // Step 3: Attach the resolved `friend` display summary to each DM channel.
     return Promise.all(
       dmChannels.map(async (channel: any) => {
         const otherMember = channel.members.find((m: any) => m.userId !== userId);
@@ -192,6 +213,7 @@ export class ChatService implements OnModuleInit {
     );
   }
 
+  /** Finds or creates a canonical 1-to-1 direct conversation between the current user and a peer. */
   // 3. Start or return an existing 1-on-1 direct conversation by userId, @username, or optional email
   async startDirectChat(
     currentUserId: string,
@@ -199,6 +221,7 @@ export class ChatService implements OnModuleInit {
       | string
       | { targetUserId?: string; username?: string; friendEmail?: string },
   ) {
+    // Step 1: Normalize peer lookup inputs (accepts raw email string or structured target object).
     const targetObj = typeof target === 'string' ? { friendEmail: target } : target || {};
     const targetUserId = targetObj.targetUserId?.trim();
     const rawUsername = targetObj.username?.trim().replace(/^@+/, '');
@@ -210,6 +233,7 @@ export class ChatService implements OnModuleInit {
       );
     }
 
+    // Step 2: Look up the peer user and reject self-DMs or active block relationships.
     const whereClause = targetUserId
       ? { id: targetUserId }
       : rawUsername
@@ -233,6 +257,7 @@ export class ChatService implements OnModuleInit {
       throw new ForbiddenException('Direct messaging is unavailable while a block is active.');
     }
 
+    // Step 3: Sort both user IDs so `dm:<idA>:<idB>` uniquely identifies one shared channel regardless of who initiates.
     const sortedIds = [currentUserId, friend.id].sort();
     const dmName = `dm:${sortedIds.join(':')}`;
 
@@ -244,6 +269,7 @@ export class ChatService implements OnModuleInit {
     const displayName =
       friend.fullName || (friend.username ? `@${friend.username}` : 'Campus Peer');
 
+    // Step 4: Create the DM channel with both participants if it does not yet exist.
     if (!channel) {
       channel = await (this.prisma as any).channel.create({
         data: {
@@ -273,6 +299,7 @@ export class ChatService implements OnModuleInit {
     };
   }
 
+  /** Creates a standalone public/custom campus channel with a URL-safe slug and assigns the creator as `ADMIN`. */
   async createChannel(userId: string, name: string, description?: string) {
     const slug = name.toLowerCase().trim().replace(/\s+/g, '-');
     return (this.prisma as any).channel.create({
@@ -289,6 +316,10 @@ export class ChatService implements OnModuleInit {
     });
   }
 
+  /**
+   * Computes a user's effective RBAC permissions for a community channel.
+   * Returns `null` for standalone/DM channels (which do not use community role overrides).
+   */
   async getEffectiveChannelPermissions(
     channelId: string,
     userId: string,
@@ -318,6 +349,7 @@ export class ChatService implements OnModuleInit {
       return null;
     }
 
+    // Step 1: Load community metadata, user's membership/roles, active ban, and channel overrides in parallel.
     const [community, member, ban, allRoles, overrides] = await Promise.all([
       communityRepo.findUnique({
         where: { id: channel.communityId },
@@ -351,6 +383,7 @@ export class ChatService implements OnModuleInit {
       throw new NotFoundException('Community not found.');
     }
 
+    // Step 2: Check active bans and non-member access (non-members resolve as denied).
     const now = new Date();
     const isBanned = Boolean(ban && (!ban.expiresAt || new Date(ban.expiresAt) > now));
     const isOwner = community.ownerId === userId;
@@ -366,6 +399,7 @@ export class ChatService implements OnModuleInit {
       });
     }
 
+    // Step 3: Evaluate active mute timeout and resolve final permissions across roles and overrides.
     const isMuted = Boolean(
       member?.mutedUntil && new Date(member.mutedUntil) > now,
     );
@@ -386,11 +420,16 @@ export class ChatService implements OnModuleInit {
     });
   }
 
+  /**
+   * Verifies that a user is allowed to view/join a channel, caching positive decisions briefly (20s).
+   * Throws `NotFoundException` or `ForbiddenException` when access is missing.
+   */
   async assertChannelAccess(channelId: string, userId: string): Promise<void> {
     if (!channelId || !userId) {
       throw new ForbiddenException('Channel access denied.');
     }
 
+    // Step 1: Serve fast cached allow result (20s TTL) to avoid repeating permission queries on rapid socket events.
     const cacheKey = `chat:access:${channelId}:${userId}`;
     const cache = this.cache as Partial<CacheService> | undefined;
     if (cache && typeof cache.get === 'function') {
@@ -407,6 +446,7 @@ export class ChatService implements OnModuleInit {
       throw new NotFoundException('Channel not found.');
     }
 
+    // Step 2: Community channels delegate view/ban authorization to community RBAC permission resolution.
     if (channel.communityId) {
       const resolved = await this.getEffectiveChannelPermissions(channelId, userId);
       if (resolved) {
@@ -424,6 +464,7 @@ export class ChatService implements OnModuleInit {
       }
     }
 
+    // Step 3: Standalone/DM channels allow system default public channels, the creator, or explicit members.
     const isDefaultPublic = !channel.isDirect && channel.createdById === 'system';
     const isCreator = channel.createdById === userId;
     const isMember =
@@ -439,7 +480,12 @@ export class ChatService implements OnModuleInit {
     }
   }
 
+  /**
+   * Enforces write permissions before posting a message: read access, DM block checks,
+   * channel lock / announcement restrictions, and per-user slow-mode rate limits.
+   */
   async assertCanSendToChannel(channelId: string, userId: string): Promise<void> {
+    // Step 1: Confirm the user can access the channel at all.
     await this.assertChannelAccess(channelId, userId);
 
     const channel = await (this.prisma as any).channel.findUnique({
@@ -448,6 +494,7 @@ export class ChatService implements OnModuleInit {
     });
     if (!channel) return;
 
+    // Step 2: Block sending in 1-to-1 DMs if either participant has blocked the other.
     if (channel.isDirect && Array.isArray(channel.members)) {
       const peer = channel.members.find((m: { userId: string }) => m.userId !== userId);
       if (peer && (await this.isBlockedBetween(userId, peer.userId))) {
@@ -455,6 +502,7 @@ export class ChatService implements OnModuleInit {
       }
     }
 
+    // Step 3: Check community send permissions / channel locks and whether the user can bypass slow mode.
     let canBypassSlowMode = channel.createdById === userId;
     if (channel.communityId) {
       const resolved = await this.getEffectiveChannelPermissions(channelId, userId);
@@ -474,6 +522,7 @@ export class ChatService implements OnModuleInit {
       throw new ForbiddenException('This channel is currently locked.');
     }
 
+    // Step 4: Enforce slow-mode cooldown based on the sender's most recent non-deleted message.
     if (
       typeof channel.slowModeSeconds === 'number' &&
       channel.slowModeSeconds > 0 &&
@@ -497,6 +546,7 @@ export class ChatService implements OnModuleInit {
     }
   }
 
+  /** Looks up the parent `channelId` for a thread ID so thread joins can validate channel permissions. */
   async getThreadChannelId(threadId: string): Promise<string | undefined> {
     const repo = (this.prisma as any).chatThread;
     if (!repo?.findUnique || !threadId) return undefined;
@@ -507,6 +557,7 @@ export class ChatService implements OnModuleInit {
     return row?.channelId;
   }
 
+  /** Fetches the latest top-level messages (excluding thread replies) in chronological display order. */
   async getMessages(channelId: string, userId?: string, limit = 50) {
     if (userId) {
       await this.assertChannelAccess(channelId, userId);
@@ -522,6 +573,7 @@ export class ChatService implements OnModuleInit {
     return this.hydrateMessages([...rows].reverse(), userId);
   }
 
+  /** Serializes structured message metadata (e.g., location, contact, sticker) with a 16 KB safety cap. */
   private serializeMessageMetadata(metadata?: Record<string, unknown> | null): string | null {
     if (!metadata || typeof metadata !== 'object') return null;
     try {
@@ -536,6 +588,7 @@ export class ChatService implements OnModuleInit {
     }
   }
 
+  /** Safely parses stored JSON `metadataJson` back into a plain object, returning `null` if malformed. */
   private parseMessageMetadata(raw?: string | null): Record<string, unknown> | null {
     if (!raw) return null;
     try {
@@ -546,6 +599,7 @@ export class ChatService implements OnModuleInit {
     }
   }
 
+  /** Aggregates poll option vote counts and flags options selected by `viewerId`. */
   formatPollSummary(poll: any, viewerId?: string) {
     if (!poll) return null;
     const votes: Array<{ optionId: string; userId: string }> = Array.isArray(poll.votes)
@@ -582,6 +636,7 @@ export class ChatService implements OnModuleInit {
     };
   }
 
+  /** Formats an in-chat UPI/escrow payment request row and builds its `upi://pay` deep link URI. */
   formatPaymentRequestSummary(row: any) {
     if (!row) return null;
     const amountPaise = Number(row.amountPaise || 0);
@@ -622,6 +677,7 @@ export class ChatService implements OnModuleInit {
     };
   }
 
+  /** Aggregates event RSVP counts (`GOING`, `MAYBE`, `DECLINED`) and tracks `viewerId`'s response. */
   formatEventCardSummary(row: any, viewerId?: string) {
     if (!row) return null;
     const rsvps: Array<{ userId: string; response: string }> = Array.isArray(row.rsvps)
@@ -658,6 +714,9 @@ export class ChatService implements OnModuleInit {
     };
   }
 
+  /**
+   * Persists a new chat message (text, media, poll, event, payment, etc.) with idempotency and reply validation.
+   */
   // Creates text, image, PDF, audio, video, sticker, GIF, location, contact, or poll messages
   async createMessage(data: {
     channelId: string;
@@ -675,10 +734,12 @@ export class ChatService implements OnModuleInit {
     fileName?: string;
     fileSize?: number;
   }) {
+    // Step 1: Verify send permission for main-channel posts (thread callers validate thread/channel upstream).
     if ((this.prisma as any).channel?.findUnique && !data.threadId) {
       await this.assertCanSendToChannel(data.channelId, data.senderId);
     }
 
+    // Step 2: Idempotency check — return the existing message if the client retried with the same `clientMessageId`.
     const cleanClientId = data.clientMessageId?.trim() || undefined;
     if (cleanClientId && (this.prisma as any).chatMessage?.findFirst) {
       const existing = await (this.prisma as any).chatMessage.findFirst({
@@ -693,6 +754,7 @@ export class ChatService implements OnModuleInit {
       }
     }
 
+    // Step 3: Prevent cross-channel reply spoofing by verifying `replyToId` belongs to the same channel.
     if (data.replyToId && (this.prisma as any).chatMessage?.findUnique) {
       const parent = await (this.prisma as any).chatMessage.findUnique({
         where: { id: data.replyToId },
@@ -705,6 +767,7 @@ export class ChatService implements OnModuleInit {
 
     const metadataJson = this.serializeMessageMetadata(data.metadata);
 
+    // Step 4: Insert the message in PostgreSQL, project to MongoDB search, and invalidate cached conversation summaries.
     const created = await (this.prisma as any).chatMessage.create({
       data: {
         channelId: data.channelId,
@@ -729,6 +792,10 @@ export class ChatService implements OnModuleInit {
     return hydrated;
   }
 
+  /**
+   * Enriches raw message rows in batches with reactions, pins, saved state, read counts, reply previews,
+   * poll/payment/event cards, and privacy-filtered sender avatars.
+   */
   async hydrateMessages(messages: any[], viewerId?: string): Promise<any[]> {
     if (!Array.isArray(messages) || messages.length === 0) {
       return [];
@@ -762,6 +829,7 @@ export class ChatService implements OnModuleInit {
       .filter((m) => m.messageType === 'EVENT' && m.id)
       .map((m) => m.id);
 
+    // Step 1: Fetch all relational enrichments in parallel across message IDs and sender IDs (no N+1 loops).
     const [
       reactions,
       pins,
@@ -841,6 +909,7 @@ export class ChatService implements OnModuleInit {
         : [],
     ]);
 
+    // Step 2: Index fetched reactions, pins, saved status, receipts, and rich cards in O(1) lookup maps.
     const reactionsMap = new Map<
       string,
       Map<string, { emoji: string; count: number; reactedByMe: boolean }>
@@ -897,6 +966,7 @@ export class ChatService implements OnModuleInit {
       (senderPrefs || []).map((p: any) => [p.userId, p.profilePhotoVisibility ?? 'EVERYONE']),
     );
 
+    // Step 3: Assemble hydrated message objects and redact sender avatars when `profilePhotoVisibility` is `NOBODY`.
     return messages.map((msg) => {
       const emojiMap = reactionsMap.get(msg.id);
       const readers = readsMap.get(msg.id);
@@ -942,6 +1012,7 @@ export class ChatService implements OnModuleInit {
     });
   }
 
+  /** Reads a user's Circle privacy settings (`typingIndicatorsEnabled`, `readReceiptsEnabled`), defaulting to enabled. */
   async getCirclePrivacyFlags(userId: string): Promise<{
     typingIndicatorsEnabled: boolean;
     readReceiptsEnabled: boolean;
@@ -960,6 +1031,7 @@ export class ChatService implements OnModuleInit {
     };
   }
 
+  /** Advances the user's private read pointer and optionally writes a public `messageReadReceipt`. */
   async recordReadReceipt(
     userId: string,
     channelId: string,
@@ -1000,6 +1072,7 @@ export class ChatService implements OnModuleInit {
         where: { id: userId },
         select: { role: true, email: true, status: true },
       });
+      // Why: Suspended/inactive accounts lose admin privileges even if their role column still says ADMIN.
       if (!dbUser || (dbUser.status && dbUser.status !== 'ACTIVE')) return false;
       if (dbUser.role === 'ADMIN' || dbUser.role === 'SUPER_ADMIN' || dbUser.role === 'SUPERADMIN') {
         return true;
@@ -1013,6 +1086,7 @@ export class ChatService implements OnModuleInit {
     return false;
   }
 
+  /** Soft-deletes (scrubs content/fileUrl) or permanently deletes a message; permitted for the sender or a verified admin. */
   // DELETE: Users delete their own; Admins delete ANY message
   async deleteMessage(
     messageId: string,
@@ -1027,6 +1101,7 @@ export class ChatService implements OnModuleInit {
       throw new NotFoundException('Message not found');
     }
 
+    // Verify ownership or live DB admin privilege before allowing deletion.
     const currentUserId = currentUser.sub || currentUser.id;
     const isOwner = message.senderId === currentUserId;
     const isAdmin = await this.isUserAdmin(currentUser);
@@ -1076,6 +1151,7 @@ export class ChatService implements OnModuleInit {
     }
   }
 
+  /** Edits a non-deleted message's content for its sender or an admin, then re-indexes it for search. */
   // EDIT: Users edit their own messages; Admins can edit if needed
   async editMessage(
     messageId: string,
@@ -1103,6 +1179,7 @@ export class ChatService implements OnModuleInit {
       throw new ForbiddenException('Authenticated user required.');
     }
 
+    // Step 1: Verify sender ownership or admin privilege, plus ongoing access to the message's channel.
     const isOwner = message.senderId === currentUserId;
     const isAdmin = await this.isUserAdmin(currentUser);
 
@@ -1114,6 +1191,7 @@ export class ChatService implements OnModuleInit {
       await this.assertChannelAccess(message.channelId, currentUserId);
     }
 
+    // Step 2: Persist edited text (with minimal fallback if test mock lacks `editedAt`/`status`), then refresh search index.
     let updated;
     try {
       updated = await (this.prisma as any).chatMessage.update({
@@ -1140,6 +1218,7 @@ export class ChatService implements OnModuleInit {
     return { success: true, message: updated, channelId: message.channelId };
   }
 
+  /** Stores binary file bytes in PostgreSQL as a cloud-storage fallback (capped at 10 MB). */
   async saveStoredChatFile(input: {
     fileName: string;
     originalName: string;
@@ -1149,6 +1228,7 @@ export class ChatService implements OnModuleInit {
     uploadedById?: string;
   }): Promise<boolean> {
     const repo = (this.prisma as any).storedChatFile;
+    // Why: Prevent large media blobs from exhausting PostgreSQL row/memory limits.
     if (!repo?.upsert || !input.data || input.data.byteLength > 10 * 1024 * 1024) {
       return false;
     }
@@ -1177,6 +1257,7 @@ export class ChatService implements OnModuleInit {
     }
   }
 
+  /** Retrieves a fallback file binary stored in PostgreSQL by its generated filename. */
   async getStoredChatFile(fileName: string): Promise<{
     fileName: string;
     originalName: string;
@@ -1209,6 +1290,7 @@ export class ChatService implements OnModuleInit {
       ...(universityId ? { universityId } : {}),
     };
 
+    // Unwrap nested `/api/chat/proxy-file?url=...` links down to the raw external cloud URL.
     const unwrapCloudUrl = (raw?: string | null): string | null => {
       const url = (raw || '').trim();
       if (!url || url.includes('/api/chat/files/') || url.startsWith('data:')) {
@@ -1232,6 +1314,7 @@ export class ChatService implements OnModuleInit {
       return /^https?:\/\//i.test(url) ? url : null;
     };
 
+    // Search each synced academic entity table for a matching `gmail-<prefix>` externalId.
     const p = this.prisma as any;
     const tables = ['notice', 'assignment', 'exam', 'practical'];
     for (const tbl of tables) {
@@ -1249,6 +1332,7 @@ export class ChatService implements OnModuleInit {
     return null;
   }
 
+  /** Tracks a freshly uploaded file's owner in memory (FIFO-evicted at 5,000 entries) until a message references it. */
   registerPendingUpload(safeName: string, userId: string): void {
     if (!safeName || !userId) return;
     if (this.pendingUploadOwners.size >= 5000) {
@@ -1260,6 +1344,7 @@ export class ChatService implements OnModuleInit {
     this.pendingUploadOwners.set(safeName, userId);
   }
 
+  /** Returns true if either user has blocked the other (bidirectional block check). */
   async isBlockedBetween(userAId: string, userBId: string): Promise<boolean> {
     if (!userAId || !userBId || userAId === userBId) return false;
     const blockedRepo = (this.prisma as any).blockedUser;
@@ -1277,6 +1362,10 @@ export class ChatService implements OnModuleInit {
     return Boolean(existing);
   }
 
+  /**
+   * Authorizes access to an uploaded file served via `/api/chat/files/:filename` across all Northstar domains
+   * (private ID cards, resumes, avatars/banners, university academic media, statuses, and chat attachments).
+   */
   async assertFileAccess(safeName: string, userId: string): Promise<void> {
     if (!safeName || !userId) {
       throw new ForbiddenException('File access denied.');
@@ -1288,6 +1377,7 @@ export class ChatService implements OnModuleInit {
     const statusRepo = (this.prisma as any).circleStatusUpdate;
     const studentProfileRepo = (this.prisma as any).studentProfile;
 
+    // Step 1: Protect private university ID card documents strictly (owner + admins only).
     // Protect private university ID card documents strictly (owner + admins only)
     if (studentProfileRepo?.findFirst) {
       const idCardOwner = await studentProfileRepo.findFirst({
@@ -1315,6 +1405,7 @@ export class ChatService implements OnModuleInit {
         throw new ForbiddenException('Student identity documents are strictly private.');
       }
 
+      // Step 2: Check student resumes — allow owner or public profiles with downloads enabled.
       const resumeOwner = await studentProfileRepo.findFirst({
         where: {
           OR: [
@@ -1336,6 +1427,7 @@ export class ChatService implements OnModuleInit {
       }
     }
 
+    // Step 3: Allow student profile avatars/banners unless a block exists between viewer and owner.
     // Allow authenticated campus users to view profile photos (DP) and cover banners
     if (studentProfileRepo?.findFirst) {
       const profileMediaOwner = await studentProfileRepo.findFirst({
@@ -1358,6 +1450,7 @@ export class ChatService implements OnModuleInit {
       }
     }
 
+    // Step 4: Allow peers within the same university to open shared academic & Lost & Found attachments.
     // Allow university workspace peers to open shared Notices, Exams, Practicals, Assignments, Notes, Events, and Lost & Found media
     const universityIdPromise = userRepo?.findUnique
       ? userRepo.findUnique({ where: { id: userId }, select: { universityId: true } })
@@ -1430,6 +1523,7 @@ export class ChatService implements OnModuleInit {
       }
     }
 
+    // Step 5: Allow non-blocked peers to view user avatar DPs and active (unexpired, non-ONLY_ME) status media.
     // Allow authenticated campus users to view profile photos (DP) and active status media
     if (userRepo?.findFirst) {
       const dpOwner = await userRepo.findFirst({
@@ -1473,6 +1567,7 @@ export class ChatService implements OnModuleInit {
       }
     }
 
+    // Step 6: Check if the file belongs to a chat message and verify channel membership/access.
     if (chatMessageRepo?.findFirst) {
       const linkedMessage = await chatMessageRepo.findFirst({
         where: {
@@ -1492,6 +1587,7 @@ export class ChatService implements OnModuleInit {
       }
     }
 
+    // Step 7: Check DB-stored upload metadata (allowing same-university `lostfound-` / `academic-` files) and reject other users' pending uploads.
     const storedMetaRepo = (this.prisma as any).storedChatFile;
     if (storedMetaRepo?.findUnique) {
       const storedMeta = await storedMetaRepo.findUnique({
@@ -1521,6 +1617,7 @@ export class ChatService implements OnModuleInit {
     }
   }
 
+  /** Fetches the user's current `avatarUrl` for WebSocket presence sync, or `null` if unset. */
   async getUserAvatarUrl(userId: string): Promise<string | null> {
     const userRepo = (this.prisma as any).user;
     if (!userRepo?.findUnique || !userId) return null;
@@ -1531,6 +1628,7 @@ export class ChatService implements OnModuleInit {
     return u?.avatarUrl ?? null;
   }
 
+  /** Normalizes arbitrary presence input strings into one of `CIRCLE_PRESENCE_STATUSES`, defaulting to `'ONLINE'`. */
   normalizePresenceStatus(rawStatus?: string | null): CirclePresenceStatus {
     const normalized = rawStatus?.trim().toUpperCase();
     if (
@@ -1548,6 +1646,7 @@ export class ChatService implements OnModuleInit {
     return 'ONLINE';
   }
 
+  /** Reads a user's persisted presence record, returning a default `ONLINE` snapshot when none exists yet. */
   async getPresence(userId: string): Promise<{
     userId: string;
     status: CirclePresenceStatus;
@@ -1593,6 +1692,10 @@ export class ChatService implements OnModuleInit {
     };
   }
 
+  /**
+   * Upserts a user's presence status, custom status text/emoji, and active socket count.
+   * Preserves unspecified optional fields (`undefined`) while clearing explicitly blanked strings (`""` / `null`).
+   */
   async updatePresence(
     userId: string,
     status?: string,
@@ -1608,6 +1711,7 @@ export class ChatService implements OnModuleInit {
     activeSocketCount: number;
     lastSeenAt: Date;
   }> {
+    // Distinguish `undefined` (leave existing field alone) from empty/null (clear custom status) and enforce max lengths.
     const normalizedStatus = status ? this.normalizePresenceStatus(status) : undefined;
     const trimmedCustom =
       customText === undefined
@@ -1668,6 +1772,7 @@ export class ChatService implements OnModuleInit {
     };
   }
 
+  /** Marks a user's socket count as 0 upon disconnect, retaining `INVISIBLE` when `preserveInvisible` is true. */
   async touchOfflinePresence(userId: string, preserveInvisible = false): Promise<void> {
     const repo = (this.prisma as any).userPresence;
     if (!repo?.upsert) return;

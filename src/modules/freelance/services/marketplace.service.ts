@@ -1,3 +1,9 @@
+/**
+ * @file marketplace.service.ts
+ * @description Handles freelance job discovery, category seeding, job CRUD, bookmarks, and proposal submission/review workflows.
+ * @architecture Service in the Freelance module (`campus-api/src/modules/freelance`); coordinates `PrismaService` for persistence and `MatchingService` for explainable candidate/job ranking.
+ */
+
 import {
   BadRequestException,
   ConflictException,
@@ -24,12 +30,18 @@ import {
   UpdateProposalStatusDto,
 } from '../dto/marketplace.dto.js';
 
+/**
+ * Authenticated (or anonymous) viewer attributes used to enforce CAMPUS visibility boundaries and compute match scores.
+ */
 export interface MarketplaceViewerContext {
   sub?: string;
   universityId?: string | null;
   role?: string;
 }
 
+/**
+ * Canonical marketplace categories and starter skills automatically seeded when missing from the database.
+ */
 const DEFAULT_CATEGORIES: Array<{
   name: string;
   slug: string;
@@ -110,6 +122,9 @@ const DEFAULT_CATEGORIES: Array<{
   },
 ];
 
+/**
+ * Manages job marketplace listings, category taxonomy seeding, saved jobs, and job-proposal workflows.
+ */
 @Injectable()
 export class MarketplaceService {
   constructor(
@@ -117,6 +132,9 @@ export class MarketplaceService {
     private readonly matchingService: MatchingService,
   ) {}
 
+  /**
+   * Returns true if the actor created the job or holds an active agency OWNER/MANAGER role on its organization.
+   */
   private canManageJob(
     job: { clientId: string; organizationId: string | null },
     actorId: string,
@@ -125,6 +143,9 @@ export class MarketplaceService {
     return job.clientId === actorId || isOrgManager;
   }
 
+  /**
+   * Verifies whether the user is an ACTIVE OWNER or MANAGER of the specified organization.
+   */
   private async isOrgManagerOrOwner(orgId: string | null, userId: string): Promise<boolean> {
     if (!orgId) return false;
     const member = await this.prisma.organizationMember.findUnique({
@@ -147,6 +168,7 @@ export class MarketplaceService {
       orderBy: { name: 'asc' },
     });
 
+    // Step 1: Identify any canonical default categories not yet present and upsert them idempotently with their starter skills.
     const existingSlugs = new Set(existing.map((c) => c.slug));
     const missing = DEFAULT_CATEGORIES.filter((c) => !existingSlugs.has(c.slug));
 
@@ -185,6 +207,7 @@ export class MarketplaceService {
     clientUniversityId: string | null | undefined,
     dto: CreateJobDto,
   ) {
+    // Step 1: Enforce verified campus membership for CAMPUS-only jobs and validate budget bounds.
     const scope = dto.visibilityScope ?? VisibilityScope.GLOBAL;
     if (scope === VisibilityScope.CAMPUS && !clientUniversityId) {
       throw new ForbiddenException(
@@ -198,6 +221,7 @@ export class MarketplaceService {
       throw new BadRequestException('Minimum budget cannot exceed maximum budget.');
     }
 
+    // Step 2: Confirm agency posting permission and deduplicate required skill tags before persistence.
     if (dto.organizationId) {
       const canPostForOrg = await this.isOrgManagerOrOwner(dto.organizationId, clientId);
       if (!canPostForOrg) {
@@ -213,6 +237,7 @@ export class MarketplaceService {
       data: {
         clientId,
         organizationId: dto.organizationId ?? null,
+        // Why: Only bind universityId when scope is CAMPUS so GLOBAL projects remain tenant-neutral.
         universityId: scope === VisibilityScope.CAMPUS ? clientUniversityId! : null,
         categoryId: dto.categoryId ?? null,
         visibilityScope: scope,
@@ -265,6 +290,7 @@ export class MarketplaceService {
       throw new NotFoundException('Job not found');
     }
 
+    // Step 1: Authorize the client owner or org manager and validate merged min/max budget consistency.
     const isOrgManager = await this.isOrgManagerOrOwner(existing.organizationId, actorId);
     if (!this.canManageJob(existing, actorId, isOrgManager)) {
       throw new ForbiddenException('You do not have permission to edit this job posting.');
@@ -315,6 +341,7 @@ export class MarketplaceService {
     const search = query.search?.trim();
     const viewerUniId = viewer?.universityId || null;
 
+    // Step 1: Build tenant visibility filter—CAMPUS listings require a verified viewer universityId.
     let scopeFilter: Prisma.JobWhereInput;
     if (query.mine && viewer?.sub) {
       scopeFilter = { clientId: viewer.sub };
@@ -337,6 +364,7 @@ export class MarketplaceService {
       };
     }
 
+    // Step 2: Combine visibility filter with search, category, skill, and budget range filters (excluding moderated jobs).
     const where: Prisma.JobWhereInput = {
       isModerated: false,
       ...(query.mine && viewer?.sub
@@ -373,6 +401,7 @@ export class MarketplaceService {
     const orderBy: Prisma.JobOrderByWithRelationInput =
       query.sortBy === 'budget_desc' ? { budgetMaxMinor: 'desc' } : { createdAt: 'desc' };
 
+    // Step 3: Fetch paginated jobs, total count, and the caller's freelancer profile (for match scoring) in parallel.
     const [rows, total, viewerProfile] = await Promise.all([
       this.prisma.job.findMany({
         where,
@@ -416,6 +445,7 @@ export class MarketplaceService {
         : Promise.resolve(null),
     ]);
 
+    // Step 4: Attach explainable match scores when the viewer has a freelancer profile and apply optional match-score sorting.
     const enriched = rows.map((job) => {
       const match = viewerProfile
         ? this.matchingService.calculateJobMatch(
@@ -478,6 +508,7 @@ export class MarketplaceService {
       throw new NotFoundException('Job not found');
     }
 
+    // Why: Restrict CAMPUS-scoped jobs to members of the same university, unless the viewer is the owner or an admin.
     const isOwner = viewer?.sub && job.clientId === viewer.sub;
     const isAdmin =
       viewer?.role === 'ADMIN' ||
@@ -493,6 +524,9 @@ export class MarketplaceService {
     return toJsonSafe(job);
   }
 
+  /**
+   * Bookmarks a job for the signed-in user after verifying they have access to view it.
+   */
   async saveJob(jobId: string, userId: string, viewer?: MarketplaceViewerContext) {
     await this.getJobDetail(jobId, viewer);
     const saved = await this.prisma.savedJob.upsert({
@@ -503,6 +537,9 @@ export class MarketplaceService {
     return toJsonSafe(saved);
   }
 
+  /**
+   * Removes a job bookmark for the signed-in user.
+   */
   async unsaveJob(jobId: string, userId: string) {
     await this.prisma.savedJob.deleteMany({
       where: { jobId, userId },
@@ -510,6 +547,9 @@ export class MarketplaceService {
     return { removed: true, jobId };
   }
 
+  /**
+   * Returns the caller's bookmarked jobs ordered from most recently saved.
+   */
   async listSavedJobs(userId: string) {
     const saved = await this.prisma.savedJob.findMany({
       where: { userId },
@@ -548,6 +588,7 @@ export class MarketplaceService {
       },
     });
 
+    // Step 1: Enforce job existence, non-self-bidding, OPEN status, campus isolation, and optional agency membership.
     if (!job) {
       throw new NotFoundException('Job not found');
     }
@@ -567,6 +608,7 @@ export class MarketplaceService {
       throw new ForbiddenException('Access denied: campus-restricted project.');
     }
 
+    // Why: When bidding on behalf of an agency, verify the freelancer is an ACTIVE member of that organization.
     if (dto.organizationId) {
       const membership = await this.prisma.organizationMember.findUnique({
         where: {
@@ -579,6 +621,7 @@ export class MarketplaceService {
       }
     }
 
+    // Step 2: Prevent duplicate active proposals while allowing re-submission after withdrawal, decline, or expiry.
     const existing = await this.prisma.proposal.findFirst({
       where: {
         jobId,
@@ -593,6 +636,7 @@ export class MarketplaceService {
       throw new ConflictException('You already have an active proposal for this job.');
     }
 
+    // Step 3: Convert minor-unit BigInt bid and atomically persist the proposal (incrementing proposalCount only when submitted).
     const bidAmountMinor = toMinorBigInt(dto.bidAmountMinor, 'bidAmountMinor');
     const bidAmountInr = Number(bidAmountMinor / 100n);
     const nextStatus = dto.saveAsDraft ? ProposalStatus.DRAFT : ProposalStatus.SUBMITTED;
@@ -631,6 +675,9 @@ export class MarketplaceService {
     return toJsonSafe(proposal);
   }
 
+  /**
+   * Lists job proposals authored by the freelancer, optionally filtered by proposal status.
+   */
   async listMyProposals(freelancerId: string, status?: ProposalStatus) {
     const proposals = await this.prisma.proposal.findMany({
       where: {
@@ -661,6 +708,9 @@ export class MarketplaceService {
     return toJsonSafe(proposals);
   }
 
+  /**
+   * Lists non-draft proposals submitted to a job for the hiring client, ranked by match score.
+   */
   async listJobProposals(jobId: string, callerId: string) {
     const job = await this.prisma.job.findUnique({
       where: { id: jobId },
@@ -682,6 +732,7 @@ export class MarketplaceService {
       throw new NotFoundException('Job not found');
     }
 
+    // Step 1: Verify the caller owns the job or manages its parent organization.
     const isOrgManager = await this.isOrgManagerOrOwner(job.organizationId, callerId);
     if (!this.canManageJob(job, callerId, isOrgManager)) {
       throw new ForbiddenException('Only the hiring client can review proposals for this job.');
@@ -716,6 +767,7 @@ export class MarketplaceService {
       },
     });
 
+    // Step 2: Score each applicant against the job using MatchingService and sort highest match first.
     const ranked = proposals.map((p) => {
       const profile = p.freelancer.freelancerProfile;
       const match = profile
@@ -751,6 +803,7 @@ export class MarketplaceService {
       throw new NotFoundException('Proposal not found');
     }
 
+    // Step 1: Enforce role-specific state transitions (author withdraws/submits draft; client views, shortlists, or declines).
     if (dto.status === ProposalStatus.WITHDRAWN) {
       if (proposal.freelancerId !== actorId) {
         throw new ForbiddenException('Only the proposal author can withdraw it.');
@@ -781,6 +834,7 @@ export class MarketplaceService {
         throw new BadRequestException('Proposals can only be submitted to OPEN jobs.');
       }
 
+      // Why: Promoting a DRAFT to SUBMITTED must also increment the parent job's proposalCount atomically.
       const submitted = await this.prisma.$transaction(async (tx) => {
         const updatedProposal = await tx.proposal.update({
           where: { id: proposalId },

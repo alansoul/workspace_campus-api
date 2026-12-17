@@ -1,3 +1,10 @@
+/**
+ * @file ai.service.ts
+ * @description Core AI orchestration service for Northstar Campus: capability audits, BYO API key
+ * verification, multi-provider chat routing, live web search grounding, and deterministic local fallback.
+ * @architecture Provided and exported by `AiModule`; invoked by `AiController` (`/ai/*`).
+ * Delegates model discovery, cooldown caching, IST clock sync, and HTTP provider calls to `ai-time-gateway.util.ts`.
+ */
 import {
   Injectable,
   InternalServerErrorException,
@@ -18,11 +25,20 @@ import {
   shouldUseWebSearch,
 } from '../utils/ai-time-gateway.util.js';
 
+/**
+ * Orchestrates Atlas AI chat requests, API key validation, and non-secret capability checks.
+ */
 @Injectable()
 export class AiService {
+  /** NestJS logger scoped to AiService warnings and provider fallback diagnostics. */
   private readonly logger = new Logger(AiService.name);
 
+  /**
+   * Audits which AI providers, storage backends, and campus integrations are configured on the server.
+   * Returns only boolean flags and live model IDs—never exposes raw API keys or secrets.
+   */
   async getCapabilities() {
+    // Step 1: Check environment flags for storage, OAuth, outbound mail, and LiveKit configuration.
     const r2Configured = Boolean(
       (process.env.R2_ENDPOINT || process.env.S3_ENDPOINT) &&
         (process.env.R2_BUCKET || process.env.S3_BUCKET) &&
@@ -49,6 +65,7 @@ export class AiService {
         process.env.LIVEKIT_API_SECRET,
     );
 
+    // Step 2: Query live model catalogs concurrently; Promise.allSettled prevents one timeout from breaking the audit.
     const geminiServerKey = process.env.GEMINI_API_KEY?.trim() || '';
     const groqServerKey = process.env.GROQ_API_KEY?.trim() || '';
     const hfServerKey = process.env.HUGGINGFACE_API_KEY?.trim() || '';
@@ -58,6 +75,7 @@ export class AiService {
       hfServerKey ? fetchAvailableHuggingFaceModels(hfServerKey) : Promise.resolve([]),
     ]);
 
+    // Step 3: Assemble a non-secret status summary for the client UI.
     return {
       aiProviders: {
         gemini: Boolean(geminiServerKey),
@@ -100,11 +118,16 @@ export class AiService {
     };
   }
 
+  /**
+   * Verifies a user-supplied API key against its matching provider (`gsk_` = Groq, `hf_` = HuggingFace,
+   * `sk-` = OpenAI, otherwise Google Gemini) using a lightweight live request with a 7s timeout.
+   */
   async validateApiKey(keyToTest: string): Promise<{
     valid: boolean;
     status: number;
     message: string;
   }> {
+    // Step 1: Trim whitespace and reject empty input before making any outbound HTTP requests.
     const cleanKey = (keyToTest || '').trim();
     if (!cleanKey) {
       return { valid: false, status: 400, message: 'API key is required.' };
@@ -197,6 +220,7 @@ export class AiService {
         lastStatus = response.status;
         lastMessage = data?.error?.message || lastMessage;
         // 429 on one free model still indicates the key syntax is valid; continue probing lighter tier
+        // Why: 400/401/403 indicate an invalid or unauthorized key across all models, so stop probing early.
         if (response.status === 400 || response.status === 401 || response.status === 403) {
           break;
         }
@@ -208,6 +232,7 @@ export class AiService {
         message: lastMessage,
       };
     } catch (error) {
+      // Why: Convert network errors or AbortSignal timeouts into a structured validation result.
       return {
         valid: false,
         status: 500,
@@ -216,23 +241,31 @@ export class AiService {
     }
   }
 
+  /**
+   * Builds a deterministic fallback answer (greetings, synced IST date/time, or summarized screen context)
+   * when upstream AI providers are busy or rate-limited.
+   */
   private buildSmartLocalFallback(
     messages: ChatMessageItemDto[],
     pageContext?: string,
     dateMeta?: { istFormatted: string; weekday: string; isoDate: string },
   ): string {
+    // Extract the latest user prompt to match lightweight local fallback rules.
     const lastUserMsg =
       [...messages].reverse().find((m) => m.role === 'user')?.content?.trim() || '';
     const q = lastUserMsg.toLowerCase();
 
+    // Branch 1: Reply warmly to greetings with the synced IST date.
     if (/^(hi+|hello+|hey+|hii+|yo+|sup|good (morning|afternoon|evening))\b/i.test(q)) {
       return `Hi! Today is **${dateMeta?.istFormatted || new Date().toDateString()}**.\n\nHow can I help with your classes, subjects, exams, or notices?`;
     }
 
+    // Branch 2: Answer pure date/day/time queries directly without needing an LLM call.
     if (/\b(date|day|today|time)\b/i.test(q) && !/\b(exam|class|schedule|assignment)\b/i.test(q)) {
       return `Today is **${dateMeta?.istFormatted || new Date().toDateString()}** (${dateMeta?.isoDate || ''}).`;
     }
 
+    // Branch 3: Summarize up to 12 lines of the user's live screen context when available.
     if (pageContext && pageContext.trim().length > 0) {
       const compactLines = pageContext
         .split('\n')
@@ -248,9 +281,14 @@ export class AiService {
       ].join('\n');
     }
 
+    // Branch 4: Default guidance when quota is exhausted and no screen context was supplied.
     return `I'm ready to help, and live AI quota is currently busy — please ask a specific question about today's classes, exams, assignments, or notices, or add a personal Gemini/Groq key in Settings.`;
   }
 
+  /**
+   * Generates an Atlas AI chat reply across BYO and server-side providers with live IST date context,
+   * optional screen/campus context, lazy web search grounding, and cross-provider fallbacks.
+   */
   async chat(
     messages: ChatMessageItemDto[],
     requestedModel = 'gemini-2.5-flash',
@@ -260,6 +298,7 @@ export class AiService {
     pageContext?: string,
     campusFacts?: string,
   ): Promise<string> {
+    // Step 1: Partition an optional user ("BYO") key by prefix so it overrides only the matching provider.
     const cleanCustomKey = (customApiKey || '').trim();
     const geminiKey =
       (cleanCustomKey && !cleanCustomKey.startsWith('gsk_') && !cleanCustomKey.startsWith('hf_') && !cleanCustomKey.startsWith('sk-')
@@ -269,6 +308,7 @@ export class AiService {
     const groqKey = (cleanCustomKey.startsWith('gsk_') ? cleanCustomKey : process.env.GROQ_API_KEY || '').trim();
     const hfKey = (cleanCustomKey.startsWith('hf_') ? cleanCustomKey : process.env.HUGGINGFACE_API_KEY || '').trim();
 
+    // Step 2: Sync current IST date/time and construct the grounded system prompt.
     const dateMeta = await getLiveCurrentDateContext();
 
     const systemInstruction = `You are Atlas AI — a crisp, accurate university assistant for Northstar Campus.
@@ -283,6 +323,7 @@ Response Style Rules:
       pageContext ? `\n\n--- LIVE SCREEN CONTEXT ---\n${pageContext.slice(0, 6000)}` : ''
     }${campusFacts ? `\n\n--- CAMPUS DATABASE ---\n${campusFacts.slice(0, 3000)}` : ''}`;
 
+    // Step 3: Keep the latest 14 turns, normalize 'model' -> 'assistant', and decide if web search helps.
     const chatTurns = messages.slice(-14).map((m) => ({
       role: (m.role === 'model' || m.role === 'assistant' ? 'assistant' : 'user') as
         | 'user'
@@ -293,6 +334,7 @@ Response Style Rules:
       [...chatTurns].reverse().find((m) => m.role === 'user')?.content || '';
     const enableWebSearch = shouldUseWebSearch(lastUserQuery);
 
+    // Why: Cache web search snippets lazily on first call so fallback providers reuse the same lookup.
     let cachedSearchContext: string | null = null;
     const getWebSystemInstruction = async () => {
       if (!enableWebSearch) return systemInstruction;
@@ -336,6 +378,7 @@ Response Style Rules:
       }
     }
 
+    // Direct BYO OpenAI key path when caller supplies an `sk-` token
     if (cleanCustomKey.startsWith('sk-')) {
       try {
         const res = await fetch('https://api.openai.com/v1/chat/completions', {
@@ -368,6 +411,7 @@ Response Style Rules:
 
     // 1.5. Prefer Hugging Face Router automatically when HUGGINGFACE_API_KEY is configured
     // (unless caller provided a BYO Gemini key that isn't cooling down)
+    // Why: Custom keys without gsk_/hf_/sk- prefixes are treated as BYO Gemini keys.
     const hasByoGemini = Boolean(
       cleanCustomKey &&
         !cleanCustomKey.startsWith('gsk_') &&
@@ -401,6 +445,7 @@ Response Style Rules:
 
     // 2. Gemini candidate cascade (prioritizes cached responsive model, then dynamically discovers live models on failure)
     if (geminiKey) {
+      // Step 4: Build Gemini's candidate order and convert turns to Gemini's `{ role: 'model' | 'user', parts }` schema.
       const candidateModels = getCachedOrDefaultGeminiModels(geminiKey, requestedModel);
       const triedModels = new Set<string>();
       const formattedContents = chatTurns.map((msg) => ({
@@ -413,6 +458,7 @@ Response Style Rules:
         maxOutputTokens: 2048,
       };
 
+      // Why: Only Gemini 2.5 models accept `thinkingConfig`; scale token budget by requested thinkingLevel.
       const thinkingBudget =
         thinkingLevel === 'high' ? 2048 : thinkingLevel === 'medium' ? 1024 : 0;
 
@@ -427,6 +473,7 @@ Response Style Rules:
             ? { ...generationConfig, thinkingConfig: { thinkingBudget } }
             : generationConfig,
         };
+        // Try Google Search grounding first when warranted, falling back to plain generation if unsupported.
         const payloads = enableWebSearch
           ? [{ ...basePayload, tools: [{ google_search: {} }] }, basePayload]
           : [basePayload];
@@ -451,9 +498,11 @@ Response Style Rules:
               this.logger.warn(
                 `Gemini [${modelName}/${endpointModel}] returned ${response.status}: ${errMsg}`,
               );
+              // Why: If a model rejects the `google_search` tool with HTTP 400, retry the same model without tools.
               if ('tools' in payloadBody && response.status === 400) {
                 continue;
               }
+              // Record cooldown for this model, and after the first failure dynamically append live models from the key.
               markGeminiModelResult(geminiKey, endpointModel, false, response.status);
               if (triedModels.size === 1) {
                 const liveExtras = await fetchAvailableGeminiModels(geminiKey).catch(() => []);
@@ -469,6 +518,7 @@ Response Style Rules:
               .join('');
             if (replyText) {
               markGeminiModelResult(geminiKey, endpointModel, true, response.status);
+              // Append up to 3 grounded web citations when Google Search returned sources not already linked in text.
               const chunks =
                 data.candidates?.[0]?.groundingMetadata?.groundingChunks;
               const webLinks = Array.isArray(chunks)
@@ -527,6 +577,7 @@ Response Style Rules:
     }
 
     // 5. Never throw HTTP 429/500 back to the UI if local live fallback can answer cleanly
+    // Why: Only throw 500 if zero API keys exist at all; exhausted keys fall through to local fallback.
     if (!geminiKey && !groqKey && !hfKey) {
       throw new InternalServerErrorException(
         'No AI API key configured on server. Please add a Gemini or Groq key.',

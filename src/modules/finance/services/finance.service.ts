@@ -1,3 +1,8 @@
+/**
+ * @file finance.service.ts
+ * @description Core escrow, payment order creation, webhook capture, milestone settlement, withdrawal, and financial overview logic.
+ * @architecture Invoked by `FinanceController` and `WebhooksController`; orchestrates `RazorpayProvider`/`CashfreeProvider` alongside PostgreSQL via `PrismaService` and `LedgerService`.
+ */
 import {
   BadRequestException,
   ConflictException,
@@ -35,6 +40,9 @@ import {
   RequestWithdrawalDto,
 } from '../dto/finance.dto.js';
 
+/**
+ * Manages client escrow funding, webhook verification/capture, milestone releases, payout accounts, and withdrawals.
+ */
 @Injectable()
 export class FinanceService {
   private readonly logger = new Logger(FinanceService.name);
@@ -46,6 +54,9 @@ export class FinanceService {
     private readonly cashfreeProvider: CashfreeProvider,
   ) {}
 
+  /**
+   * Resolves the concrete payment gateway adapter (`RazorpayProvider` or `CashfreeProvider`) for a provider enum value.
+   */
   private getProviderAdapter(provider: PaymentProviderType): PaymentProvider {
     if (provider === PaymentProviderType.RAZORPAY_ROUTE) {
       return this.razorpayProvider;
@@ -53,6 +64,9 @@ export class FinanceService {
     return this.cashfreeProvider;
   }
 
+  /**
+   * Checks whether `userId` is an active `OWNER` or `MANAGER` of the client's hiring organization.
+   */
   private async isOrgManager(orgId: string | null, userId: string): Promise<boolean> {
     if (!orgId) return false;
     const member = await this.prisma.organizationMember.findUnique({
@@ -66,6 +80,9 @@ export class FinanceService {
     );
   }
 
+  /**
+   * Summarizes sandbox vs. live mode and credential/webhook configuration status for supported payment gateways.
+   */
   getGatewayStatus() {
     const sandboxFlag = isSandboxEnabled();
     const razorpayKeysPresent =
@@ -93,6 +110,9 @@ export class FinanceService {
     };
   }
 
+  /**
+   * Creates a standalone payment gateway checkout order (defaulting to Razorpay) without creating a milestone Payment row.
+   */
   async createDirectGatewayOrder(input: {
     amountMinor: bigint;
     currency: string;
@@ -123,6 +143,7 @@ export class FinanceService {
     clientId: string,
     dto: CreateFundingOrderDto,
   ) {
+    // Step 1: Load the milestone + contract and verify the caller is the hiring client or an active org manager.
     const milestone = await this.prisma.milestone.findUnique({
       where: { id: milestoneId },
       include: { contract: true },
@@ -140,6 +161,7 @@ export class FinanceService {
       throw new ForbiddenException('Only the hiring client can fund this milestone.');
     }
 
+    // Step 2: Verify contract and milestone states permit funding into escrow.
     if (milestone.contract.status && milestone.contract.status !== ContractStatus.ACTIVE) {
       throw new BadRequestException(
         `Contract is ${milestone.contract.status}; milestone funding requires an ACTIVE contract.`,
@@ -155,6 +177,7 @@ export class FinanceService {
       );
     }
 
+    // Step 3: Deduplicate retries via client idempotencyKey, or reuse a matching open pending order.
     const idempotencyKey =
       dto.idempotencyKey?.trim() ||
       `fund:${milestoneId}:${dto.provider}:${crypto.randomUUID()}`;
@@ -190,6 +213,7 @@ export class FinanceService {
       }
     }
 
+    // Step 4: Create a gateway order using the authoritative DB milestone.amountMinor (never a client-supplied price).
     const adapter = this.getProviderAdapter(dto.provider);
     const order = await adapter.createFundingOrder({
       amountMinor: milestone.amountMinor,
@@ -202,6 +226,7 @@ export class FinanceService {
       },
     });
 
+    // Step 5: Supersede prior pending intents, insert the new PENDING payment, and mark Milestone FUNDING_PENDING atomically.
     const payment = await this.prisma.$transaction(async (tx) => {
       if (tx.payment.updateMany) {
         await tx.payment.updateMany({
@@ -252,6 +277,7 @@ export class FinanceService {
     headerEventId?: string,
     timestamp?: string,
   ) {
+    // Step 1: Verify the gateway's HMAC signature against the raw payload bytes before parsing JSON.
     const adapter = this.getProviderAdapter(provider);
     const verified = adapter.verifyWebhookSignature(rawBody, signature, timestamp);
 
@@ -259,6 +285,7 @@ export class FinanceService {
       throw new UnauthorizedException('Invalid payment provider webhook signature');
     }
 
+    // Step 2: Parse the authenticated JSON body and hand off to the idempotent webhook processor.
     const rawString = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : rawBody;
     let payload: Record<string, unknown>;
     try {
@@ -279,6 +306,7 @@ export class FinanceService {
     payload: Record<string, unknown>,
     headerEventId?: string,
   ) {
+    // Step 1: Normalize the provider payload, hash raw bytes for auditing, and short-circuit already-handled event IDs.
     const adapter = this.getProviderAdapter(provider);
     const parsed = adapter.parseWebhookEvent(payload, headerEventId);
     const payloadHash = crypto.createHash('sha256').update(rawBody).digest('hex');
@@ -304,6 +332,7 @@ export class FinanceService {
 
     try {
       return await this.prisma.$transaction(async (tx) => {
+        // Step 2: Ignore non-capture events (e.g., failed/unrelated callbacks) while still logging them for auditability.
         if (parsed.eventType !== 'PAYMENT_CAPTURED' || !parsed.providerOrderId) {
           await tx.providerWebhookEvent.create({
             data: {
@@ -323,6 +352,7 @@ export class FinanceService {
           };
         }
 
+        // Step 3: Look up the matching milestone Payment (or fall back to a ChatPaymentRequest if no milestone payment matches).
         const payment = await tx.payment.findUnique({
           where: { providerOrderId: parsed.providerOrderId },
           include: {
@@ -396,6 +426,7 @@ export class FinanceService {
           };
         }
 
+        // Step 4: Enforce exact amount parity and verify both payment and milestone are eligible for capture.
         if (parsed.amountMinor !== undefined && parsed.amountMinor !== payment.amountMinor) {
           throw new BadRequestException('Captured webhook amount does not match expected milestone amount.');
         }
@@ -429,6 +460,7 @@ export class FinanceService {
           };
         }
 
+        // Step 5: Atomically record webhook + attempt, mark Payment CAPTURED and Milestone FUNDED, and credit escrow liability.
         await tx.providerWebhookEvent.create({
           data: {
             provider,
@@ -493,6 +525,7 @@ export class FinanceService {
         };
       });
     } catch (err) {
+      // Why: Handle concurrent webhook race where another worker inserted the same unique externalEventId first.
       if (
         err instanceof Prisma.PrismaClientKnownRequestError &&
         err.code === 'P2002'
@@ -511,6 +544,7 @@ export class FinanceService {
    * triggers provider transfer, creates an invoice, and completes contract when all milestones settle.
    */
   async releaseMilestoneEscrow(milestoneId: string, clientId: string) {
+    // Step 1: Load milestone with contract + latest CAPTURED payment and verify client authorization and state.
     const milestone = await this.prisma.milestone.findUnique({
       where: { id: milestoneId },
       include: {
@@ -552,6 +586,7 @@ export class FinanceService {
       throw new BadRequestException('No captured escrow payment exists for this milestone.');
     }
 
+    // Step 2: Compute exact platform commission (basis points) and net freelancer payout using BigInt integer math.
     const amountMinor = milestone.amountMinor;
     const platformFeeMinor =
       (amountMinor * BigInt(milestone.contract.commissionBps)) / 10000n;
@@ -569,6 +604,7 @@ export class FinanceService {
       throw new ConflictException('Milestone escrow release is already in progress or completed.');
     }
 
+    // Step 3: Look up the freelancer's linked gateway account and execute the transfer; roll back lock on gateway error.
     const adapter = this.getProviderAdapter(payment.provider);
     const linkedAccount = await Promise.resolve(
       this.prisma.providerAccount?.findMany?.({
@@ -591,6 +627,7 @@ export class FinanceService {
         currency: milestone.currency,
       });
     } catch (err) {
+      // Why: Release the SETTLEMENT_PENDING lock back to APPROVED so the client can safely retry later.
       await this.prisma.milestone
         .updateMany({
           where: {
@@ -603,6 +640,7 @@ export class FinanceService {
       throw err;
     }
 
+    // Step 4: Atomically finalize SETTLED state, record Transfer, post double-entry ledger legs, issue Invoice, and check contract completion.
     const releaseSummary = await this.prisma.$transaction(async (tx) => {
       const finalized = await tx.milestone.updateMany({
         where: {
@@ -728,6 +766,7 @@ export class FinanceService {
       throw new ConflictException('Provider beneficiary account is already registered.');
     }
 
+    // Why: Auto-verify only in non-production or explicit sandbox mode; real production accounts require admin KYC review.
     const sandboxAutoVerify =
       (process.env.NODE_ENV !== 'production' ||
         process.env.FINANCE_SANDBOX_MODE === 'true') &&
@@ -757,6 +796,7 @@ export class FinanceService {
       throw new BadRequestException('Withdrawal amount must be positive.');
     }
 
+    // Verify ownership and KYC approval before attempting any ledger reservation.
     const providerAccount = await this.prisma.providerAccount.findUnique({
       where: { id: dto.providerAccountId },
     });
@@ -828,6 +868,7 @@ export class FinanceService {
         );
         break;
       } catch (err) {
+        // Why: Retry up to 3 times on PostgreSQL serialization conflicts (P2034) when concurrent withdrawals race.
         const isSerializationConflict =
           err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2034';
         if (isSerializationConflict && attempt < 2) {
@@ -837,6 +878,7 @@ export class FinanceService {
       }
     }
 
+    // Step 2: Initiate external payout with the gateway; if it fails, write a compensating ledger reversal.
     const adapter = this.getProviderAdapter(providerAccount.provider);
     try {
       const gatewayResult = await adapter.initiatePayout({
@@ -855,6 +897,7 @@ export class FinanceService {
       });
       return toJsonSafe(finalized);
     } catch (err) {
+      // Why: Restore reserved funds back to USER_AVAILABLE so failed gateway calls never lock user earnings.
       await this.prisma.$transaction(async (tx) => {
         await tx.payout.update({
           where: { id: payoutId },
@@ -895,6 +938,7 @@ export class FinanceService {
    * Blocked in production when FINANCE_SANDBOX_MODE is unset/'false' or when live keys exist.
    */
   async simulateSandboxCaptureForClient(paymentId: string, clientId: string) {
+    // Step 1: Block sandbox capture simulation in production unless explicit sandbox mode is set without live keys.
     const isProd = process.env.NODE_ENV === 'production';
     const explicitProdSandbox = process.env.FINANCE_SANDBOX_MODE === 'true';
     const hasLiveGatewayKeys = Boolean(
@@ -908,6 +952,7 @@ export class FinanceService {
       );
     }
 
+    // Step 2: Verify the target Payment exists, is sandbox-flagged, and belongs to the authenticated client.
     const payment = await this.prisma.payment.findUnique({
       where: { id: paymentId },
     });
@@ -916,6 +961,7 @@ export class FinanceService {
       throw new NotFoundException('Sandbox payment intent not found.');
     }
 
+    // Step 3: Build a provider-specific capture payload and route it through the real webhook handler.
     const eventId = `evt_sandbox_${payment.id}`;
     if (payment.provider === PaymentProviderType.RAZORPAY_ROUTE) {
       const payload = {
@@ -977,6 +1023,7 @@ export class FinanceService {
    */
   async getFinancialOverview(userId: string, preferredCurrency = 'INR') {
     const degradedSections: string[] = [];
+    // Why: Isolate optional/non-critical sub-queries so transient query failures degrade only that section.
     const safeRun = async <T>(label: string, fallback: T, fn: () => Promise<T>): Promise<T> => {
       try {
         const res = await fn();
@@ -998,6 +1045,7 @@ export class FinanceService {
       withdrawnTotalMinor: 0n,
     });
 
+    // Step 1: Load INR/USD ledger balances, payment history, payouts, invoices, and payout accounts concurrently.
     const [inrBalances, usdBalances, payments, payouts, invoices, providerAccounts] =
       await Promise.all([
         safeRun('inrBalances', zeroBalance('INR'), () =>
@@ -1078,6 +1126,7 @@ export class FinanceService {
         ),
       ]);
 
+    // Step 2: Enrich invoices with computed net payout and aggregate gross, commission, net, and escrow totals.
     const balances = preferredCurrency === 'USD' ? usdBalances : inrBalances;
     const enrichedInvoices = invoices.map((inv: any) => {
       const total = BigInt(inv.totalMinor ?? 0);

@@ -1,4 +1,9 @@
 // campus-api/src/modules/university/controllers/university.controller.ts
+/**
+ * @file university.controller.ts
+ * @description HTTP API controller for Northstar Campus university workspaces: Google Gmail/Drive OAuth & sync, university claiming, campus notices, events, coursework, attendance, notes, Q&A, AI timetable/faculty parsing, tasks, complaints, lost & found, subjects, WhatsApp sync, assets, and student profiles.
+ * @architecture Exposed under `/university` and `/universities`; delegates persistence and sync to `UniversityService` and `AcademicSyncProfileService`, emits real-time timetable updates via `ChatGateway` (Socket.IO), and calls Hugging Face, Groq, and Gemini APIs for document parsing.
+ */
 import {
   BadRequestException,
   Body,
@@ -72,6 +77,7 @@ import {
 } from '../dto/university.dto.js';
 import type { Response } from 'express';
 
+/** HTTP-only session cookie settings applied when claiming a university workspace. */
 const COOKIE_OPTIONS = {
   httpOnly: true,
   secure: process.env.NODE_ENV === 'production',
@@ -81,6 +87,9 @@ const COOKIE_OPTIONS = {
 };
 
 // Helper to sanitize variables and strip accidental wrapping quotes from .env
+/**
+ * Resolves Google Gmail OAuth client credentials and redirect URI from environment variables.
+ */
 function getGoogleGmailCredentials() {
   const clean = (val?: string) => (val ? val.replace(/^"|"$/g, '').trim() : '');
 
@@ -108,6 +117,9 @@ function getGoogleGmailCredentials() {
   return { clientId, clientSecret, redirectUri };
 }
 
+/**
+ * Resolves Google Drive OAuth client credentials and redirect URI, falling back to Gmail/shared Google env vars when Drive-specific ones are unset.
+ */
 function getGoogleDriveCredentials() {
   const clean = (val?: string) => (val ? val.replace(/^"|"$/g, '').trim() : '');
   const clientId =
@@ -131,12 +143,20 @@ function getGoogleDriveCredentials() {
   return { clientId, clientSecret, redirectUri };
 }
 
+/**
+ * Encodes the user ID and optional post-OAuth destination (`returnTo`) into the OAuth `state` parameter.
+ * Keeps plain `userId` for the default `'academics'` target to stay compatible with legacy callbacks.
+ */
 function encodeGmailOAuthState(userId: string, returnTo?: string): string {
   const target = (returnTo || 'academics').trim().toLowerCase();
   if (target === 'academics' || !target) return userId;
   return Buffer.from(JSON.stringify({ u: userId, r: target }), 'utf8').toString('base64url');
 }
 
+/**
+ * Decodes the OAuth `state` parameter back into `{ userId, returnTo }`.
+ * Falls back to treating raw strings as a plain `userId` targeting `'academics'`.
+ */
 function decodeGmailOAuthState(rawState?: string): { userId: string; returnTo: string } {
   const state = (rawState || '').trim();
   if (!state) return { userId: '', returnTo: 'academics' };
@@ -154,8 +174,13 @@ function decodeGmailOAuthState(rawState?: string): { userId: string; returnTo: s
   return { userId: state, returnTo: 'academics' };
 }
 
+/**
+ * Primary multi-tenant controller for all university campus features.
+ * Mapped to both `/university` and `/universities` so older and newer clients share the same handlers.
+ */
 @Controller(['university', 'universities'])
 export class UniversityController {
+  /** Injects core university services along with optional Socket.IO and academic-sync profile services. */
   constructor(
     private readonly universityService: UniversityService,
     private readonly emailSyncService: CampusEmailSyncService,
@@ -165,6 +190,9 @@ export class UniversityController {
 
 
  // 1. Google Gmail Sync Status (Queried per-user from PostgreSQL + Domain Match Info)
+  /**
+   * Returns whether the authenticated student has a connected Google Gmail token and their university's expected email domains.
+   */
   @Get('auth/google-gmail/status')
   @UseGuards(JwtAuthGuard)
   async getGmailStatus(@CurrentUser() user: AuthenticatedUser) {
@@ -183,6 +211,9 @@ export class UniversityController {
   }
 
   // 1b. Google Drive Academic Sync OAuth Status & Flow
+  /**
+   * Returns whether the authenticated user has connected Google Drive and which institutional domains are expected.
+   */
   @Get('auth/google-drive/status')
   @UseGuards(JwtAuthGuard)
   async getDriveStatus(@CurrentUser() user: AuthenticatedUser) {
@@ -202,12 +233,16 @@ export class UniversityController {
     };
   }
 
+  /**
+   * Builds the Google OAuth consent URL for read-only Google Drive access with offline refresh tokens.
+   */
   @Get('auth/google-drive/connect-url')
   @UseGuards(JwtAuthGuard)
   getDriveConnectUrl(
     @CurrentUser() user: AuthenticatedUser,
     @Query('returnTo') returnTo?: string,
   ) {
+    // Step 1: Read OAuth client config and request read-only Drive + email scopes.
     const { clientId, redirectUri } = getGoogleDriveCredentials();
     const scopes = encodeURIComponent(
       [
@@ -215,6 +250,7 @@ export class UniversityController {
         'https://www.googleapis.com/auth/userinfo.email',
       ].join(' '),
     );
+    // Step 2: Pre-fill the student's campus email and pack userId + returnTo into OAuth state.
     const loginHintParam = user.email ? `&login_hint=${encodeURIComponent(user.email)}` : '';
     const encodedState = encodeURIComponent(encodeGmailOAuthState(user.sub, returnTo));
 
@@ -224,23 +260,32 @@ export class UniversityController {
     return { url };
   }
 
+  /**
+   * Revokes/removes the user's stored Google Drive OAuth credentials.
+   */
   @Delete('auth/google-drive')
   @UseGuards(JwtAuthGuard)
   async disconnectDrive(@CurrentUser() user: AuthenticatedUser) {
     return this.academicSyncProfile?.disconnectDrive(user.sub) || { disconnected: true };
   }
 
+  /**
+   * Handles Google Drive's OAuth redirect callback, exchanges the auth code for tokens,
+   * persists credentials, and redirects web users or renders a deep-link page for native apps.
+   */
   @Get('auth/google-drive/callback')
   async handleDriveCallback(
     @Query('code') code: string,
     @Query('state') rawState: string,
     @Res() res: Response,
   ) {
+    // Step 1: Resolve OAuth client credentials and decode who initiated the flow.
     const { clientId, clientSecret, redirectUri } = getGoogleDriveCredentials();
     const { userId: stateUserId, returnTo } = decodeGmailOAuthState(rawState);
     let oauthError = '';
 
     try {
+      // Step 2: Exchange the one-time authorization code for access and refresh tokens.
       if (code && clientId && clientSecret && this.academicSyncProfile) {
         const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
           method: 'POST',
@@ -260,6 +305,7 @@ export class UniversityController {
         };
 
         if (tokenData.access_token && stateUserId) {
+          // Step 3: Fetch the Google account email and store tokens for this student.
           let userEmail: string | undefined;
           const profileRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
             headers: { Authorization: `Bearer ${tokenData.access_token}` },
@@ -281,6 +327,7 @@ export class UniversityController {
       oauthError = err instanceof Error ? err.message : 'Google Drive connection failed.';
     }
 
+    // Step 4: Return a mobile/desktop deep-link landing page, or redirect back to the web app.
     if (returnTo === 'mobile' || returnTo === 'desktop') {
       const title = oauthError
         ? 'Institutional Domain Required'
@@ -313,6 +360,9 @@ export class UniversityController {
     return res.redirect(`${frontendUrl}/academics?drive_connected=true`);
   }
 
+  /**
+   * Triggers an on-demand Google Drive scan to sync academic materials for the student's branch and semester.
+   */
   @Post('drive-sync/run')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
@@ -333,6 +383,9 @@ export class UniversityController {
     );
   }
 
+  /**
+   * Streams a Google Drive file directly to the authenticated client with safe inline headers.
+   */
   @Get('drive/files/:fileId/download')
   @UseGuards(JwtAuthGuard)
   async downloadDriveFile(
@@ -348,6 +401,7 @@ export class UniversityController {
       clientId,
       clientSecret,
     });
+    // Why: Prevent MIME sniffing and strip quotes/newlines from filename to avoid header injection.
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Content-Type', file.mimeType);
@@ -359,6 +413,9 @@ export class UniversityController {
   }
 
   // 2. Generate Google OAuth URL (Dynamic user state, return target & hint)
+  /**
+   * Builds the Google OAuth consent URL for read-only Gmail academic email scanning.
+   */
   @Get('auth/google-gmail/connect-url')
   @UseGuards(JwtAuthGuard)
   getGmailConnectUrl(
@@ -384,6 +441,9 @@ export class UniversityController {
     return { url };
   }
 
+  /**
+   * Disconnects the user's linked Gmail account by clearing stored OAuth credentials.
+   */
   @Delete('auth/google-gmail')
   @UseGuards(JwtAuthGuard)
   disconnectGmail(@CurrentUser() user: AuthenticatedUser) {
@@ -391,17 +451,23 @@ export class UniversityController {
   }
 
   // 3. Google OAuth Redirect Callback: Native Token Exchange + Domain Check & Database Persistence
+  /**
+   * Handles Google Gmail's OAuth callback: exchanges the code for tokens, validates the institutional email domain,
+   * persists credentials, and returns either a native app deep-link page or a web redirect.
+   */
   @Get('auth/google-gmail/callback')
   async handleGmailCallback(
     @Query('code') code: string,
     @Query('state') rawState: string,
     @Res() res: Response,
   ) {
+    // Step 1: Load OAuth config and decode userId + returnTo from the state parameter.
     const { clientId, clientSecret, redirectUri } = getGoogleGmailCredentials();
     const { userId: stateUserId, returnTo } = decodeGmailOAuthState(rawState);
     let oauthError = '';
 
     try {
+      // Step 2: Exchange the authorization code for tokens (ignoring mock dev codes).
       if (code && code !== 'mock_dev_code' && clientId && clientSecret) {
         const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
           method: 'POST',
@@ -436,6 +502,7 @@ export class UniversityController {
             console.warn('Could not fetch user profile from Google:', e);
           }
 
+          // Step 3: Verify that the connected Gmail account matches the university's institutional domains.
           if (this.academicSyncProfile && userEmail) {
             await this.academicSyncProfile.assertInstitutionalDomainMatch(
               stateUserId,
@@ -457,6 +524,7 @@ export class UniversityController {
       console.error('OAuth code exchange / domain check failed:', err);
     }
 
+    // Step 4: Render an app deep-link HTML page for mobile/desktop, or redirect web clients to the target view.
     if (returnTo === 'mobile' || returnTo === 'desktop') {
       const title = oauthError
         ? 'Institutional Email Domain Required'
@@ -496,6 +564,10 @@ export class UniversityController {
   }
 
   // 4. Live Ingestion: Scans Past 30 Days using authenticated user's DB credentials + PDF Download + Extraction
+  /**
+   * Runs a 30-day Gmail academic email scan for the current user using their stored OAuth tokens.
+   * Returns `AUTH_REQUIRED` if no Gmail credential is connected yet.
+   */
   @Post('email-sync/run')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
@@ -503,10 +575,12 @@ export class UniversityController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() _payload?: SyncCampusEmailsDto,
   ) {
+    // Step 1: Load the user's saved Gmail tokens from PostgreSQL.
     const credential = await this.universityService.getUserGmailCredential(user.sub);
     const accessToken = credential?.accessToken;
     const refreshToken = credential?.refreshToken;
 
+    // Step 2: Prompt the frontend to initiate OAuth if neither token is present.
     if (!accessToken && !refreshToken) {
       return {
         success: false,
@@ -543,6 +617,10 @@ export class UniversityController {
 
 
   // 5. Authentication & Verification
+  /**
+   * Sends a 6-digit verification OTP to an institutional email address before claiming a university workspace.
+   * Rate-limited to 10 requests per minute.
+   */
   @Post('request-otp')
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
@@ -550,6 +628,10 @@ export class UniversityController {
     return this.universityService.requestOtp(dto);
   }
 
+  /**
+   * Verifies the institutional OTP, creates/claims a university tenant and admin account,
+   * and sets an HTTP-only `token` auth cookie on the response. Rate-limited to 5 requests per minute.
+   */
   @Post('claim')
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   @HttpCode(HttpStatus.CREATED)
@@ -558,11 +640,15 @@ export class UniversityController {
     @Res({ passthrough: true }) res: Response,
   ) {
     const result = await this.universityService.claim(dto);
+    // Why: Store the issued JWT in an HTTP-only cookie in addition to returning it in the JSON body.
     res.cookie('token', result.accessToken, COOKIE_OPTIONS);
     return result;
   }
 
   // 6. Campus Notices & WhatsApp Ingestion
+  /**
+   * Lists all campus notices for the student's university and triggers a background academic sync if eligible.
+   */
   @Get('notices')
   @UseGuards(JwtAuthGuard)
   getNotices(@CurrentUser() user: AuthenticatedUser) {
@@ -570,6 +656,9 @@ export class UniversityController {
     return this.universityService.getNotices(user.universityId);
   }
 
+  /**
+   * Publishes a new campus notice inside the caller's university workspace.
+   */
   @Post('notices')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -581,12 +670,18 @@ export class UniversityController {
   }
 
  // 7. Campus Events
+  /**
+   * Lists campus events for the caller's university, annotated with whether the current user is interested.
+   */
   @Get('events')
   @UseGuards(JwtAuthGuard)
   getEvents(@CurrentUser() user: AuthenticatedUser) {
     return this.universityService.getEvents(user.universityId, user.sub);
   }
 
+  /**
+   * Creates a new campus event inside the caller's university workspace.
+   */
   @Post('events')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -597,6 +692,9 @@ export class UniversityController {
     return this.universityService.createEvent(user.universityId, user.sub, body);
   }
 
+  /**
+   * Marks or unmarks the authenticated user as interested in a specific campus event.
+   */
   @Post('events/:id/interest')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
@@ -618,6 +716,9 @@ export class UniversityController {
   }
 
   // 8. Assignments & Coursework
+  /**
+   * Lists university assignments and triggers a non-blocking background sync for fresh updates.
+   */
   @Get('assignments')
   @UseGuards(JwtAuthGuard)
   getAssignments(@CurrentUser() user: AuthenticatedUser) {
@@ -625,6 +726,9 @@ export class UniversityController {
     return this.universityService.getAssignments(user.universityId);
   }
 
+  /**
+   * Updates the completion status (`Not Started`, `In Progress`, `Submitted`, or `Overdue`) of an assignment.
+   */
   @Patch('assignments/:id/status')
   @UseGuards(JwtAuthGuard)
   updateAssignmentStatus(
@@ -636,12 +740,18 @@ export class UniversityController {
   }
 
   // 9. Attendance Tracking
+  /**
+   * Retrieves the current student's per-subject attendance records.
+   */
   @Get('attendance')
   @UseGuards(JwtAuthGuard)
   getAttendance(@CurrentUser() user: AuthenticatedUser) {
     return this.universityService.getAttendance(user.universityId, user.sub);
   }
 
+  /**
+   * Logs a single attended or missed class session for a subject.
+   */
   @Post('attendance/log')
   @UseGuards(JwtAuthGuard)
   logAttendance(
@@ -656,6 +766,9 @@ export class UniversityController {
     );
   }
 
+  /**
+   * Manually overrides attended and total class counts for a subject.
+   */
   @Post('attendance/adjust')
   @UseGuards(JwtAuthGuard)
   adjustAttendance(
@@ -671,6 +784,9 @@ export class UniversityController {
     );
   }
 
+  /**
+   * Removes an attendance tracker entry by URL-encoded subject name.
+   */
   @Delete('attendance/:subjectName')
   @UseGuards(JwtAuthGuard)
   deleteAttendance(
@@ -680,29 +796,42 @@ export class UniversityController {
     return this.universityService.deleteAttendance(
       user.universityId,
       user.sub,
+      // Why: Subject names often contain spaces or `&` and arrive URL-encoded in the path param.
       decodeURIComponent(subjectName),
     );
   }
 
   // 10. Academic Notes & Question Forum
+  /**
+   * Lists shared academic study notes within the student's university.
+   */
   @Get('notes')
   @UseGuards(JwtAuthGuard)
   getNotes(@CurrentUser() user: AuthenticatedUser) {
     return this.universityService.getNotes(user.universityId);
   }
 
+  /**
+   * Shares a new academic note resource in the university's notes library.
+   */
   @Post('notes')
   @UseGuards(JwtAuthGuard)
   createNote(@CurrentUser() user: AuthenticatedUser, @Body() dto: CreateNoteDto) {
     return this.universityService.createNote(user.universityId, user.sub, dto);
   }
 
+  /**
+   * Lists peer academic Q&A forum questions for the student's university.
+   */
   @Get('questions')
   @UseGuards(JwtAuthGuard)
   getQuestions(@CurrentUser() user: AuthenticatedUser) {
     return this.universityService.getQuestions(user.universityId);
   }
 
+  /**
+   * Posts a new academic question to the university Q&A forum.
+   */
   @Post('questions')
   @UseGuards(JwtAuthGuard)
   createQuestion(@CurrentUser() user: AuthenticatedUser, @Body() dto: CreateQuestionDto) {
@@ -710,6 +839,10 @@ export class UniversityController {
   }
 
   // 13. University Timetable Persistence & Real-time Live Broadcast
+  /**
+   * Fetches the saved weekly timetable and subjects for a branch, semester, and optional batch.
+   * Defaults to `CSE` semester `1` when query parameters are omitted.
+   */
   @Get('timetable')
   @UseGuards(JwtAuthGuard)
   async getTimetable(
@@ -735,6 +868,10 @@ export class UniversityController {
     return timetable || { schedule: [], roomNo: '', effectiveDate: '' };
   }
 
+  /**
+   * Saves or updates a branch/semester timetable and broadcasts a real-time `timetable:updated`
+   * Socket.IO event to all connected users in that university's tenant room.
+   */
   @Post('timetable')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
@@ -748,6 +885,7 @@ export class UniversityController {
 
     const targetUniversityId = user.universityId;
 
+    // Step 1: Persist timetable slots, subject catalog metadata, room, and effective date.
     const saved = await this.universityService.saveTimetable({
       branch: dto.branch || 'CSE',
       semester: Number(dto.semester) || 1,
@@ -776,10 +914,17 @@ export class UniversityController {
     return { success: true, data: saved };
   }
 
+  /**
+   * Extracts plain readable text locally from a base64-encoded PDF or text document.
+   */
   private extractReadableTextFromBase64Document(cleanBase64: string): string {
     return extractPdfOrDocumentReadableText(cleanBase64);
   }
 
+  /**
+   * Attempts AI document extraction via Groq, routing images through vision-capable models
+   * and PDF/text documents through local text extraction followed by a JSON-mode chat completion.
+   */
   private async tryGroqVisionOrTextExtraction(params: {
     prompt: string;
     cleanBase64: string;
@@ -788,6 +933,7 @@ export class UniversityController {
     const groqKey = (process.env.GROQ_API_KEY || '').trim();
     if (!groqKey) return null;
 
+    // Step 1: For uploaded images, query Groq vision models directly with a data URL.
     if (params.mimeType.startsWith('image/')) {
       const visionModels = await fetchAvailableGroqModels(groqKey, {
         visionOnly: true,
@@ -834,6 +980,7 @@ export class UniversityController {
       return null;
     }
 
+    // Step 2: For PDFs and plain text files, extract text locally before calling a text model.
     const isPdfOrText =
       params.mimeType === 'application/pdf' || params.mimeType.startsWith('text/');
     if (!isPdfOrText) {
@@ -841,6 +988,7 @@ export class UniversityController {
     }
 
     const extractedText = this.extractReadableTextFromBase64Document(params.cleanBase64);
+    // Why: Require at least 60 readable characters so scanned/image-only PDFs skip empty text prompts.
     if (extractedText.length >= 60) {
       try {
         const res = await callGroqChatCompletion({
@@ -870,9 +1018,14 @@ export class UniversityController {
   }
 
   // Dynamic AI Timetable Parser with Hugging Face Vision/PDF + Groq + Gemini fallback & IIIT credit normalization
+  /**
+   * Parses an uploaded timetable image or PDF into structured daily slots and normalized subjects
+   * using a 3-provider fallback chain (Hugging Face -> Groq -> Google Gemini).
+   */
   @Post('timetable/parse-document')
   @UseGuards(JwtAuthGuard)
   async parseTimetableDocument(@Body() body: ParseTimetableDocumentDto) {
+    // Step 1: Ensure at least one AI provider API key is configured.
     const hfKey = (process.env.HUGGINGFACE_API_KEY || '').trim();
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
     const groqKey = (process.env.GROQ_API_KEY || '').trim();
@@ -941,6 +1094,7 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
   ]
 }`;
 
+    // Step 2: Strip data-URL prefix and whitespace from the uploaded base64 payload.
     // Clean base64 string
     const cleanBase64 = (body.fileBase64 || '')
       .replace(/^data:.*?;base64,/, '')
@@ -966,6 +1120,7 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
       },
     };
 
+    // Step 3: Helper to strip markdown fences, parse the AI JSON output, sanitize days, and normalize subject credits.
     const normalizeExtractedTimetable = (rawText: string, modelUsed: string) => {
       try {
         const stripped = rawText
@@ -973,6 +1128,7 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
           .replace(/^```\s*/i, '')
           .replace(/```\s*$/g, '')
           .trim();
+        // Why: Some models wrap JSON in short preambles; slice from the outermost braces.
         const firstBrace = stripped.indexOf('{');
         const lastBrace = stripped.lastIndexOf('}');
         if (firstBrace < 0 || lastBrace <= firstBrace) {
@@ -1005,6 +1161,7 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
       }
     };
 
+    // Step 4: Try each configured AI provider in priority order until valid timetable JSON is produced.
     const providerErrors: string[] = [];
     let lastError = 'Unable to extract timetable JSON from the uploaded file.';
 
@@ -1104,6 +1261,7 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
       }
     }
 
+    // Step 5: Surface a friendly quota error if rate-limited, otherwise return the first provider failure.
     const joined = `${lastError} ${providerErrors.join(' ')}`.toLowerCase();
     return {
       success: false,
@@ -1115,6 +1273,9 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
   }
 
   // 11. Faculty Directory & Lost & Found Resources
+  /**
+   * Returns campus faculty directory entries and lost-and-found listings for the student's university.
+   */
   @Get('resources')
   @UseGuards(JwtAuthGuard)
   async getResources(@CurrentUser() user: AuthenticatedUser) {
@@ -1122,12 +1283,17 @@ Return ONLY a strict raw JSON object with this exact structure (no markdown fenc
   }
 
   // 12. Automated AI Extraction from Faculty Document (Image/PDF)
+  /**
+   * Extracts a faculty roster from an uploaded image or PDF using Hugging Face, Groq, or Gemini,
+   * and saves the extracted faculty members to the university directory.
+   */
   @Post('faculty/auto-extract')
   @UseGuards(JwtAuthGuard)
   async autoExtractFaculty(
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: AutoExtractFacultyDto,
   ) {
+    // Step 1: Verify at least one AI provider API key is available.
     const hfKey = (process.env.HUGGINGFACE_API_KEY || '').trim();
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
     const groqKey = (process.env.GROQ_API_KEY || '').trim();
@@ -1174,6 +1340,7 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
       },
     };
 
+    // Step 2: Helper to strip markdown fences, parse the JSON array, and persist extracted faculty records.
     const trySaveFaculty = async (rawText: string) => {
       const cleanJson = rawText
         .replace(/^```json\s*/i, '')
@@ -1190,6 +1357,7 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
       return 0;
     };
 
+    // Step 3: Run the 3-tier AI extraction fallback chain (Hugging Face -> Groq -> Gemini).
     if (hfKey) {
       try {
         const hfRes = await callHuggingFaceVisionOrText({
@@ -1267,6 +1435,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   }
 
   // 14. Exam Schedules Persistence
+  /**
+   * Lists upcoming exam schedules for the university and triggers a background sync if due.
+   */
   @Get('exams')
   @UseGuards(JwtAuthGuard)
   getExams(@CurrentUser() user: AuthenticatedUser) {
@@ -1274,6 +1445,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     return this.universityService.getExams(user.universityId);
   }
 
+  /**
+   * Adds a new exam entry to the university's exam schedule.
+   */
   @Post('exams')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -1285,12 +1459,18 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   }
 
   // 15. Practicals Persistence
+  /**
+   * Lists lab practicals and coursework sessions for the student's university.
+   */
   @Get('practicals')
   @UseGuards(JwtAuthGuard)
   getPracticals(@CurrentUser() user: AuthenticatedUser) {
     return this.universityService.getPracticals(user.universityId);
   }
 
+  /**
+   * Creates a new lab practical entry for the university.
+   */
   @Post('practicals')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -1301,6 +1481,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     return this.universityService.createPractical(user.universityId, dto);
   }
 
+  /**
+   * Toggles the completed state of a lab practical by ID.
+   */
   @Patch('practicals/:id/complete')
   @UseGuards(JwtAuthGuard)
   togglePracticalComplete(
@@ -1319,6 +1502,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   }
 
   // 16. Assignments Create & Notes Download Counter
+  /**
+   * Creates a new university assignment entry.
+   */
   @Post('assignments')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -1329,6 +1515,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     return this.universityService.createAssignment(user.universityId, user.sub, dto);
   }
 
+  /**
+   * Increments the download counter for a shared academic note.
+   */
   @Post('notes/:id/download')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
@@ -1340,12 +1529,18 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   }
 
   // 17. Personal Student Tasks
+  /**
+   * Lists the current student's personal to-do tasks.
+   */
   @Get('tasks')
   @UseGuards(JwtAuthGuard)
   getTasks(@CurrentUser() user: AuthenticatedUser) {
     return this.universityService.getTasks(user.sub, user.universityId);
   }
 
+  /**
+   * Creates a personal task for the authenticated student.
+   */
   @Post('tasks')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -1356,6 +1551,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     return this.universityService.createTask(user.sub, user.universityId, dto);
   }
 
+  /**
+   * Updates completion state, title, or priority of a student's personal task.
+   */
   @Patch('tasks/:id')
   @UseGuards(JwtAuthGuard)
   updateTask(
@@ -1366,6 +1564,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     return this.universityService.updateTask(id, user.sub, body);
   }
 
+  /**
+   * Deletes one of the authenticated student's personal tasks.
+   */
   @Delete('tasks/:id')
   @UseGuards(JwtAuthGuard)
   deleteTask(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
@@ -1373,12 +1574,18 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   }
 
   // 18. Hostel/Mess/Academic Complaints Desk
+  /**
+   * Lists campus complaints visible to the user (filtered by student or admin role in the service).
+   */
   @Get('complaints')
   @UseGuards(JwtAuthGuard)
   getComplaints(@CurrentUser() user: AuthenticatedUser) {
     return this.universityService.getComplaints(user.universityId, user.sub, user.role);
   }
 
+  /**
+   * Submits a new hostel, mess, or academic complaint to the campus desk.
+   */
   @Post('complaints')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -1389,6 +1596,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     return this.universityService.createComplaint(user.universityId, user.sub, dto);
   }
 
+  /**
+   * Updates the resolution status of a complaint within the user's university.
+   */
   @Patch('complaints/:id/status')
   @UseGuards(JwtAuthGuard)
   updateComplaintStatus(
@@ -1404,6 +1614,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   }
 
   // 19. Faculty & Lost/Found Writes
+  /**
+   * Adds a single faculty member manually to the university directory.
+   */
   @Post('faculty')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -1414,6 +1627,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     return this.universityService.createFaculty(user.universityId, dto);
   }
 
+  /**
+   * Creates a new lost-or-found campus item report, using the enhanced profile service when available.
+   */
   @Post('lost-found')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -1432,6 +1648,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     return this.universityService.createLostFound(user.universityId, dto);
   }
 
+  /**
+   * Lists lost-and-found items for the university with optional status, category, and search filters.
+   */
   @Get('lost-found')
   @UseGuards(JwtAuthGuard)
   listLostFound(
@@ -1450,6 +1669,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     return this.universityService.getResources(user.universityId);
   }
 
+  /**
+   * Updates the status (`Found`, `Lost`, or `Claimed`) and optional claimant name of a lost-and-found post.
+   */
   @Patch('lost-found/:id/status')
   @UseGuards(JwtAuthGuard)
   updateLostFoundStatus(
@@ -1473,6 +1695,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   }
 
   // 20. Student Academic Overview Summary
+  /**
+   * Returns aggregated academic dashboard counts and overview metrics for the current student.
+   */
   @Get('summary')
   @UseGuards(JwtAuthGuard)
   getStudentSummary(@CurrentUser() user: AuthenticatedUser) {
@@ -1480,6 +1705,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   }
 
   // 21. Live Subjects Catalog CRUD
+  /**
+   * Lists catalog subjects for a branch and semester (defaults to `CSE` semester `1`).
+   */
   @Get('subjects')
   @UseGuards(JwtAuthGuard)
   getSubjects(
@@ -1497,6 +1725,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     );
   }
 
+  /**
+   * Creates a new subject entry in the university's course catalog.
+   */
   @Post('subjects')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -1510,6 +1741,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     return this.academicSyncProfile.createSubject(user.universityId, dto);
   }
 
+  /**
+   * Updates an existing catalog subject's metadata or syllabus progress.
+   */
   @Patch('subjects/:id')
   @UseGuards(JwtAuthGuard)
   updateSubject(
@@ -1523,6 +1757,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     return this.academicSyncProfile.updateSubject(id, user.universityId, dto);
   }
 
+  /**
+   * Deletes a subject from the university's course catalog.
+   */
   @Delete('subjects/:id')
   @UseGuards(JwtAuthGuard)
   deleteSubject(
@@ -1536,18 +1773,27 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   }
 
   // 22. Delete endpoints for Exams, Practicals, Assignments
+  /**
+   * Deletes a scheduled exam by ID within the user's university.
+   */
   @Delete('exams/:id')
   @UseGuards(JwtAuthGuard)
   deleteExam(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
     return this.universityService.deleteExam(id, user.universityId);
   }
 
+  /**
+   * Deletes a lab practical by ID within the user's university.
+   */
   @Delete('practicals/:id')
   @UseGuards(JwtAuthGuard)
   deletePractical(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
     return this.universityService.deletePractical(id, user.universityId);
   }
 
+  /**
+   * Deletes an assignment by ID within the user's university.
+   */
   @Delete('assignments/:id')
   @UseGuards(JwtAuthGuard)
   deleteAssignment(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
@@ -1555,6 +1801,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   }
 
   // 23. WhatsApp Selective Group Chat Sync
+  /**
+   * Parses exported WhatsApp group chat text and selectively syncs notices/events/deadlines for chosen groups.
+   */
   @Post('whatsapp/parse-and-sync')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
@@ -1573,6 +1822,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   }
 
   // 24. University Persistent Binary Assets (Lost & Found photos, ID cards, Resume, Banner, Portfolio)
+  /**
+   * Uploads a base64-encoded image or PDF asset (avatar, ID card, resume, lost & found photo, etc.).
+   */
   @Post('assets/upload')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -1587,6 +1839,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
   }
 
   // 25. Northstar Campus Student Identity & 10-Section Portfolio Profile
+  /**
+   * Fetches the authenticated student's full 10-section campus profile and verification status.
+   */
   @Get('student-profile/me')
   @UseGuards(JwtAuthGuard)
   getMyStudentProfile(@CurrentUser() user: AuthenticatedUser) {
@@ -1596,6 +1851,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     return this.academicSyncProfile.getMyStudentProfile(user.sub, user.universityId);
   }
 
+  /**
+   * Creates or updates the authenticated student's profile (supports both `PATCH` and `PUT`).
+   */
   @Patch('student-profile/me')
   @Put('student-profile/me')
   @UseGuards(JwtAuthGuard)
@@ -1613,6 +1871,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     );
   }
 
+  /**
+   * Submits student ID card images and enrollment details for campus identity verification.
+   */
   @Post('student-profile/verification/submit')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
@@ -1630,6 +1891,9 @@ Return ONLY a valid JSON array of objects with this structure (no markdown fence
     );
   }
 
+  /**
+   * Retrieves another student's profile, respecting their visibility and privacy settings.
+   */
   @Get('student-profile/public/:userId')
   @UseGuards(JwtAuthGuard)
   getPublicStudentProfile(

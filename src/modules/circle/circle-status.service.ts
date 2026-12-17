@@ -1,3 +1,8 @@
+/**
+ * @file circle-status.service.ts
+ * @description Manages 24-hour ephemeral Circle status updates (stories), privacy filtering, view receipts, and per-author muting.
+ * @architecture Called by `CircleStatusController`; persists stories, views, and mutes via `PrismaService` and emits real-time updates through `ChatGateway`.
+ */
 import {
   BadRequestException,
   ForbiddenException,
@@ -12,8 +17,12 @@ import {
   UpdateCircleStatusDto,
 } from './dto/circle.dto.js';
 
+/** Time-to-live for status stories (24 hours in milliseconds). */
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Service handling lifecycle, privacy scoping, view tracking, and muting for Circle status stories.
+ */
 @Injectable()
 export class CircleStatusService {
   constructor(
@@ -21,10 +30,15 @@ export class CircleStatusService {
     @Optional() private readonly chatGateway?: ChatGateway,
   ) {}
 
+  /**
+   * Infers a user's "contacts" from peers who share at least one chat channel with them.
+   * Used when evaluating `CONTACTS`-scoped status privacy.
+   */
   private async getContactUserIds(userId: string): Promise<Set<string>> {
     const contactIds = new Set<string>();
     const channelMemberRepo = (this.prisma as any).channelMember;
     if (channelMemberRepo?.findMany) {
+      // Step 1: Fetch up to 150 channels the viewer belongs to so contact lookup stays bounded.
       const myChannels = await channelMemberRepo.findMany({
         where: { userId },
         select: { channelId: true },
@@ -32,6 +46,7 @@ export class CircleStatusService {
       });
       const channelIds = (myChannels || []).map((c: { channelId: string }) => c.channelId);
       if (channelIds.length > 0) {
+        // Step 2: Collect distinct co-members across those channels (excluding the viewer).
         const peerMembers = await channelMemberRepo.findMany({
           where: {
             channelId: { in: channelIds },
@@ -48,6 +63,10 @@ export class CircleStatusService {
     return contactIds;
   }
 
+  /**
+   * Validates that a status media URL uses an allowed web, internal upload, or raster data-URI scheme.
+   * Why: Blocks unsafe schemes (like `javascript:` or `data:image/svg+xml`) from being stored and rendered.
+   */
   private isSafeMediaUrl(url?: string | null): boolean {
     if (!url) return false;
     const trimmed = url.trim();
@@ -62,6 +81,10 @@ export class CircleStatusService {
     );
   }
 
+  /**
+   * Builds the viewer's status feed, enforcing blocks and privacy rules and grouping
+   * peer stories into `recent`, `viewed`, and `muted` author rings.
+   */
   async getStatusFeed(userId: string) {
     const statusRepo = (this.prisma as any).circleStatusUpdate;
     const muteRepo = (this.prisma as any).circleStatusMute;
@@ -72,6 +95,7 @@ export class CircleStatusService {
       return { myStatuses: [], recent: [], viewed: [], muted: [] };
     }
 
+    // Step 1: Load active (non-expired) statuses, user mute list, and bidirectional blocks in parallel.
     const now = new Date();
     const [activeStatuses, mutes, blocks] = await Promise.all([
       statusRepo.findMany({
@@ -94,6 +118,7 @@ export class CircleStatusService {
         : [],
     ]);
 
+    // Step 2: Index muted and blocked user IDs for O(1) filtering below.
     const mutedSet = new Set<string>(
       (mutes || []).map((m: { mutedUserId: string }) => m.mutedUserId),
     );
@@ -103,6 +128,7 @@ export class CircleStatusService {
       ),
     );
 
+    // Why: Skip querying shared-channel contacts unless at least one peer story uses `CONTACTS` privacy.
     const hasContactsScoped = (activeStatuses || []).some(
       (st: any) => st.userId !== userId && st.privacy === 'CONTACTS',
     );
@@ -110,6 +136,7 @@ export class CircleStatusService {
       ? await this.getContactUserIds(userId)
       : new Set<string>();
 
+    // Step 3: Filter out blocked authors, private (`ONLY_ME`) stories, and non-contact stories.
     const visibleStatuses = (activeStatuses || []).filter((st: any) => {
       if (st.userId === userId) return true;
       if (blockedSet.has(st.userId)) return false;
@@ -118,6 +145,7 @@ export class CircleStatusService {
       return true;
     });
 
+    // Step 4: Batch-load profile metadata for all visible authors (and viewers of the caller's own stories) to avoid N+1 queries.
     const userIds = new Set<string>();
     for (const st of visibleStatuses) {
       userIds.add(st.userId);
@@ -137,6 +165,7 @@ export class CircleStatusService {
         : [];
     const userById = new Map<string, any>(users.map((u: any) => [u.id, u]));
 
+    // Helper to shape a raw status row; viewer details are exposed only to the story's own author.
     const formatItem = (st: any) => {
       const author = userById.get(st.userId);
       const views: any[] = Array.isArray(st.views) ? st.views : [];
@@ -189,6 +218,7 @@ export class CircleStatusService {
     const viewed: any[] = [];
     const muted: any[] = [];
 
+    // Step 5: Sort each peer's stories oldest-to-newest so story playback advances chronologically.
     for (const [authorId, items] of peerByAuthor.entries()) {
       const sorted = [...items].sort(
         (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
@@ -219,12 +249,16 @@ export class CircleStatusService {
     return { myStatuses, recent, viewed, muted };
   }
 
+  /**
+   * Validates and stores a new 24-hour status story, then notifies connected clients via WebSocket.
+   */
   async createStatus(userId: string, dto: CreateCircleStatusDto) {
     const statusRepo = (this.prisma as any).circleStatusUpdate;
     if (!statusRepo?.create) {
       throw new BadRequestException('Status storage is unavailable.');
     }
 
+    // Step 1: Validate text vs media payload depending on the chosen mediaType.
     const mediaType = dto.mediaType ?? 'TEXT';
     const text = dto.textContent?.trim() || null;
     const mediaUrl = dto.mediaUrl?.trim() || null;
@@ -236,11 +270,13 @@ export class CircleStatusService {
       throw new BadRequestException('Valid mediaUrl is required for image/video status.');
     }
 
+    // Step 2: Accept only valid 6-digit hex colors, falling back to Circle's default emerald.
     const bgColor =
       dto.bgColor && /^#[0-9a-fA-F]{6}$/.test(dto.bgColor.trim())
         ? dto.bgColor.trim()
         : '#008069';
 
+    // Step 3: Persist with a 24-hour expiry and broadcast the update to live listeners.
     const created = await statusRepo.create({
       data: {
         userId,
@@ -256,6 +292,9 @@ export class CircleStatusService {
     return created;
   }
 
+  /**
+   * Edits the text, background color, or audience privacy of an existing status owned by `userId`.
+   */
   async updateStatus(
     userId: string,
     statusId: string,
@@ -266,6 +305,7 @@ export class CircleStatusService {
     if (!status) {
       throw new NotFoundException('Status update not found.');
     }
+    // Ownership check: prevent editing another user's story.
     if (status.userId !== userId) {
       throw new ForbiddenException('You can only edit your own status updates.');
     }
@@ -293,6 +333,9 @@ export class CircleStatusService {
     return updated;
   }
 
+  /**
+   * Records a peer's view on an active status story (idempotent via unique `(statusId, viewerId)` upsert).
+   */
   async markStatusViewed(viewerId: string, statusId: string) {
     const statusRepo = (this.prisma as any).circleStatusUpdate;
     const viewRepo = (this.prisma as any).circleStatusView;
@@ -303,6 +346,7 @@ export class CircleStatusService {
     if (status.expiresAt && new Date(status.expiresAt).getTime() <= Date.now()) {
       throw new NotFoundException('This status update has expired.');
     }
+    // Why: Authors viewing their own story should not inflate their own viewer list.
     if (status.userId === viewerId) {
       return { viewed: true, statusId };
     }
@@ -319,6 +363,9 @@ export class CircleStatusService {
     return { viewed: true, statusId };
   }
 
+  /**
+   * Deletes a status story after verifying the caller owns it, then broadcasts the removal.
+   */
   async deleteStatus(userId: string, statusId: string) {
     const statusRepo = (this.prisma as any).circleStatusUpdate;
     const status = await statusRepo.findUnique({ where: { id: statusId } });
@@ -333,6 +380,9 @@ export class CircleStatusService {
     return { deleted: true, statusId };
   }
 
+  /**
+   * Adds `targetUserId` to the caller's muted status authors list (idempotent upsert).
+   */
   async muteAuthor(userId: string, targetUserId: string) {
     if (!targetUserId || targetUserId === userId) {
       throw new BadRequestException('Cannot mute your own status updates.');
@@ -348,6 +398,9 @@ export class CircleStatusService {
     return { muted: true, targetUserId };
   }
 
+  /**
+   * Removes `targetUserId` from the caller's muted status authors list.
+   */
   async unmuteAuthor(userId: string, targetUserId: string) {
     const muteRepo = (this.prisma as any).circleStatusMute;
     if (muteRepo?.deleteMany) {

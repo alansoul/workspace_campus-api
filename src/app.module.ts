@@ -1,3 +1,8 @@
+/**
+ * @file app.module.ts
+ * @description Root NestJS module that wires together infrastructure, security, and all domain feature modules.
+ * @architecture Entry module bootstrapped by main.ts; registers global Sentry error tracking, rate limiting (`APP_GUARD`), request logging middleware, PrismaService, MongoModule, CacheModule, and all `/api/*` feature modules.
+ */
 import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
@@ -21,15 +26,22 @@ import { McpModule } from './modules/mcp/mcp.module.js';
 import { MongoModule } from './common/mongo/mongo.module.js';
 import { CacheModule } from './common/cache/cache.module.js';
 
+/**
+ * Root application module assembling global infrastructure providers and domain modules.
+ */
 @Module({
   imports: [
+    // Initialize Sentry SDK integration for NestJS error capture.
     SentryModule.forRoot(),
+    // Configure global rate limiting; UserAwareThrottlerGuard buckets requests per user/session.
     ThrottlerModule.forRoot([{
       ttl: 60000, // 1 minute window
       limit: 1200, // per-session/user resilient ceiling across dashboard/chat/mobile
     }]),
+    // Global persistence and caching infrastructure modules.
     MongoModule,
     CacheModule,
+    // Domain feature modules across the Northstar Campus backend.
     IamModule,
     UniversityModule,
     FreelanceModule,
@@ -45,6 +57,7 @@ import { CacheModule } from './common/cache/cache.module.js';
   providers: [
     AppService,
     PrismaService,
+    // Register UserAwareThrottlerGuard globally across all HTTP routes.
     {
       provide: APP_GUARD,
       useClass: UserAwareThrottlerGuard,
@@ -53,6 +66,9 @@ import { CacheModule } from './common/cache/cache.module.js';
   exports: [PrismaService],
 })
 export class AppModule implements NestModule {
+  /**
+   * Attaches the correlation ID and HTTP request timing logger to every route.
+   */
   configure(consumer: MiddlewareConsumer) {
     consumer.apply(RequestLoggerMiddleware).forRoutes('*');
   }

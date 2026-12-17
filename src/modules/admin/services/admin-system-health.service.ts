@@ -1,3 +1,9 @@
+/**
+ * @file admin-system-health.service.ts
+ * @description Probes core infrastructure readiness and 24-hour operational anomalies for the Admin System Health view.
+ * @architecture Checks PostgreSQL (`PrismaService`), cache/Redis (`CacheService`), MongoDB (`MongoService`),
+ * outbound mail (`MailService`), object storage (`CloudStorageService`), and payment gateway env presence without leaking secrets.
+ */
 import { Injectable, Optional } from '@nestjs/common';
 import { PrismaService } from '../../../prisma.service.js';
 import { MailService } from '../../iam/services/mail.service.js';
@@ -6,8 +12,12 @@ import { MongoService } from '../../../common/mongo/mongo.service.js';
 import { CacheService } from '../../../common/cache/cache.service.js';
 import { isSandboxEnabled } from '../../finance/providers/payment-provider.interface.js';
 
+/**
+ * Collects non-sensitive runtime, dependency, and anomaly telemetry for platform operators.
+ */
 @Injectable()
 export class AdminSystemHealthService {
+  /** Injects required Prisma/Mail services and optional cache, MongoDB, and object storage services. */
   constructor(
     private readonly prisma: PrismaService,
     private readonly mailService: MailService,
@@ -20,6 +30,7 @@ export class AdminSystemHealthService {
    * Probes infrastructure readiness for the Admin System Health module without exposing any secret values.
    */
   async getSystemHealthSnapshot() {
+    // Step 1: Ping PostgreSQL with a lightweight query and measure round-trip latency in milliseconds.
     const dbStart = process.hrtime.bigint();
     let dbOk = false;
     let dbLatencyMs = 0;
@@ -33,6 +44,7 @@ export class AdminSystemHealthService {
       dbOk = false;
     }
 
+    // Step 2: Gather Node process memory metrics and read subsystem status (falling back cleanly if optional services are absent).
     const mem = process.memoryUsage();
     const cacheStats = this.cache?.getStats() ?? {
       backend: 'memory',
@@ -64,6 +76,7 @@ export class AdminSystemHealthService {
       cloudinaryConfigured: false,
     };
 
+    // Step 3: Count failed webhooks and failed payments over the last 24 hours (guarded in case delegates are mocked/absent).
     const [failedWebhooks24h, failedPayments24h] = await Promise.all([
       typeof this.prisma.providerWebhookEvent?.count === 'function'
         ? this.prisma.providerWebhookEvent
@@ -87,6 +100,7 @@ export class AdminSystemHealthService {
         : Promise.resolve(0),
     ]);
 
+    // Step 4: Return overall health snapshot with boolean gateway/service configuration flags only (no secret values).
     return {
       status: dbOk ? 'ok' : 'degraded',
       service: 'campus-api',

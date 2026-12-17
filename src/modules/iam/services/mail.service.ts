@@ -1,3 +1,8 @@
+/**
+ * @file mail.service.ts
+ * @description Multi-provider transactional email service for sending OTP verification emails with HTTPS-first failover.
+ * @architecture Exported by `IamModule` and injected into `OtpService`; cascades across Brevo HTTPS, Gmail Webhook, Resend, and SMTP.
+ */
 // campus-api/src/modules/iam/services/mail.service.ts
 import { Injectable, Logger } from '@nestjs/common';
 import nodemailer from 'nodemailer';
@@ -5,6 +10,9 @@ import type { Transporter } from 'nodemailer';
 import { Resend } from 'resend';
 import { maskEmail } from '../../../common/security/security-audit.service.js';
 
+/**
+ * Parses an RFC-5322 style `"Display Name <user@domain>"` address into separate name and email fields.
+ */
 function parseEmailAddress(raw: string): { name: string; email: string } {
   const match = raw.match(/^\s*(?:"?([^"<]+)"?\s*)?<([^>]+)>\s*$/);
   if (match) {
@@ -16,6 +24,9 @@ function parseEmailAddress(raw: string): { name: string; email: string } {
   return { name: 'Northstar Workspace', email: raw.trim() };
 }
 
+/**
+ * Dispatches verification emails using an ordered fallback chain of HTTPS APIs and SMTP transports.
+ */
 @Injectable()
 export class MailService {
   private readonly logger = new Logger(MailService.name);
@@ -28,7 +39,11 @@ export class MailService {
   private readonly hasVerifiedResendDomain: boolean = false;
   private readonly fromEmail: string;
 
+  /**
+   * Initializes all configured email providers (Brevo, Gmail Webhook, SMTP, Resend) and resolves the sender address.
+   */
   constructor() {
+    // Step 1: Read optional provider credentials from environment variables.
     const brevoKey = process.env.BREVO_API_KEY?.trim();
     const webhookUrl = process.env.GMAIL_WEBHOOK_URL?.trim();
     const webhookSecret = process.env.GMAIL_WEBHOOK_SECRET?.trim();
@@ -39,6 +54,7 @@ export class MailService {
     const gmailPass = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, '').trim();
     const resendKey = process.env.RESEND_API_KEY?.trim();
 
+    // Step 2: Configure HTTPS providers first (port 443 works reliably on cloud hosts that block outbound SMTP).
     if (brevoKey) {
       this.brevoApiKey = brevoKey;
       const rawBrevoFrom =
@@ -56,6 +72,7 @@ export class MailService {
       this.logger.log('✅ MailService initialized HTTPS Gmail Webhook bridge');
     }
 
+    // Step 3: Configure direct SMTP fallback with short timeouts so blocked ports fail fast to the next provider.
     if (smtpHost && smtpUser && smtpPass) {
       const port = Number(process.env.SMTP_PORT || 465);
       const secure = process.env.SMTP_SECURE
@@ -89,6 +106,7 @@ export class MailService {
       this.logger.log('✅ MailService initialized Resend HTTPS API');
     }
 
+    // Step 4: Select the best non-sandbox sender identity; `resend.dev` is only used as a last resort.
     const customFrom = process.env.EMAIL_FROM?.trim();
     const hasVerifiedCustomFrom = Boolean(customFrom && !customFrom.includes('resend.dev'));
     this.hasVerifiedResendDomain = Boolean(resendKey && hasVerifiedCustomFrom);
@@ -116,6 +134,9 @@ export class MailService {
     }
   }
 
+  /**
+   * Reports configured mail transports and the highest-priority active provider for diagnostics.
+   */
   getTransportStatus() {
     const configuredProviders: string[] = [];
     if (this.brevoApiKey) configuredProviders.push('brevo-https');
@@ -123,6 +144,7 @@ export class MailService {
     if (this.resend) configuredProviders.push('resend-https');
     if (this.smtpTransporter) configuredProviders.push('smtp');
 
+    // Why: Reflect the same priority order used in `sendVerificationOtp` (`console-only` when nothing is configured).
     const activeProvider = this.brevoApiKey
       ? 'brevo-https'
       : this.gmailWebhookUrl
@@ -174,6 +196,7 @@ export class MailService {
       return false;
     }
 
+    // Step 2: Allow Resend sandbox mode in local dev to redirect mail to a single developer inbox.
     const isDevEnv = process.env.NODE_ENV !== 'production';
     const usingResendSandboxOnly =
       !this.brevoApiKey &&
@@ -239,6 +262,7 @@ export class MailService {
     const subject = `${otp} is your ${orgTitle} verification code`;
     const textContent = `${otp} is your ${orgTitle} verification code. This code expires in 10 minutes.`;
 
+    // Step 3: Build ordered delivery attempts (HTTPS APIs first, then SMTP, then Resend sandbox).
     const attempts: Array<{ name: string; run: () => Promise<boolean> }> = [];
     if (this.brevoApiKey) {
       attempts.push({
@@ -283,6 +307,7 @@ export class MailService {
       });
     }
 
+    // Step 4: Try providers sequentially and fail over on error until one succeeds or all fail.
     let lastError: unknown = null;
     for (let i = 0; i < attempts.length; i += 1) {
       const attempt = attempts[i];
@@ -311,6 +336,9 @@ export class MailService {
     return false;
   }
 
+  /**
+   * Sends a transactional email through Brevo's v3 HTTPS REST API with a 10s request timeout.
+   */
   private async sendViaBrevo(
     recipient: string,
     subject: string,
@@ -340,6 +368,7 @@ export class MailService {
 
     if (!response.ok) {
       const body = await response.text().catch(() => '');
+      // Why: Brevo IP allowlisting rejects PaaS hosts with rotating egress IPs; log an actionable hint.
       if (response.status === 401 && body.includes('authorised_ips')) {
         this.logger.error(
           '🔒 Brevo blocked this server IP. Disable "Authorized IPs" at https://app.brevo.com/security/authorised_ips for dynamic Render Free Tier hosting.',
@@ -355,6 +384,9 @@ export class MailService {
     return true;
   }
 
+  /**
+   * Forwards the email payload over HTTPS to a custom Gmail Apps Script / webhook bridge.
+   */
   private async sendViaWebhook(
     recipient: string,
     subject: string,
@@ -383,6 +415,9 @@ export class MailService {
     return true;
   }
 
+  /**
+   * Sends an email via the Resend SDK, enforcing strict failure in production while allowing non-prod fallback.
+   */
   private async sendViaResend(
     originalEmail: string,
     recipient: string,
@@ -407,6 +442,7 @@ export class MailService {
         this.logger.error(
           `❌ Resend Error: ${error.message} (Status: ${error.name})`,
         );
+        // Why: Sandbox errors (e.g., unverified recipient in dev) should fall through cleanly outside production.
         if (process.env.NODE_ENV === 'production') {
           throw new Error(`Email delivery failed: ${error.message}`);
         }

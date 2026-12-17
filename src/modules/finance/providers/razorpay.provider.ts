@@ -1,3 +1,8 @@
+/**
+ * @file razorpay.provider.ts
+ * @description Razorpay Route adapter for creating checkout orders, verifying/parsing webhooks, and executing transfers, payouts, and refunds.
+ * @architecture Implements PaymentProvider for PaymentProviderType.RAZORPAY_ROUTE; invoked by FinanceService and AdminFinanceService; calls the Razorpay v1 REST API or returns sandbox stubs.
+ */
 import { BadGatewayException, Injectable } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { PaymentProviderType } from '@prisma/client';
@@ -13,10 +18,16 @@ import {
   safeCompareHmac,
 } from './payment-provider.interface.js';
 
+/**
+ * Payment gateway adapter for Razorpay Route.
+ */
 @Injectable()
 export class RazorpayProvider implements PaymentProvider {
   readonly providerType = PaymentProviderType.RAZORPAY_ROUTE;
 
+  /**
+   * Checks whether sandbox mode is disabled and Razorpay live API credentials are configured.
+   */
   private isLiveConfigured(): boolean {
     return (
       !isSandboxEnabled() &&
@@ -25,12 +36,18 @@ export class RazorpayProvider implements PaymentProvider {
     );
   }
 
+  /**
+   * Builds the HTTP Basic Authorization header from `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET`.
+   */
   private getAuthHeader(): string {
     const keyId = process.env.RAZORPAY_KEY_ID?.trim() || '';
     const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
     return `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
   }
 
+  /**
+   * Resolves the Razorpay webhook HMAC secret; in non-production, falls back to a deterministic dev secret for local sandbox testing.
+   */
   private getWebhookSecret(): string | null {
     if (process.env.RAZORPAY_WEBHOOK_SECRET) {
       return process.env.RAZORPAY_WEBHOOK_SECRET;
@@ -40,7 +57,11 @@ export class RazorpayProvider implements PaymentProvider {
       : 'dev-sandbox-razorpay-webhook-secret';
   }
 
+  /**
+   * Creates a Razorpay order (or a synthetic sandbox order when live credentials are off) for client checkout.
+   */
   async createFundingOrder(input: CreateOrderInput): Promise<CreateOrderResult> {
+    // Step 1: Short-circuit with a sandbox order payload when running in sandbox mode or without live keys.
     if (!this.isLiveConfigured()) {
       const providerOrderId = `order_rzp_${crypto.randomBytes(6).toString('hex')}`;
       return {
@@ -58,6 +79,7 @@ export class RazorpayProvider implements PaymentProvider {
       };
     }
 
+    // Step 2: Call Razorpay /v1/orders; Razorpay accepts amounts directly in minor units (paise) and limits receipt to 40 chars.
     const response = await fetch('https://api.razorpay.com/v1/orders', {
       method: 'POST',
       headers: {
@@ -102,6 +124,9 @@ export class RazorpayProvider implements PaymentProvider {
     };
   }
 
+  /**
+   * Verifies a Razorpay webhook signature using hex-encoded HMAC-SHA256 over the raw request body.
+   */
   verifyWebhookSignature(
     rawBody: Buffer | string,
     signature: string | undefined,
@@ -115,6 +140,9 @@ export class RazorpayProvider implements PaymentProvider {
     return safeCompareHmac(expectedHex, signature);
   }
 
+  /**
+   * Normalizes a Razorpay webhook JSON payload into Northstar's internal `ParsedWebhookEvent` format.
+   */
   parseWebhookEvent(
     payload: Record<string, unknown>,
     headerEventId?: string,
@@ -124,6 +152,7 @@ export class RazorpayProvider implements PaymentProvider {
     const paymentEntity = nested.payment?.entity as Record<string, any> | undefined;
     const refundEntity = nested.refund?.entity as Record<string, any> | undefined;
 
+    // Step 1: Prefer Razorpay's `x-razorpay-event-id` header for idempotent deduplication, falling back to entity IDs.
     const externalEventId =
       headerEventId ||
       String(payload.event_id || paymentEntity?.id || refundEntity?.id || crypto.randomUUID());
@@ -167,7 +196,11 @@ export class RazorpayProvider implements PaymentProvider {
     };
   }
 
+  /**
+   * Executes a Razorpay Route split transfer from a captured order to a linked freelancer account.
+   */
   async executeTransfer(input: ExecuteTransferInput) {
+    // Step 1: Fall back to a synthetic transfer reference in sandbox mode or if order/account IDs are absent.
     if (!this.isLiveConfigured() || !input.paymentOrderId || !input.linkedAccountId) {
       return {
         providerTransferId: `trf_rzp_${crypto.randomBytes(6).toString('hex')}`,
@@ -175,6 +208,7 @@ export class RazorpayProvider implements PaymentProvider {
       };
     }
 
+    // Step 2: Request immediate Route transfer (`on_hold: false`) against the captured Razorpay order.
     const res = await fetch(
       `https://api.razorpay.com/v1/orders/${encodeURIComponent(input.paymentOrderId)}/transfers`,
       {
@@ -210,6 +244,9 @@ export class RazorpayProvider implements PaymentProvider {
     };
   }
 
+  /**
+   * Generates a Razorpay payout reference; auto-marks settled only in sandbox mode (live payouts await external settlement).
+   */
   async initiatePayout(_input: InitiatePayoutInput) {
     return {
       providerPayoutId: `pout_rzp_${crypto.randomBytes(6).toString('hex')}`,
@@ -217,6 +254,9 @@ export class RazorpayProvider implements PaymentProvider {
     };
   }
 
+  /**
+   * Initiates a refund through Razorpay's `/v1/payments/:id/refund` endpoint (or returns a sandbox refund ID).
+   */
   async initiateRefund(input: InitiateRefundInput) {
     if (!this.isLiveConfigured() || !input.paymentOrderId) {
       return {

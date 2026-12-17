@@ -1,5 +1,15 @@
+/**
+ * @file profile-sanitizer.ts
+ * @description Sanitizes and validates freelancer profile data (URLs, slugs, skills, social links,
+ * certifications, string lists) and calculates profile completeness scores for Northstar Campus.
+ * @architecture Pure utility module under `campus-api/src/modules/freelance/utils`; no database or
+ * external service dependencies. Called by freelance profile and portfolio services before persisting input.
+ */
+
+// Only allow standard HTTP(S) protocols for external links to prevent javascript:/data: XSS URLs.
 const SAFE_URL_PROTOCOLS = new Set(['http:', 'https:']);
 
+// Reject obvious placeholder domains commonly left in sample payloads or templates.
 const PLACEHOLDER_URL_FRAGMENTS = [
   'drive.google.com/example-',
   'example.com/',
@@ -7,6 +17,10 @@ const PLACEHOLDER_URL_FRAGMENTS = [
   'placeholder.invalid',
 ];
 
+/**
+ * Allowlisted social and developer platform identifiers supported on freelancer profiles.
+ * Unrecognized platform names fall back to `'custom'`.
+ */
 export const ALLOWED_SOCIAL_PLATFORMS = new Set([
   'github',
   'gitlab',
@@ -37,6 +51,7 @@ export const ALLOWED_SOCIAL_PLATFORMS = new Set([
   'custom',
 ]);
 
+/** Normalized skill entry stored on a freelancer profile. */
 export interface SanitizedSkillItem {
   name: string;
   category: string;
@@ -47,6 +62,7 @@ export interface SanitizedSkillItem {
   evidenceUrl?: string;
 }
 
+/** Normalized social or portfolio link entry attached to a freelancer profile. */
 export interface SanitizedSocialLink {
   id: string;
   platform: string;
@@ -58,6 +74,7 @@ export interface SanitizedSocialLink {
   sortOrder: number;
 }
 
+/** Normalized certification, award, or credential entry on a freelancer profile. */
 export interface SanitizedCertification {
   id: string;
   title: string;
@@ -72,6 +89,7 @@ export interface SanitizedCertification {
   description?: string;
 }
 
+/** Single weighted item in the freelancer profile completeness checklist. */
 export interface CompletenessCheckItem {
   key: string;
   label: string;
@@ -79,10 +97,16 @@ export interface CompletenessCheckItem {
   points: number;
 }
 
+/**
+ * Validates and trims a user-supplied URL, allowing either internal chat file paths
+ * (`/api/chat/files/...`) or real `http:` / `https:` URLs without placeholder fragments.
+ * Returns `null` if the value is invalid or unsafe.
+ */
 export function sanitizeSafeHttpUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  // Why: Allow first-party uploaded chat file references without requiring a full origin.
   if (trimmed.startsWith('/api/chat/files/')) return trimmed.slice(0, 500);
   try {
     const parsed = new URL(trimmed);
@@ -97,8 +121,13 @@ export function sanitizeSafeHttpUrl(raw: unknown): string | null {
   }
 }
 
+/**
+ * Converts a candidate public profile handle into a clean lowercase URL slug (`a-z`, `0-9`, `-`, `_`).
+ * Returns `null` when the resulting slug is shorter than 3 characters.
+ */
 export function normalizeProfileSlug(raw?: string | null): string | null {
   if (!raw || typeof raw !== 'string') return null;
+  // Why: Collapse repeated dashes and strip leading/trailing dashes so URLs stay tidy.
   const cleaned = raw
     .trim()
     .toLowerCase()
@@ -109,6 +138,10 @@ export function normalizeProfileSlug(raw?: string | null): string | null {
   return cleaned.length >= 3 ? cleaned : null;
 }
 
+/**
+ * Validates and deduplicates an unknown array of detailed skill objects.
+ * Clamps experience years, normalizes proficiency levels, sanitizes evidence URLs, and caps at 50 items.
+ */
 export function sanitizeSkillsDetail(raw: unknown): SanitizedSkillItem[] {
   if (!Array.isArray(raw)) return [];
   const validLevels = new Set(['BEGINNER', 'INTERMEDIATE', 'ADVANCED', 'EXPERT']);
@@ -120,6 +153,7 @@ export function sanitizeSkillsDetail(raw: unknown): SanitizedSkillItem[] {
     const obj = entry as Record<string, unknown>;
     const name = typeof obj.name === 'string' ? obj.name.trim().slice(0, 60) : '';
     if (!name) continue;
+    // Why: Deduplicate skills case-insensitively while keeping the user's original capitalization.
     const key = name.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -129,6 +163,7 @@ export function sanitizeSkillsDetail(raw: unknown): SanitizedSkillItem[] {
       ? (profRaw as SanitizedSkillItem['proficiency'])
       : 'INTERMEDIATE';
 
+    // Clamp experience between 0 and 50 years, and validate optional lastUsedYear range.
     const yearsRaw = Number(obj.yearsUsed ?? 1);
     const yearsUsed = Number.isFinite(yearsRaw) ? Math.max(0, Math.min(50, Math.round(yearsRaw))) : 1;
 
@@ -157,6 +192,10 @@ export function sanitizeSkillsDetail(raw: unknown): SanitizedSkillItem[] {
   return out;
 }
 
+/**
+ * Validates, deduplicates, and sorts an array of external social/portfolio links.
+ * Drops entries with unsafe URLs, clamps field lengths, maps unknown platforms to `'custom'`, and caps at 30 items.
+ */
 export function sanitizeSocialLinks(raw: unknown): SanitizedSocialLink[] {
   if (!Array.isArray(raw)) return [];
   const out: SanitizedSocialLink[] = [];
@@ -168,6 +207,7 @@ export function sanitizeSocialLinks(raw: unknown): SanitizedSocialLink[] {
     const obj = entry as Record<string, unknown>;
     const safeUrl = sanitizeSafeHttpUrl(obj.url);
     if (!safeUrl) continue;
+    // Why: Prevent duplicate links pointing to the same URL regardless of casing.
     const dedupeKey = safeUrl.toLowerCase();
     if (seenUrls.has(dedupeKey)) continue;
     seenUrls.add(dedupeKey);
@@ -203,6 +243,10 @@ export function sanitizeSocialLinks(raw: unknown): SanitizedSocialLink[] {
   return out.sort((a, b) => a.sortOrder - b.sortOrder);
 }
 
+/**
+ * Validates and normalizes an array of certifications/achievements, requiring both `title` and `issuer`.
+ * Sanitizes credential/attachment URLs and caps at 25 entries.
+ */
 export function sanitizeCertifications(raw: unknown): SanitizedCertification[] {
   if (!Array.isArray(raw)) return [];
   const out: SanitizedCertification[] = [];
@@ -257,6 +301,10 @@ export function sanitizeCertifications(raw: unknown): SanitizedCertification[] {
   return out;
 }
 
+/**
+ * Cleans an array of strings by trimming whitespace, ignoring non-strings/blanks,
+ * deduplicating case-insensitively, and capping item count and string length.
+ */
 export function sanitizeStringList(raw: unknown, maxItems = 30, maxLen = 60): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -274,6 +322,10 @@ export function sanitizeStringList(raw: unknown, maxItems = 30, maxLen = 60): st
   return out;
 }
 
+/**
+ * Computes a 0-100 freelancer profile completeness score alongside a weighted checklist
+ * so the UI can show exactly which sections remain unfinished.
+ */
 export function computeFreelancerCompleteness(params: {
   avatarUrl?: string | null;
   bannerUrl?: string | null;
@@ -291,6 +343,7 @@ export function computeFreelancerCompleteness(params: {
   servicesCount?: number;
   isPublished?: boolean;
 }): { score: number; checklist: CompletenessCheckItem[] } {
+  // Why: Each milestone sums to 100 points total so partial profiles get deterministic guidance.
   const checklist: CompletenessCheckItem[] = [
     {
       key: 'photo',

@@ -1,3 +1,8 @@
+/**
+ * @file chat.controller.ts
+ * @description REST API endpoints for campus channels, direct messages, LiveKit call tokens, file uploads, and SSRF-safe file proxying.
+ * @architecture Mounted at `/chat` (under `/api/chat`); protected by `JwtAuthGuard`, delegates domain rules to `ChatService`, and stores media via `CloudStorageService` with PostgreSQL/local fallbacks.
+ */
 import {
   Controller,
   Get,
@@ -30,11 +35,13 @@ import { CreateChannelDto, StartDirectChatDto } from './dto/chat.dto.js';
 import { SecurityAuditService } from '../../common/security/security-audit.service.js';
 import { CloudStorageService } from '../../common/storage/cloud-storage.service.js';
 
+/** Local staging and fallback directory for Multer disk uploads when cloud storage is absent. */
 const uploadDir = resolve(process.cwd(), 'uploads');
 if (!existsSync(uploadDir)) {
   mkdirSync(uploadDir, { recursive: true });
 }
 
+/** Allowlisted file extensions permitted for chat and campus media uploads. */
 const ALLOWED_EXTENSIONS = new Set([
   '.jpg',
   '.jpeg',
@@ -60,6 +67,7 @@ const ALLOWED_EXTENSIONS = new Set([
   '.pptx',
 ]);
 
+/** Allowlisted MIME types paired with `ALLOWED_EXTENSIONS` to reject unsafe scripts or executables. */
 const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
   'image/jpg',
@@ -87,6 +95,9 @@ const ALLOWED_MIME_TYPES = new Set([
   'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 ]);
 
+/**
+ * Handles HTTP requests for chat channels, direct conversations, call tokens, uploads, and media delivery.
+ */
 @Controller('chat')
 export class ChatController {
   constructor(
@@ -116,6 +127,7 @@ export class ChatController {
     if (room.startsWith('campus-')) {
       const channelId = room.slice('campus-'.length);
       if (channelId) {
+        // Why: Prevent unauthorized users from minting LiveKit tokens for private channels or DMs.
         await this.chatService.assertChannelAccess(channelId, user.sub);
       }
     }
@@ -129,10 +141,12 @@ export class ChatController {
       );
     }
 
+    // Why: Append deviceKey so one user joining from multiple devices gets distinct LiveKit participant identities.
     const cleanDeviceKey = deviceKey?.trim();
     const identity = cleanDeviceKey ? `${user.sub}::${cleanDeviceKey}` : user.sub;
     const name = user.fullName || user.email?.split('@')[0] || 'Campus Peer';
 
+    // Mint a short-lived (4h) LiveKit access token with room join and media publish/subscribe grants.
     const at = new AccessToken(apiKey, apiSecret, {
       identity,
       name,
@@ -154,6 +168,7 @@ export class ChatController {
     return { token: await at.toJwt(), identity };
   }
 
+  /** Lists standalone campus channels accessible to the authenticated user. */
   @Get('channels')
   @UseGuards(JwtAuthGuard)
   async getChannels(@CurrentUser() user: AuthenticatedUser) {
@@ -163,6 +178,7 @@ export class ChatController {
     return this.chatService.getUserChannels(user.sub);
   }
 
+  /** Lists all 1-to-1 direct message conversations for the authenticated user, with peer profile info. */
   @Get('direct')
   @UseGuards(JwtAuthGuard)
   async getDirectChats(@CurrentUser() user: AuthenticatedUser) {
@@ -172,6 +188,7 @@ export class ChatController {
     return this.chatService.getDirectConversations(user.sub);
   }
 
+  /** Opens an existing 1-to-1 direct conversation or creates a new one with a target user. */
   @Post('direct')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
@@ -185,6 +202,7 @@ export class ChatController {
     return this.chatService.startDirectChat(user.sub, dto);
   }
 
+  /** Creates a new standalone campus channel and assigns the creator as its admin. */
   @Post('channels')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -198,6 +216,7 @@ export class ChatController {
     return this.chatService.createChannel(user.sub, dto.name, dto.description);
   }
 
+  /** Fetches the most recent messages in a channel after verifying channel read access. */
   @Get('channels/:channelId/messages')
   @UseGuards(JwtAuthGuard)
   async getMessages(
@@ -234,6 +253,7 @@ export class ChatController {
       fileFilter: (req, file, cb) => {
         const ext = extname(file.originalname).toLowerCase();
         const baseMime = (file.mimetype || '').split(';')[0].trim().toLowerCase();
+        // Why: Enforce both extension and MIME allowlists so renamed executables or HTML/SVG scripts are blocked.
         if (!ALLOWED_EXTENSIONS.has(ext) || !ALLOWED_MIME_TYPES.has(baseMime)) {
           SecurityAuditService.recordEvent({
             type: 'SUSPICIOUS_UPLOAD',
@@ -257,9 +277,11 @@ export class ChatController {
     }
 
     if (user?.sub) {
+      // Track who uploaded this filename so they can preview it before a chat message links to it.
       this.chatService.registerPendingUpload?.(file.filename, user.sub);
     }
 
+    // Step 1: Classify the uploaded MIME type into a normalized UI attachment category.
     let fileType = 'DOCUMENT';
     if (file.mimetype.startsWith('image/')) {
       fileType = 'IMAGE';
@@ -294,6 +316,7 @@ export class ChatController {
       : null;
 
     if (cloudResult) {
+      // Why: Cloudinary raw PDFs/docs may need the authenticated backend proxy for proper inline headers.
       const isPdfOrDoc = fileType === 'PDF' || fileType === 'DOCUMENT';
       const resolvedUrl =
         this.cloudStorage?.resolveDeliveryUrl?.(
@@ -353,11 +376,13 @@ export class ChatController {
     @CurrentUser() user?: AuthenticatedUser,
     @Query('download') download?: string,
   ) {
+    // Step 1: Reject path traversal attempts by ensuring the filename has no directory components.
     const safeName = basename(filename);
     if (!safeName || safeName !== filename || filename.includes('..')) {
       return res.status(400).send('Invalid file name');
     }
 
+    // Step 2: Verify the caller is authorized to view this file (DM, channel, profile, or academic record).
     if (user?.sub && typeof this.chatService.assertFileAccess === 'function') {
       await this.chatService.assertFileAccess(safeName, user.sub);
     }
@@ -388,6 +413,7 @@ export class ChatController {
       '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
     };
 
+    // Step 3: Set security headers; sandbox untrusted document types so scripts cannot execute inline.
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (!isSafeInline || forceDownload) {
       res.setHeader('Content-Security-Policy', 'sandbox');
@@ -398,11 +424,13 @@ export class ChatController {
       res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
     }
 
+    // Step 4: Serve directly from local disk if the file exists inside the canonical upload directory.
     const filePath = resolve(uploadDir, safeName);
     if (filePath.startsWith(`${uploadDir}${sep}`) && existsSync(filePath)) {
       return res.sendFile(filePath);
     }
 
+    // Step 5: Fall back to PostgreSQL `storedChatFile` bytes (survives ephemeral container restarts).
     const stored = await this.chatService.getStoredChatFile(safeName);
     if (stored?.data) {
       const resolvedMime =
@@ -428,6 +456,7 @@ export class ChatController {
           )
         : null;
     if (repairedUrl) {
+      // Step 6: Legacy Gmail attachment fallback — fetch bytes from Cloudinary or repaired URL.
       let bytes: Buffer | null = null;
       let resolvedMime = extMimeMap[ext] || 'application/octet-stream';
       if (repairedUrl.includes('cloudinary.com')) {
@@ -487,6 +516,7 @@ export class ChatController {
       throw new BadRequestException('url query parameter is required');
     }
 
+    // Step 1: Parse and validate URL syntax and HTTP/HTTPS protocol.
     let parsed: URL;
     try {
       parsed = new URL(trimmed);
@@ -498,6 +528,7 @@ export class ChatController {
       throw new BadRequestException('Unsupported URL protocol');
     }
 
+    // Step 2: SSRF protection — block loopback, link-local metadata, and private RFC1918 IP ranges.
     const host = parsed.hostname.toLowerCase();
     const isPrivateOrLocal =
       host === 'localhost' ||
@@ -521,6 +552,7 @@ export class ChatController {
       }
     })();
 
+    // Step 3: SSRF host allowlist — restrict proxying to trusted storage/document providers only.
     const isAllowedHost =
       host.endsWith('.cloudinary.com') ||
       host === 'cloudinary.com' ||
@@ -536,6 +568,7 @@ export class ChatController {
       throw new BadRequestException('External host is not in the campus file allowlist');
     }
 
+    // Step 4: Rewrite Google Drive/Docs view links into direct download endpoints.
     let targetUrl = parsed.toString();
     if (host === 'drive.google.com' || host === 'docs.google.com') {
       const fileMatch = parsed.pathname.match(/\/(?:file\/d|document\/d)\/([a-zA-Z0-9_-]+)/);
@@ -570,6 +603,7 @@ export class ChatController {
       '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     };
 
+    // Step 5: Fetch file bytes via Cloudinary signed helper, DB fallback, or direct upstream HTTP fetch.
     let bytes: Buffer | null = null;
     let contentType = extMimeMap[ext] || 'application/octet-stream';
 
@@ -630,6 +664,7 @@ export class ChatController {
       });
     }
 
+    // Step 6: Stream bytes back with nosniff and safe inline/attachment disposition headers.
     if (ext === '.pdf' && contentType.includes('application/octet-stream')) {
       contentType = 'application/pdf';
     }

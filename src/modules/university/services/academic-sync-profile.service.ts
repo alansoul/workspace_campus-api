@@ -1,3 +1,9 @@
+/**
+ * @file academic-sync-profile.service.ts
+ * @description Manages campus domain verification, Google Drive & Gmail 30-day academic sync, attachment storage, WhatsApp group chat ingestion, live subject catalogs, Lost & Found items, secure media uploads, and student profile/ID-card OCR verification.
+ * @architecture NestJS injectable service in the university module (`OnModuleInit` / `OnModuleDestroy`); uses `PrismaService` for persistence, `CloudStorageService` (R2/Cloudinary with DB/disk fallbacks) for binary assets, Google OAuth2/Drive/Gmail APIs, and Hugging Face / Gemini models for ID card OCR.
+ */
+
 import {
   BadRequestException,
   ForbiddenException,
@@ -32,6 +38,9 @@ import {
   WhatsAppSelectiveSyncDto,
 } from '../dto/university.dto.js';
 
+/**
+ * Consumer email domains rejected when enforcing verified institutional Google Workspace accounts.
+ */
 const PERSONAL_EMAIL_DOMAINS = new Set([
   'gmail.com',
   'yahoo.com',
@@ -44,6 +53,9 @@ const PERSONAL_EMAIL_DOMAINS = new Set([
   'live.com',
 ]);
 
+/**
+ * Recursive MIME part structure returned inside a Gmail `format=full` message payload.
+ */
 interface GmailMessagePart {
   mimeType?: string;
   filename?: string;
@@ -52,6 +64,9 @@ interface GmailMessagePart {
   parts?: GmailMessagePart[];
 }
 
+/**
+ * Lightweight attachment descriptor gathered before downloading file bytes from Gmail.
+ */
 interface ExtractedAttachmentMeta {
   attachmentId: string;
   filename: string;
@@ -59,6 +74,9 @@ interface ExtractedAttachmentMeta {
   size: number;
 }
 
+/**
+ * Parsed WhatsApp group bucket containing participants, message history, and an academic-relevance flag.
+ */
 export interface ParsedWhatsAppGroup {
   name: string;
   messageCount: number;
@@ -68,6 +86,9 @@ export interface ParsedWhatsAppGroup {
   messages: Array<{ sender: string; timestamp: string; text: string }>;
 }
 
+/**
+ * Resolves the public backend base URL (without trailing slash) for building file proxy URLs.
+ */
 function getBackendBaseUrl(): string {
   const raw =
     (process.env.BACKEND_URL || '').trim() ||
@@ -77,12 +98,16 @@ function getBackendBaseUrl(): string {
   return raw.replace(/\/+$/, '');
 }
 
+/**
+ * Validates user-supplied URLs, permitting only `/api/` paths, `http(s)://` links, or small image data URIs.
+ */
 function sanitizeUrl(raw?: string | null): string | null | undefined {
   if (raw === undefined) return undefined;
   const trimmed = (raw || '').trim();
   if (!trimmed) return null;
   if (trimmed.startsWith('/api/')) return trimmed;
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  // Why: Allow bounded inline image data URIs so avatars/photos can be materialized to cloud storage, while blocking script/SVG schemes.
   if (
     /^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(trimmed) &&
     trimmed.length <= 450_000
@@ -94,11 +119,17 @@ function sanitizeUrl(raw?: string | null): string | null | undefined {
   );
 }
 
+/**
+ * Extracts the lowercased domain portion of an email address, or an empty string if invalid.
+ */
 function extractEmailDomain(email?: string | null): string {
   const parts = (email || '').trim().toLowerCase().split('@');
   return parts.length === 2 ? parts[1] : '';
 }
 
+/**
+ * Checks whether `connectedDomain` matches `expectedDomain` directly or as a subdomain.
+ */
 function isDomainMatch(connectedDomain: string, expectedDomain: string): boolean {
   const a = connectedDomain.trim().toLowerCase();
   const b = expectedDomain.trim().toLowerCase();
@@ -106,11 +137,17 @@ function isDomainMatch(connectedDomain: string, expectedDomain: string): boolean
   return a === b || a.endsWith(`.${b}`);
 }
 
+/**
+ * Converts a URL-safe Base64 string (used by Gmail API) into a Node `Buffer`.
+ */
 function decodeBase64UrlToBuffer(raw: string): Buffer {
   const normalized = raw.replace(/-/g, '+').replace(/_/g, '/');
   return Buffer.from(normalized, 'base64');
 }
 
+/**
+ * Walks a Gmail MIME tree to collect plain/HTML body text and downloadable academic attachments.
+ */
 function extractTextAndAttachmentsFromGmailPayload(
   payload?: GmailMessagePart,
 ): { bodyText: string; attachments: ExtractedAttachmentMeta[] } {
@@ -118,6 +155,7 @@ function extractTextAndAttachmentsFromGmailPayload(
   let htmlParts: string[] = [];
   const attachments: ExtractedAttachmentMeta[] = [];
 
+  // Step 1: Traverse nested multipart nodes recursively, separating attachments from inline body content.
   const visit = (part?: GmailMessagePart) => {
     if (!part) return;
     const mime = (part.mimeType || '').toLowerCase();
@@ -146,6 +184,7 @@ function extractTextAndAttachmentsFromGmailPayload(
       if (mime === 'text/plain') {
         plainParts.push(text);
       } else if (mime === 'text/html') {
+        // Why: Strip style/script blocks and HTML tags when only HTML body parts exist.
         htmlParts.push(
           text
             .replace(/<style[\s\S]*?<\/style>/gi, ' ')
@@ -165,6 +204,7 @@ function extractTextAndAttachmentsFromGmailPayload(
 
   visit(payload);
 
+  // Step 2: Prefer plain-text sections over stripped HTML and cap body length for downstream regex/DB limits.
   const bodyText = (plainParts.join('\n').trim() || htmlParts.join('\n').trim()).slice(
     0,
     8000,
@@ -172,6 +212,9 @@ function extractTextAndAttachmentsFromGmailPayload(
   return { bodyText, attachments };
 }
 
+/**
+ * Infers a course code or academic subject label from email or document text.
+ */
 function guessSubjectFromText(text: string): string {
   const subjectPatterns: Array<[RegExp, string]> = [
     [/\b(cs\d{3}|ma\d{3}|ec\d{3}|de\d{3}|it\d{3}|ph\d{3}|cy\d{3}|hs\d{3})\b/i, 'Course'],
@@ -196,10 +239,15 @@ function guessSubjectFromText(text: string): string {
   return 'Academic';
 }
 
+/**
+ * Extracts a `YYYY-MM-DD` date string from common ISO, slash, or month-name formats in text.
+ */
 function extractDateStringFromText(text: string, fallbackDate: Date): string {
+  // Step 1: Prefer explicit ISO dates (YYYY-MM-DD).
   const isoMatch = text.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
   if (isoMatch) return isoMatch[1];
 
+  // Step 2: Check DD/MM/YYYY or DD-MM-YYYY formats.
   const slashMatch = text.match(/\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2})\b/);
   if (slashMatch) {
     const d = Number(slashMatch[1]);
@@ -210,6 +258,7 @@ function extractDateStringFromText(text: string, fallbackDate: Date): string {
     }
   }
 
+  // Step 3: Check natural-language day + month dates (e.g. "14 Oct 2026").
   const monthMatch = text.match(
     /\b(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[\s,]*(20\d{2})?\b/i,
   );
@@ -238,6 +287,10 @@ function extractDateStringFromText(text: string, fallbackDate: Date): string {
   return fallbackDate.toISOString().slice(0, 10);
 }
 
+/**
+ * Coordinates automatic campus email/Drive sync, WhatsApp group import, subject catalogs,
+ * Lost & Found management, asset uploads, and student profile/ID-card verification.
+ */
 @Injectable()
 export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(AcademicSyncProfileService.name);
@@ -246,12 +299,19 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
   private autoSyncInFlight = false;
   private readonly lastUserSyncAt = new Map<string, number>();
 
+  /**
+   * Injects Prisma database access and optional cloud object storage (R2/Cloudinary).
+   */
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly cloudStorage?: CloudStorageService,
   ) {}
 
+  /**
+   * Schedules the post-boot and recurring 30-minute academic sync timers outside test runs.
+   */
   onModuleInit() {
+    // Why: Avoid running background network syncs during automated tests or when explicitly disabled.
     if (
       process.env.VITEST ||
       process.env.NODE_ENV === 'test' ||
@@ -264,6 +324,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     this.autoSyncBootTimer = setTimeout(() => {
       void this.runAutomaticWorkspaceSync();
     }, 12_000);
+    // Why: unref() lets the Node process exit cleanly without waiting for background timers.
     this.autoSyncBootTimer.unref?.();
 
     // 2. Keep all connected Gmail & Drive notices/exams/assignments/PDFs fresh every 30 minutes
@@ -273,6 +334,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     this.autoSyncInterval.unref?.();
   }
 
+  /**
+   * Clears active background sync timers when the NestJS module shuts down.
+   */
   onModuleDestroy() {
     if (this.autoSyncBootTimer) {
       clearTimeout(this.autoSyncBootTimer);
@@ -284,6 +348,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     }
   }
 
+  /**
+   * Resolves Gmail OAuth client credentials from environment variables, stripping wrapping quotes.
+   */
   private getGmailEnvCreds() {
     const clean = (v?: string) => (v ? v.replace(/^"|"$/g, '').trim() : '');
     return {
@@ -293,6 +360,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     };
   }
 
+  /**
+   * Resolves Google Drive OAuth client credentials, falling back to Gmail or shared Google client vars.
+   */
   private getDriveEnvCreds() {
     const clean = (v?: string) => (v ? v.replace(/^"|"$/g, '').trim() : '');
     return {
@@ -307,6 +377,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     };
   }
 
+  /**
+   * Triggers a non-blocking background Gmail/Drive sync for a single user, throttled to once per 15 minutes.
+   */
   triggerBackgroundSyncForUser(userId: string, universityId?: string | null) {
     if (
       !userId ||
@@ -316,6 +389,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     ) {
       return;
     }
+    // Why: Rate-limit per-user background syncs in memory so frequent page loads do not hammer Google APIs.
     const now = Date.now();
     const prev = this.lastUserSyncAt.get(userId) || 0;
     if (now - prev < 15 * 60 * 1000) return;
@@ -328,6 +402,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     });
   }
 
+  /**
+   * Runs Gmail and Google Drive syncs for one student using their stored OAuth integration tokens.
+   */
   async syncSingleUserIntegrations(
     userId: string,
     explicitUniversityId?: string | null,
@@ -337,6 +414,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       return { gmailSynced: false, driveSynced: false };
     }
 
+    // Step 1: Load the user's campus context and stored OAuth credentials in parallel.
     const [user, creds] = await Promise.all([
       this.prisma.user.findUnique({
         where: { id: userId },
@@ -355,6 +433,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     let gmailSynced = false;
     let driveSynced = false;
 
+    // Step 2: Sync the last 30 days of Gmail messages if a Gmail integration is present.
     const gmailCred = creds.find((c: any) => c.provider === 'google_gmail');
     if (gmailCred && (gmailCred.accessToken || gmailCred.refreshToken)) {
       try {
@@ -374,6 +453,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       }
     }
 
+    // Step 3: Sync recent PDFs/Docs from Google Drive if a Drive integration is present.
     const driveCred = creds.find((c: any) => c.provider === 'google_drive');
     if (driveCred && (driveCred.accessToken || driveCred.refreshToken)) {
       try {
@@ -392,16 +472,21 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       }
     }
 
+    // Step 4: Record sync time so triggerBackgroundSyncForUser skips redundant runs.
     this.lastUserSyncAt.set(userId, Date.now());
     return { gmailSynced, driveSynced };
   }
 
+  /**
+   * Periodically sweeps up to 40 connected users and refreshes their Gmail and Drive academic feeds.
+   */
   async runAutomaticWorkspaceSync(): Promise<{
     ran: boolean;
     usersProcessed: number;
     gmailSyncedCount: number;
     driveSyncedCount: number;
   }> {
+    // Why: Mutex flag prevents overlapping sync sweeps if a previous sweep takes longer than expected.
     if (this.autoSyncInFlight) {
       return { ran: false, usersProcessed: 0, gmailSyncedCount: 0, driveSyncedCount: 0 };
     }
@@ -416,6 +501,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     let driveSyncedCount = 0;
 
     try {
+      // Step 1: Deduplicate user IDs with connected Google integrations (capped at 40 rows per sweep).
       const integrations = await integrationRepo.findMany({
         where: { provider: { in: ['google_gmail', 'google_drive'] } },
         select: { userId: true },
@@ -425,6 +511,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
         new Set((integrations || []).map((row: any) => row.userId).filter(Boolean)),
       ) as string[];
 
+      // Step 2: Sync each user sequentially to avoid bursting external Google API quotas.
       for (const uid of uniqueUserIds) {
         usersProcessed += 1;
         const result = await this.syncSingleUserIntegrations(uid);
@@ -444,6 +531,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       );
       return { ran: false, usersProcessed, gmailSyncedCount, driveSyncedCount };
     } finally {
+      // Why: Always release the in-flight lock so the next scheduled interval can proceed.
       this.autoSyncInFlight = false;
     }
   }
@@ -452,6 +540,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
   // 1. INSTITUTIONAL DOMAIN VALIDATION (STRICT CAMPUS MATCH)
   // ==========================================================
 
+  /**
+   * Collects allowed campus email domains for a user from `UniversityDomain` records and their own non-personal email.
+   */
   async getUniversityExpectedDomains(
     userId: string,
     universityId?: string | null,
@@ -464,6 +555,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     const targetUniId = universityId || user?.universityId || null;
     const domainsSet = new Set<string>();
 
+    // Step 1: Load configured institutional domains for the student's university.
     if (targetUniId) {
       const uniDomains = await this.prisma.universityDomain.findMany({
         where: { universityId: targetUniId },
@@ -474,6 +566,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       }
     }
 
+    // Step 2: Also allow the user's own account domain if it is not a consumer email provider.
     const userDomain = extractEmailDomain(user?.email);
     if (userDomain && !PERSONAL_EMAIL_DOMAINS.has(userDomain)) {
       domainsSet.add(userDomain);
@@ -485,6 +578,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     };
   }
 
+  /**
+   * Ensures a connected Google account belongs to the student's institutional campus domain (and rejects personal webmail).
+   */
   async assertInstitutionalDomainMatch(
     userId: string,
     connectedEmail?: string | null,
@@ -518,6 +614,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       return { verified: true, connectedDomain, expectedDomains };
     }
 
+    // Why: Even without configured tenant domains, block consumer addresses like gmail.com from Academic Sync.
     if (PERSONAL_EMAIL_DOMAINS.has(connectedDomain)) {
       throw new ForbiddenException(
         `Academic Sync only permits verified university Google Workspace emails. "${connectedEmail}" is a personal address.`,
@@ -531,6 +628,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
   // 2. GOOGLE DRIVE OAUTH CREDENTIALS & SYNC (MCP CONNECTOR 2)
   // ==========================================================
 
+  /**
+   * Fetches the stored `google_drive` integration record for a student.
+   */
   async getUserDriveCredential(userId: string) {
     return (this.prisma as any).universityIntegration.findUnique({
       where: {
@@ -542,6 +642,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     });
   }
 
+  /**
+   * Validates institutional domain ownership and upserts Google Drive OAuth tokens in the database.
+   */
   async saveDriveCredentials(
     userId: string,
     tokens: {
@@ -552,6 +655,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       universityId?: string;
     },
   ) {
+    // Step 1: Reject non-institutional Google accounts before persisting tokens.
     if (tokens.email) {
       await this.assertInstitutionalDomainMatch(
         userId,
@@ -564,6 +668,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       ? new Date(Date.now() + tokens.expiresIn * 1000)
       : undefined;
 
+    // Step 2: Upsert tokens keyed by (userId, 'google_drive'), preserving existing refreshToken when omitted.
     return (this.prisma as any).universityIntegration.upsert({
       where: {
         userId_provider: {
@@ -590,6 +695,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     });
   }
 
+  /**
+   * Removes the student's stored Google Drive OAuth credentials.
+   */
   async disconnectDrive(userId: string) {
     const repo = (this.prisma as any).universityIntegration;
     if (repo?.deleteMany) {
@@ -600,6 +708,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     return { disconnected: true };
   }
 
+  /**
+   * Exchanges a Google OAuth2 refresh token for a new access token, returning `null` on failure.
+   */
   private async refreshGoogleTokenWithEnv(
     refreshToken: string,
     clientId: string,
@@ -625,6 +736,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     }
   }
 
+  /**
+   * Lists the student's recent academic documents from Google Drive and syncs them into Prisma `Note` rows.
+   */
   async runDriveSync(
     userId: string,
     universityId: string,
@@ -632,6 +746,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     semester = 1,
     oauthCreds?: { clientId: string; clientSecret: string },
   ) {
+    // Step 1: Verify campus context and confirm the student has connected Google Drive.
     if (!universityId) {
       throw new BadRequestException('Institutional university workspace required.');
     }
@@ -651,6 +766,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       await this.assertInstitutionalDomainMatch(userId, credential.email, universityId);
     }
 
+    // Step 2: Query Drive v3 for the 40 most recently modified non-trashed PDFs, Docs, Slides, and Office files.
     let accessToken = credential.accessToken as string;
     const driveUrl =
       'https://www.googleapis.com/drive/v3/files?' +
@@ -665,6 +781,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       headers: { Authorization: `Bearer ${accessToken}` },
     });
 
+    // Step 3: Refresh an expired access token on HTTP 401 and retry the Drive listing once.
     if (listRes.status === 401 && credential.refreshToken && oauthCreds) {
       const refreshed = await this.refreshGoogleTokenWithEnv(
         credential.refreshToken,
@@ -709,9 +826,11 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     const backendUrl = getBackendBaseUrl();
     const createdOrUpdated: any[] = [];
 
+    // Step 4: Upsert each Drive file as a Note pointing to our authenticated proxy download route.
     for (const file of files) {
       const cleanTitle = (file.name || 'Academic Document').slice(0, 145);
       const inferredSubject = guessSubjectFromText(cleanTitle);
+      // Why: Proxy URL keeps Google OAuth tokens server-side while letting enrolled peers download synced notes.
       const proxyUrl = `${backendUrl}/api/universities/drive/files/${encodeURIComponent(file.id)}/download`;
 
       const existing = await this.prisma.note.findFirst({
@@ -764,6 +883,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     };
   }
 
+  /**
+   * Downloads a file from the student's Google Drive (exporting native Google Docs/Slides as PDF).
+   */
   async fetchDriveFileBytes(
     userId: string,
     fileId: string,
@@ -774,6 +896,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       throw new ForbiddenException('Google Drive must be connected to open Drive files.');
     }
 
+    // Step 1: Fetch Drive file metadata (refreshing token once if expired) to learn its MIME type and name.
     let accessToken = credential.accessToken as string;
     let metaRes = await fetch(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType`,
@@ -807,6 +930,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     const meta = (await metaRes.json()) as { name?: string; mimeType?: string };
     const isGoogleDoc = (meta.mimeType || '').startsWith('application/vnd.google-apps.');
 
+    // Step 2: Native Google Workspace docs must use `/export`, whereas binary files use `?alt=media`.
     const downloadEndpoint = isGoogleDoc
       ? `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=application/pdf`
       : `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
@@ -818,6 +942,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       throw new NotFoundException('Unable to download file from Google Drive.');
     }
 
+    // Step 3: Buffer the response and sanitize the filename (appending `.pdf` for exported Docs).
     const arrayBuf = await fileRes.arrayBuffer();
     const rawName = (meta.name || 'drive-document').replace(/[^\w.\- ()]/g, '_');
     const fileName = isGoogleDoc && !rawName.toLowerCase().endsWith('.pdf')
@@ -835,6 +960,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
   // 3. GMAIL 30-DAY DEEP SYNC + AUTOMATIC PDF STORAGE & EXTRACTION
   // ==========================================================
 
+  /**
+   * Stores a binary attachment using persistent cloud storage first, falling back to PostgreSQL (`<=2MB`) and local disk.
+   */
   async storeDownloadedBinaryFile(input: {
     fileName: string;
     originalName: string;
@@ -877,6 +1005,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
             getBackendBaseUrl(),
           );
         }
+        // Why: Cloudinary PDF links are wrapped via the backend proxy so inline browser preview headers work reliably.
         const isPdf =
           cleanMime === 'application/pdf' ||
           input.fileName.toLowerCase().endsWith('.pdf');
@@ -925,6 +1054,10 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     return `${getBackendBaseUrl()}/api/chat/files/${encodeURIComponent(safeDiskName)}`;
   }
 
+  /**
+   * Syncs the last 30 days of campus Gmail messages, downloads attachments to persistent storage,
+   * and extracts structured Exam, Practical, Assignment, CampusEvent, and Notice records.
+   */
   async processGmailMessages30Days(input: {
     userId: string;
     universityId: string;
@@ -933,6 +1066,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     connectedEmail?: string | null;
     oauthCreds?: { clientId: string; clientSecret: string };
   }) {
+    // Step 1: Enforce institutional domain matching before reading mailbox contents.
     if (input.connectedEmail) {
       await this.assertInstitutionalDomainMatch(
         input.userId,
@@ -941,6 +1075,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       );
     }
 
+    // Step 2: Query Gmail API for up to 60 inbox messages from the last 30 days (retrying once on 401 token refresh).
     let accessToken = input.accessToken;
     const gmailQuery = encodeURIComponent('in:inbox newer_than:30d');
 
@@ -997,6 +1132,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       pdfs: 0,
     };
 
+    // Step 3: Fetch each message's full MIME payload, clean text, and classify its academic category.
     for (const msg of messages) {
       const detailRes = await fetch(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=full`,
@@ -1065,6 +1201,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       else if (isEvent) actionType = 'EVENT';
       else if (isTimetable) actionType = 'TIMETABLE_UPDATE';
 
+      // Step 4: Check existing Prisma rows in parallel for idempotent deduplication and broken-attachment repair.
       const [existingExam, existingPractical, existingAssignment, existingEvent, existingNotice] =
         input.universityId
           ? await Promise.all([
@@ -1094,6 +1231,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
             ])
           : [null, null, null, null, null];
 
+      // Why: Ephemeral local file URLs (/api/chat/files/) or inline data URIs are repaired to persistent cloud URLs on resync.
       const isDeadAttachment = (url?: string | null) =>
         !url ||
         url.includes('/api/chat/files/') ||
@@ -1109,6 +1247,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
           !existingNotice ||
           isDeadAttachment(existingNotice.attachmentUrl));
 
+      // Step 5: Download up to 2 PDF / document / image attachments into persistent storage when new or broken.
       // Download up to 2 PDF / document / image attachments into persistent cloud storage ONLY when new or needing repair
       const savedAttachments: Array<{
         name: string;
@@ -1159,6 +1298,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
 
       const primaryAtt = savedAttachments[0];
 
+      // Step 6: Persist extracted academic entities scoped to universityId and repair any dead attachment URLs.
       // Persist structured DB entities scoped to universityId (and repair dead ephemeral /api/chat/files URLs on existing rows)
       if (input.universityId) {
         if (isExam) {
@@ -1334,6 +1474,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
         }
       }
 
+      // Step 7: Sync personal calendar events for event emails and append normalized item to response updates.
       if (isEvent) {
         await (this.prisma as any).syncedExternalEvent.upsert({
           where: {
@@ -1411,6 +1552,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
   // 4. WHATSAPP SELECTIVE GROUP CHAT PARSER & INGESTION
   // ==========================================================
 
+  /**
+   * Parses a raw WhatsApp `.txt` chat export into group buckets, filtering out personal 1:1 DMs.
+   */
   parseWhatsAppExportIntoGroups(rawText: string): {
     groups: ParsedWhatsAppGroup[];
     personalChatsExcluded: number;
@@ -1443,12 +1587,14 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       return chatBuckets.get(key)!;
     };
 
+    // Step 1: Match standard WhatsApp export timestamps, optional section headers, and group-event lines.
     const msgLineRegex =
       /^\[?(\d{1,2}[/-]\d{1,2}[/-]\d{2,4},?\s+\d{1,2}:\d{2}(?:\s*[ap]m)?)\]?\s*[-–]\s*([^:]+):\s*(.+)$/i;
     const headerGroupRegex =
       /^(?:===|---|##)?\s*(?:Group|Chat)\s*:\s*([^=\-#\r\n]+?)(?:===|---)?$/i;
     const createdGroupRegex = /created group\s+"([^"]+)"|changed the subject .* to\s+"([^"]+)"/i;
 
+    // Step 2: Walk each line sequentially, appending multi-line text onto the preceding message.
     for (const rawLine of lines) {
       const line = rawLine.trim();
       if (!line) continue;
@@ -1493,6 +1639,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     const groups: ParsedWhatsAppGroup[] = [];
     let personalChatsExcluded = 0;
 
+    // Step 3: Exclude personal 1:1 chats and flag buckets containing academic announcements.
     for (const bucket of chatBuckets.values()) {
       const lowerName = bucket.name.toLowerCase();
       const looksLikeGroup =
@@ -1530,6 +1677,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     return { groups, personalChatsExcluded };
   }
 
+  /**
+   * Previews parsed WhatsApp groups or selectively imports academic messages into Exam, Assignment, Event, and Notice tables.
+   */
   async parseAndSyncWhatsApp(
     userId: string,
     universityId: string,
@@ -1539,6 +1689,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       throw new BadRequestException('Institutional university workspace required.');
     }
 
+    // Step 1: Parse the raw export into group buckets; return immediately if caller only wants a preview.
     const { groups, personalChatsExcluded } = this.parseWhatsAppExportIntoGroups(
       dto.rawText,
     );
@@ -1557,6 +1708,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       };
     }
 
+    // Step 2: Restrict ingestion to the student's selected groups (or all parsed groups if none specified).
     const selectedSet = new Set(
       (dto.selectedGroups && dto.selectedGroups.length > 0
         ? dto.selectedGroups
@@ -1573,6 +1725,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     let examsCreated = 0;
     let assignmentsCreated = 0;
 
+    // Step 3: Scan messages in chosen groups, classify academic items, and deduplicate via deterministic SHA-1 hashes.
     for (const grp of chosenGroups) {
       for (const msg of grp.messages) {
         const text = msg.text.trim();
@@ -1595,6 +1748,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
 
         if (!isNotice) continue;
 
+        // Why: Deterministic hash ensures re-uploading the same WhatsApp chat export does not duplicate records.
         const hash = crypto
           .createHash('sha1')
           .update(`${grp.name}:${msg.sender}:${text.slice(0, 160)}`)
@@ -1718,6 +1872,10 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
   // 5. LIVE SUBJECT CATALOG CRUD + TIMETABLE/DB AGGREGATION
   // ==========================================================
 
+  /**
+   * Lists subjects for a branch/semester (auto-deriving from the latest timetable when empty)
+   * and enriches each subject with assignment, note, attendance, and next-exam stats.
+   */
   async getSubjects(
     universityId: string,
     userId: string,
@@ -1728,12 +1886,14 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     const semNum = Number(semester) || 1;
     const cleanBranch = (branch || 'CSE').trim().toUpperCase();
 
+    // Step 1: Fetch existing subject catalog entries for this branch and semester.
     let catalog: any[] = await (this.prisma as any).subjectCatalog.findMany({
       where: { universityId, branch: cleanBranch, semester: semNum },
       orderBy: [{ code: 'asc' }, { name: 'asc' }],
     });
 
     // If SubjectCatalog is empty for this branch/sem, auto-derive dynamically from saved Timetable (never hardcoded!)
+    // Step 2: Derive subjects from timetable slots and persist them when the catalog has not been populated yet.
     if (catalog.length === 0) {
       const timetable = await (this.prisma as any).timetable.findFirst({
         where: {
@@ -1816,6 +1976,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       }
     }
 
+    // Step 3: Load related academic records in parallel and aggregate per-subject metrics.
     const [assignments, notes, attendance, exams] = await Promise.all([
       (this.prisma as any).assignment.findMany({ where: { universityId } }),
       this.prisma.note.findMany({ where: { universityId } }),
@@ -1828,6 +1989,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     return catalog.map((sub: any) => {
       const subLower = sub.name.toLowerCase();
       const codeLower = sub.code.toLowerCase();
+      // Why: Match related records flexibly by exact subject name, course code, or first keyword.
       const match = (s?: string | null) => {
         const val = (s || '').toLowerCase();
         return val === subLower || val.includes(codeLower) || val.includes(subLower.split(' ')[0]);
@@ -1856,6 +2018,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     });
   }
 
+  /**
+   * Creates or updates a manual subject entry in the university's `SubjectCatalog`.
+   */
   async createSubject(universityId: string, dto: CreateSubjectDto) {
     if (!universityId) {
       throw new BadRequestException('Institutional university workspace required.');
@@ -1899,6 +2064,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     });
   }
 
+  /**
+   * Updates mutable fields on an existing university-scoped subject catalog entry.
+   */
   async updateSubject(id: string, universityId: string, dto: UpdateSubjectDto) {
     const existing = await (this.prisma as any).subjectCatalog.findFirst({
       where: { id, universityId },
@@ -1920,6 +2088,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     });
   }
 
+  /**
+   * Deletes a subject catalog entry within the caller's university workspace.
+   */
   async deleteSubject(id: string, universityId: string) {
     const deleted = await (this.prisma as any).subjectCatalog.deleteMany({
       where: { id, universityId },
@@ -1932,6 +2103,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
   // 6. ENHANCED LOST & FOUND (PHOTOS, FILTERS, STUDENT DETAILS)
   // ==========================================================
 
+  /**
+   * Lists Lost & Found items for a university with optional status, category, and keyword search filters.
+   */
   async listLostFound(
     universityId: string,
     filters?: { status?: string; category?: string; search?: string },
@@ -1960,6 +2134,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     });
   }
 
+  /**
+   * Creates a Lost & Found item, sanitizing its photo URL and uploading any inline data URI to cloud storage.
+   */
   async createLostFoundEnhanced(
     universityId: string,
     reporterId: string,
@@ -1973,6 +2150,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       month: 'short',
       day: 'numeric',
     });
+    // Step 1: Validate photoUrl and materialize inline base64 images into persistent storage when available.
     const sanitizedPhoto = sanitizeUrl(dto.photoUrl);
     const resolvedPhotoUrl =
       (await this.cloudStorage?.materializeUrlOrUploadDataUri?.(sanitizedPhoto, {
@@ -1998,6 +2176,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     });
   }
 
+  /**
+   * Updates Lost & Found status (`Found`, `Lost`, or `Claimed`), tracking resolution timestamp and claimant name.
+   */
   async updateLostFoundEnhanced(
     id: string,
     universityId: string,
@@ -2010,6 +2191,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     if (!existing) {
       throw new NotFoundException('Lost & Found item not found in your university workspace.');
     }
+    // Why: Stamp resolvedAt and claimant when marked Claimed, or clear resolvedAt if reopened.
     return (this.prisma as any).lostFoundItem.update({
       where: { id },
       data: {
@@ -2028,7 +2210,11 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
   // 7. SECURE ASSET UPLOAD + STUDENT PROFILE (ALL 10 SECTIONS + VERIFICATION)
   // ==========================================================
 
+  /**
+   * Decodes a Base64 upload, enforces kind-specific MIME/size limits (<=10MB), and stores it in cloud/DB/disk storage.
+   */
   async uploadUniversityAsset(userId: string, dto: UploadUniversityAssetDto) {
+    // Step 1: Strip any data-URI prefix, decode Base64, and enforce non-empty <= 10MB payload bounds.
     const cleanBase64 = (dto.base64Data || '')
       .replace(/^data:.*?;base64,/, '')
       .replace(/[\r\n\s]/g, '');
@@ -2041,6 +2227,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       throw new BadRequestException('Uploaded file exceeds 10MB size limit.');
     }
 
+    // Step 2: Enforce allowed formats per asset kind (resumes require PDF; profile/ID assets require image or ID PDF).
     const mime = (dto.mimeType || '').toLowerCase();
     const isPdf = mime === 'application/pdf' || dto.fileName.toLowerCase().endsWith('.pdf');
     const isImage =
@@ -2060,6 +2247,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       throw new BadRequestException('Unsupported file format. Please upload JPG, PNG, WEBP, or PDF.');
     }
 
+    // Step 3: Route the asset into its domain sub-bucket with a collision-resistant filename.
     const prefixMap: Record<string, string> = {
       lost_found_photo: 'lostfound',
       student_id_front: 'idcard-front',
@@ -2109,6 +2297,9 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     };
   }
 
+  /**
+   * Computes a weighted 0–100 completeness score across identity, verification, skills, portfolio, and resume fields.
+   */
   private computeProfileCompleteness(profile: any): number {
     let score = 0;
     if (profile.fullName) score += 10;
@@ -2127,7 +2318,12 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     return Math.min(100, score);
   }
 
+  /**
+   * Loads the authenticated student's full profile, auto-provisioning defaults on first access
+   * and transitioning past-due approvals to `EXPIRED`.
+   */
   async getMyStudentProfile(userId: string, universityId?: string | null) {
+    // Step 1: Load core account metadata to seed defaults and attach account summary fields.
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -2143,6 +2339,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     });
     if (!user) throw new NotFoundException('User not found.');
 
+    // Step 2: Fetch the StudentProfile row, or create a seeded baseline profile if none exists yet.
     let profile = await (this.prisma as any).studentProfile.findUnique({
       where: { userId },
     });
@@ -2178,6 +2375,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       profile.verificationExpiresAt &&
       new Date(profile.verificationExpiresAt).getTime() < Date.now()
     ) {
+      // Why: Automatically expire student verification badges once their academic validity window lapses.
       profile = await (this.prisma as any).studentProfile.update({
         where: { userId },
         data: { verificationStatus: 'EXPIRED' },
@@ -2196,6 +2394,10 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     };
   }
 
+  /**
+   * Validates URLs, flattens categorized skills, materializes uploaded data URIs,
+   * recalculates completeness, and updates both `StudentProfile` and core `User` fields.
+   */
   async upsertMyStudentProfile(
     userId: string,
     universityId: string | null | undefined,
@@ -2203,6 +2405,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
   ) {
     const existing = await this.getMyStudentProfile(userId, universityId);
 
+    // Step 1: Sanitize all user-supplied links inside socialLinksJson and portfolioJson.
     const validatedSocials: Record<string, unknown> | undefined = dto.socialLinksJson
       ? Object.fromEntries(
           Object.entries(dto.socialLinksJson).map(([k, v]) => {
@@ -2241,6 +2444,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
         }))
       : undefined;
 
+    // Step 2: Derive a flat deduplicated `skills[]` array when structured `skillsJson` categories are edited.
     const flatSkills =
       dto.skills ??
       (dto.skillsJson
@@ -2256,6 +2460,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
           )
         : undefined);
 
+    // Step 3: Materialize any inline data-URI images/PDFs into persistent cloud storage before saving.
     const materializedAvatar =
       dto.avatarUrl !== undefined
         ? await this.cloudStorage?.materializeUrlOrUploadDataUri?.(
@@ -2378,6 +2583,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       }),
     };
 
+    // Step 4: Recompute profile completeness and persist StudentProfile updates.
     const completenessScore = this.computeProfileCompleteness({
       ...existing,
       ...nextPayload,
@@ -2419,6 +2625,10 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     };
   }
 
+  /**
+   * Runs vision OCR across uploaded ID card images/PDFs (trying Hugging Face first, then Gemini models)
+   * and returns extracted identity fields or a manual-review fallback.
+   */
   private async runIdCardOcr(
     frontUrl?: string | null,
     backUrl?: string | null,
@@ -2428,6 +2638,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
     const parts: any[] = [];
 
+    // Step 1: Load uploaded front/back card bytes from inline data URIs, StoredChatFile DB, or remote HTTPS URLs.
     for (const url of [frontUrl, backUrl].filter(Boolean) as string[]) {
       if (url.startsWith('data:') && url.includes(';base64,')) {
         const header = url.slice(5, url.indexOf(';base64,')).trim() || 'image/jpeg';
@@ -2481,6 +2692,7 @@ export class AcademicSyncProfileService implements OnModuleInit, OnModuleDestroy
       }
     }
 
+    // Step 2: Run vision OCR when card bytes and at least one AI provider key are available.
     if (parts.length > 0 && (hfKey || apiKey)) {
       const prompt = `Extract student identity fields carefully from the uploaded university ID card image(s). Read the exact printed student name and roll/enrollment number visible on the card — do NOT copy any external name.
 Return ONLY raw JSON (no markdown):
@@ -2493,6 +2705,7 @@ Return ONLY raw JSON (no markdown):
   "confidence": "HIGH" | "MEDIUM" | "LOW"
 }`;
 
+      // Step 2a: Try Hugging Face vision inference on the front card first.
       if (hfKey) {
         try {
           const primaryPart = parts[0]?.inlineData;
@@ -2523,6 +2736,7 @@ Return ONLY raw JSON (no markdown):
         }
       }
 
+      // Step 2b: Cascade through top candidate Gemini vision models, recording health via markGeminiModelResult.
       if (apiKey) {
         const candidateModels = await probeAndSelectGeminiModels(apiKey, {
           probeIfUncached: false,
@@ -2566,6 +2780,7 @@ Return ONLY raw JSON (no markdown):
       }
     }
 
+    // Step 3: Fall back to manual Campus Admin review when OCR is unavailable or fails.
     // Do NOT fabricate account fullName as if OCR read it from the physical card
     return {
       fullName: '',
@@ -2577,11 +2792,15 @@ Return ONLY raw JSON (no markdown):
     };
   }
 
+  /**
+   * Submits a student's university ID card for Campus Admin verification after running OCR name matching.
+   */
   async submitStudentVerification(
     userId: string,
     universityId: string | null | undefined,
     dto: SubmitStudentVerificationDto,
   ) {
+    // Step 1: Resolve front/back ID card URLs and require at least the front image/PDF.
     const existing = await this.getMyStudentProfile(userId, universityId);
     const frontUrl = sanitizeUrl(dto.idCardFrontUrl) ?? existing.idCardFrontUrl;
     const backUrl = sanitizeUrl(dto.idCardBackUrl) ?? existing.idCardBackUrl;
@@ -2592,6 +2811,7 @@ Return ONLY raw JSON (no markdown):
       );
     }
 
+    // Step 2: Run OCR on the uploaded card(s) and flag any mismatch against the student's profile name.
     const ocrRaw = await this.runIdCardOcr(frontUrl, backUrl, {
       fullName: dto.fullName || existing.fullName,
       enrollmentNumber: dto.enrollmentNumber || existing.enrollmentNumber,
@@ -2617,6 +2837,7 @@ Return ONLY raw JSON (no markdown):
         ? `ID card uploaded and OCR verified ("${detectedName}"). Queued for final Campus Admin approval.`
         : 'ID card uploaded and queued for Campus Admin review (Admin Console -> Student Verifications).';
 
+    // Step 3: Save OCR metadata and move the profile into the PENDING admin review queue.
     const updated = await (this.prisma as any).studentProfile.update({
       where: { userId },
       data: {
@@ -2635,12 +2856,17 @@ Return ONLY raw JSON (no markdown):
     return updated;
   }
 
+  /**
+   * Returns a privacy-filtered public view of a student profile, enforcing `PRIVATE` and `CAMPUS_ONLY` access rules
+   * and stripping sensitive ID-card documents and conditional contact/academic fields.
+   */
   async getPublicStudentProfile(
     targetUserId: string,
     viewerUserId: string,
     viewerUniversityId?: string | null,
     viewerRole?: string | null,
   ) {
+    // Step 1: Load target profile along with minimal university membership fields.
     const profile = await (this.prisma as any).studentProfile.findUnique({
       where: { userId: targetUserId },
       include: {
@@ -2660,6 +2886,7 @@ Return ONLY raw JSON (no markdown):
       throw new NotFoundException('Student profile not found.');
     }
 
+    // Step 2: Enforce visibility controls unless the viewer is the profile owner or a platform/campus admin.
     const isOwner = targetUserId === viewerUserId;
     const isAdmin = ['ADMIN', 'CAMPUS_ADMIN', 'SUPER_ADMIN', 'SUPPORT_OPERATOR'].includes(
       viewerRole || '',
@@ -2679,6 +2906,7 @@ Return ONLY raw JSON (no markdown):
       }
     }
 
+    // Step 3: Return public projection while respecting per-field privacy toggles and hiding ID documents.
     // Strictly scrub private ID documents, OCR payloads, and enrollment numbers from public views
     return {
       userId: profile.userId,

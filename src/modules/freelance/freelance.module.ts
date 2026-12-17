@@ -1,3 +1,8 @@
+/**
+ * @file freelance.module.ts
+ * @description NestJS feature module wiring together all freelance marketplace controllers, services, and cross-module dependencies in Northstar Campus.
+ * @architecture Imports `IamModule` (JWT guards/auth) and `ChatModule` (pre-hire messaging), registers 7 controllers and 8 domain services + `PrismaService`, and exports the freelance services for reuse.
+ */
 import { Module } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service.js';
 import { ChatModule } from '../chat/chat.module.js';
@@ -18,6 +23,7 @@ import { ContractsService } from './services/contracts.service.js';
 import { ServicesMarketplaceService } from './services/services-marketplace.service.js';
 import { WorkflowGrowthService } from './services/workflow-growth.service.js';
 
+/** Bundles the legacy gig endpoints, unified job/service marketplaces, contracts, profiles, organizations, and growth workflows. */
 @Module({
   imports: [IamModule, ChatModule],
   controllers: [

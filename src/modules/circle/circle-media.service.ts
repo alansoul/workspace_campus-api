@@ -1,3 +1,9 @@
+/**
+ * @file circle-media.service.ts
+ * @description Implements GIF search (Tenor, Giphy, and curated fallback), built-in & custom stickers, and interactive channel polls.
+ * @architecture Called by `CircleMediaController`; stores custom stickers and poll records via `PrismaService` (`circleSticker`, `chatPoll`, `chatPollVote`, `user`), enforces channel access and formatting via `ChatService`, emits WebSocket updates via `ChatGateway`, and fetches external GIFs from Tenor/Giphy when API keys are configured.
+ */
+
 import {
   BadRequestException,
   ForbiddenException,
@@ -9,6 +15,7 @@ import { ChatGateway } from '../chat/chat.gateway.js';
 import { ChatService } from '../chat/chat.service.js';
 import type { CreatePollDto, CreateStickerDto } from './dto/circle.dto.js';
 
+/** Normalized GIF result returned to chat composers regardless of upstream provider. */
 export interface CircleGifItem {
   id: string;
   title: string;
@@ -19,6 +26,7 @@ export interface CircleGifItem {
   tags: string[];
 }
 
+/** Metadata for a pre-bundled emoji/badge sticker included in default Circle packs. */
 export interface BuiltinStickerItem {
   id: string;
   packId: string;
@@ -29,6 +37,7 @@ export interface BuiltinStickerItem {
   accentColor: string;
 }
 
+/** Curated fallback GIF library used when Tenor/Giphy API keys are absent or offline. */
 const CURATED_GIF_LIBRARY: CircleGifItem[] = [
   {
     id: 'gif-gg-launch',
@@ -104,6 +113,7 @@ const CURATED_GIF_LIBRARY: CircleGifItem[] = [
   },
 ];
 
+/** Default built-in sticker packs bundled directly with Circle. */
 const BUILTIN_STICKERS: BuiltinStickerItem[] = [
   { id: 'stk-noted', packId: 'northstar-vibes', packName: 'Northstar Vibes', label: 'NOTED', emoji: '📝', bgColor: '#E7FCEB', accentColor: '#008069' },
   { id: 'stk-ship-it', packId: 'northstar-vibes', packName: 'Northstar Vibes', label: 'SHIP IT!', emoji: '🚀', bgColor: '#EEF2FF', accentColor: '#4F46E5' },
@@ -115,6 +125,9 @@ const BUILTIN_STICKERS: BuiltinStickerItem[] = [
   { id: 'stk-gg-well-played', packId: 'study-squad', packName: 'Study Squad', label: 'GG TEAM!', emoji: '🏆', bgColor: '#FEF9C3', accentColor: '#CA8A04' },
 ];
 
+/**
+ * Handles Circle rich media helpers: GIF lookups, sticker packs, and in-chat polls.
+ */
 @Injectable()
 export class CircleMediaService {
   constructor(
@@ -123,10 +136,14 @@ export class CircleMediaService {
     private readonly chatGateway: ChatGateway,
   ) {}
 
+  /**
+   * Searches for GIFs using Tenor first, Giphy second, and the curated local list as an offline/sandbox fallback.
+   */
   async searchGifs(query?: string, limit = 16): Promise<{ items: CircleGifItem[]; source: string }> {
     const q = query?.trim() || '';
     const safeLimit = Math.min(Math.max(limit, 1), 36);
 
+    // Step 1: Query Tenor v2 if an API key is configured (abort after 4s so the picker stays responsive).
     const tenorKey = process.env.TENOR_API_KEY?.trim();
     if (tenorKey) {
       try {
@@ -161,6 +178,7 @@ export class CircleMediaService {
       }
     }
 
+    // Step 2: Try Giphy if Tenor was unconfigured, failed, or returned no results.
     const giphyKey = process.env.GIPHY_API_KEY?.trim();
     if (giphyKey) {
       try {
@@ -195,6 +213,7 @@ export class CircleMediaService {
       }
     }
 
+    // Step 3: Filter the bundled curated GIF catalog when neither external API returned items.
     const lower = q.toLowerCase();
     const filtered = lower
       ? CURATED_GIF_LIBRARY.filter(
@@ -210,8 +229,12 @@ export class CircleMediaService {
     };
   }
 
+  /**
+   * Ensures custom sticker URLs only use safe uploaded chat paths, HTTPS, localhost dev URLs, or raster image data URIs.
+   */
   private validateStickerImageUrl(imageUrl: string): string {
     const trimmed = imageUrl.trim();
+    // Why: Reject javascript:/svg/arbitrary URLs to prevent XSS when rendering user-uploaded stickers.
     const allowed =
       /^\/api\/chat\/files\/[A-Za-z0-9._-]+$/i.test(trimmed) ||
       /^https:\/\/[^\s<>"]+$/i.test(trimmed) ||
@@ -226,6 +249,7 @@ export class CircleMediaService {
     return trimmed;
   }
 
+  /** Returns built-in sticker packs plus custom stickers created by the user or marked public. */
   async listStickers(userId: string) {
     const repo = (this.prisma as any).circleSticker;
     const custom = repo?.findMany
@@ -253,6 +277,7 @@ export class CircleMediaService {
     };
   }
 
+  /** Validates and saves a private custom sticker owned by the caller. */
   async createSticker(userId: string, dto: CreateStickerDto) {
     const imageUrl = this.validateStickerImageUrl(dto.imageUrl);
     const repo = (this.prisma as any).circleSticker;
@@ -272,6 +297,7 @@ export class CircleMediaService {
     });
   }
 
+  /** Deletes a custom sticker after verifying the caller owns it. */
   async deleteSticker(userId: string, stickerId: string) {
     const repo = (this.prisma as any).circleSticker;
     const existing = await repo?.findUnique?.({ where: { id: stickerId } });
@@ -285,7 +311,11 @@ export class CircleMediaService {
     return { deleted: true, id: stickerId };
   }
 
+  /**
+   * Validates poll options, creates a `POLL` chat message + `ChatPoll` options, and broadcasts it to the channel.
+   */
   async createPoll(userId: string, channelId: string, dto: CreatePollDto) {
+    // Step 1: Trim options, require at least 2 choices (max 8), and verify channel access.
     const question = dto.question.trim();
     const cleanedOptions = dto.options
       .map((o) => o.trim())
@@ -298,6 +328,7 @@ export class CircleMediaService {
 
     await this.chatService.assertChannelAccess(channelId, userId);
 
+    // Step 2: Post the parent POLL message first so the ChatPoll record can bind to `msg.id`.
     const user = (this.prisma as any).user?.findUnique
       ? await (this.prisma as any).user.findUnique({
           where: { id: userId },
@@ -320,6 +351,7 @@ export class CircleMediaService {
       },
     });
 
+    // Step 3: Persist the ChatPoll and its ordered options, then emit the hydrated message to channel subscribers.
     const pollRepo = (this.prisma as any).chatPoll;
     if (!pollRepo?.create) {
       throw new BadRequestException('Poll storage unavailable.');
@@ -355,7 +387,11 @@ export class CircleMediaService {
     return hydratedMessage;
   }
 
+  /**
+   * Toggles a user's vote on a poll option (replacing any prior choice on single-select polls) and broadcasts updated counts.
+   */
   async votePoll(userId: string, pollId: string, optionId: string) {
+    // Step 1: Load the poll, ensure it is still open, and verify the voter has access to its channel.
     const pollRepo = (this.prisma as any).chatPoll;
     const voteRepo = (this.prisma as any).chatPollVote;
     if (!pollRepo?.findUnique || !voteRepo) {
@@ -380,6 +416,7 @@ export class CircleMediaService {
       throw new BadRequestException('Invalid poll option.');
     }
 
+    // Step 2: Toggle off an existing vote on the same option, or cast a new vote (clearing prior votes if single-choice).
     const existingForOption = await voteRepo.findFirst?.({
       where: { pollId, optionId, userId },
     });
@@ -417,6 +454,7 @@ export class CircleMediaService {
     return viewerSummary;
   }
 
+  /** Marks a poll as closed (creator only) and broadcasts the finalized results to the channel. */
   async closePoll(userId: string, pollId: string) {
     const pollRepo = (this.prisma as any).chatPoll;
     const poll = await pollRepo?.findUnique?.({ where: { id: pollId } });

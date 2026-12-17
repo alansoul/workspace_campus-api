@@ -1,3 +1,9 @@
+/**
+ * @file copilot.controller.ts
+ * @description Exposes authenticated REST endpoints for the Northstar Campus AI Copilot.
+ * @architecture Mounted at `/copilot`; enforces JWT auth via JwtAuthGuard and delegates
+ *   chat, dynamic prompt suggestions, and model catalog queries to CopilotService.
+ */
 import {
   Controller,
   Get,
@@ -19,10 +25,20 @@ import { JwtAuthGuard } from '../../iam/guards/jwt-auth.guard.js';
 import { CurrentUser } from '../../iam/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../../iam/guards/jwt-auth.guard.js';
 
+/**
+ * HTTP controller handling AI Copilot chat queries, personalized suggestions, and available models.
+ */
 @Controller('copilot')
 export class CopilotController {
+  /**
+   * Injects CopilotService to handle prompt processing, campus context loading, and model routing.
+   */
   constructor(private readonly copilotService: CopilotService) {}
 
+  /**
+   * Processes a Copilot chat prompt (with optional attachments, history, and model settings)
+   * for the currently authenticated user (`POST /copilot/chat`).
+   */
   @Post('chat')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
@@ -33,6 +49,10 @@ export class CopilotController {
     return this.copilotService.processCopilotQuery(user.sub, dto);
   }
 
+  /**
+   * Returns 4 personalized starter prompt suggestions based on the user's live campus data
+   * and optional query parameters (`GET /copilot/suggestions?focus=&seed=&mode=`).
+   */
   @Get('suggestions')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
@@ -45,6 +65,9 @@ export class CopilotController {
     return this.copilotService.getDynamicSuggestions(user.sub, { focus, seed, mode });
   }
 
+  /**
+   * Lists all supported AI engines and models available in the Model Engine selector (`GET /copilot/models`).
+   */
   @Get('models')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)

@@ -1,3 +1,8 @@
+/**
+ * @file circle.module.ts
+ * @description NestJS module definition that wires together all Circle messaging, community, media, call, status, and commerce features.
+ * @architecture Imported by the root AppModule; depends on IamModule (JWT auth guards), ChatModule (shared WebSocket gateway, read-state, search, and core chat storage), and FinanceModule (payment split/settlement hooks).
+ */
 import { Module } from '@nestjs/common';
 import { PrismaService } from '../../prisma.service.js';
 import { ChatModule } from '../chat/chat.module.js';
@@ -16,6 +21,10 @@ import { CircleStatusController } from './circle-status.controller.js';
 import { CircleStatusService } from './circle-status.service.js';
 import { CircleService } from './circle.service.js';
 
+/**
+ * Registers every Circle controller and service and exports the services so
+ * sibling modules (like Chat or notifications) can inject them if needed.
+ */
 @Module({
   imports: [IamModule, ChatModule, FinanceModule],
   controllers: [

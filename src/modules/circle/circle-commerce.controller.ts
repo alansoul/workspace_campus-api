@@ -1,3 +1,9 @@
+/**
+ * @file circle-commerce.controller.ts
+ * @description Authenticated REST controller for in-chat UPI payment requests, gateway checkout/sandbox capture, and Circle event cards & RSVPs.
+ * @architecture Mounted at `/circle` behind `JwtAuthGuard`; delegates all business rules, gateway integration, and WebSocket broadcasts to `CircleCommerceService`.
+ */
+
 import { Body, Controller, Get, Param, Post, UseGuards } from '@nestjs/common';
 import { CurrentUser } from '../iam/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../iam/guards/jwt-auth.guard.js';
@@ -11,11 +17,15 @@ import {
   SubmitPaymentUtrDto,
 } from './dto/circle.dto.js';
 
+/**
+ * Exposes endpoints for peer-to-peer payment requests and channel events inside Northstar Circle.
+ */
 @Controller('circle')
 @UseGuards(JwtAuthGuard)
 export class CircleCommerceController {
   constructor(private readonly commerceService: CircleCommerceService) {}
 
+  /** Creates an in-chat UPI payment request card in the specified channel. */
   @Post('channels/:channelId/payments')
   createPaymentRequest(
     @CurrentUser() user: AuthenticatedUser,
@@ -25,6 +35,7 @@ export class CircleCommerceController {
     return this.commerceService.createPaymentRequest(user.sub, channelId, body);
   }
 
+  /** Submits a UPI UTR/reference number for a payment request so the payee can verify receipt. */
   @Post('payments/:paymentId/submit-utr')
   submitPaymentUtr(
     @CurrentUser() user: AuthenticatedUser,
@@ -38,6 +49,7 @@ export class CircleCommerceController {
     );
   }
 
+  /** Confirms receipt of funds by the payee and marks the payment request as `PAID`. */
   @Post('payments/:paymentId/confirm')
   confirmPaymentReceived(
     @CurrentUser() user: AuthenticatedUser,
@@ -46,6 +58,7 @@ export class CircleCommerceController {
     return this.commerceService.markPaymentPaid(user.sub, paymentId);
   }
 
+  /** Alias endpoint for the payee to mark a payment request as `PAID`. */
   @Post('payments/:paymentId/mark-paid')
   markPaymentPaid(
     @CurrentUser() user: AuthenticatedUser,
@@ -54,6 +67,7 @@ export class CircleCommerceController {
     return this.commerceService.markPaymentPaid(user.sub, paymentId);
   }
 
+  /** Rejects an invalid or unverified UTR submission and resets the payment request to `PENDING`. */
   @Post('payments/:paymentId/reject-utr')
   rejectPaymentUtr(
     @CurrentUser() user: AuthenticatedUser,
@@ -62,6 +76,7 @@ export class CircleCommerceController {
     return this.commerceService.rejectPaymentUtr(user.sub, paymentId);
   }
 
+  /** Initializes a Razorpay Route or Cashfree Easy Split checkout order for an unpaid chat payment request. */
   @Post('payments/:paymentId/gateway-order')
   createChatGatewayOrder(
     @CurrentUser() user: AuthenticatedUser,
@@ -75,6 +90,7 @@ export class CircleCommerceController {
     );
   }
 
+  /** Completes a gateway order in sandbox/test mode (blocked when live gateway credentials are active). */
   @Post('payments/:paymentId/sandbox-capture')
   captureSandboxChatGatewayOrder(
     @CurrentUser() user: AuthenticatedUser,
@@ -86,6 +102,7 @@ export class CircleCommerceController {
     );
   }
 
+  /** Cancels an unpaid payment request (only allowed by the original requester). */
   @Post('payments/:paymentId/cancel')
   cancelPaymentRequest(
     @CurrentUser() user: AuthenticatedUser,
@@ -94,11 +111,13 @@ export class CircleCommerceController {
     return this.commerceService.cancelPaymentRequest(user.sub, paymentId);
   }
 
+  /** Returns aggregated chat events, campus events, and synced Gmail events visible to the user. */
   @Get('events')
   listEvents(@CurrentUser() user: AuthenticatedUser) {
     return this.commerceService.listCircleEvents(user.sub);
   }
 
+  /** Creates a new event card message in a channel and automatically RSVPs the creator as `GOING`. */
   @Post('channels/:channelId/events')
   createChatEvent(
     @CurrentUser() user: AuthenticatedUser,
@@ -108,6 +127,7 @@ export class CircleCommerceController {
     return this.commerceService.createChatEvent(user.sub, channelId, body);
   }
 
+  /** Records or updates the current user's RSVP response for an in-chat event card. */
   @Post('events/:eventId/rsvp')
   rsvpChatEvent(
     @CurrentUser() user: AuthenticatedUser,

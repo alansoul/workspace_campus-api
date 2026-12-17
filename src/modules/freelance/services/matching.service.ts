@@ -1,6 +1,15 @@
+/**
+ * @file matching.service.ts
+ * @description Deterministic 0-100 scoring engine that ranks freelancer profiles and proposals against job requirements.
+ * @architecture Service in the Freelance module (`campus-api/src/modules/freelance`); stateless pure computation injected by `MarketplaceService`.
+ */
+
 import { Injectable } from '@nestjs/common';
 import { ContractType, ExperienceLevel, VisibilityScope } from '@prisma/client';
 
+/**
+ * Freelancer profile attributes consumed by the match scoring algorithm.
+ */
 export interface MatchCandidateProfile {
   skills: string[];
   experienceLevel: string;
@@ -11,6 +20,9 @@ export interface MatchCandidateProfile {
   universityId?: string | null;
 }
 
+/**
+ * Target job criteria and budget constraints evaluated against a candidate profile.
+ */
 export interface MatchJobTarget {
   requiredSkills: string[];
   experienceLevel: ExperienceLevel;
@@ -21,6 +33,9 @@ export interface MatchJobTarget {
   universityId?: string | null;
 }
 
+/**
+ * Total match score (0-100) paired with per-dimension subscores, human-readable reasons, and missing skills.
+ */
 export interface ExplainableMatchResult {
   score: number;
   breakdown: {
@@ -33,12 +48,18 @@ export interface ExplainableMatchResult {
   missingSkills: string[];
 }
 
+/**
+ * Numeric seniority ordering used to compare candidate and job experience tiers.
+ */
 const EXPERIENCE_RANK: Record<string, number> = {
   ENTRY: 1,
   INTERMEDIATE: 2,
   EXPERT: 3,
 };
 
+/**
+ * Computes transparent, deterministic candidate-to-job compatibility scores without external AI calls.
+ */
 @Injectable()
 export class MatchingService {
   /**
@@ -50,6 +71,7 @@ export class MatchingService {
     job: MatchJobTarget,
     proposalBidMinor?: bigint | null,
   ): ExplainableMatchResult {
+    // Step 1: Score skill overlap (up to 45 pts; defaults to 25 pts when a job lists no required skills).
     const reasons: string[] = [];
     const candidateSkills = new Set(candidate.skills.map((s) => s.trim().toLowerCase()).filter(Boolean));
     const required = job.requiredSkills.map((s) => s.trim()).filter(Boolean);
@@ -72,6 +94,7 @@ export class MatchingService {
       reasons.push('Open skill requirements');
     }
 
+    // Step 2: Score seniority alignment (up to 20 pts; grants partial credit when one tier below target).
     const candExp = EXPERIENCE_RANK[candidate.experienceLevel] ?? 2;
     const jobExp = EXPERIENCE_RANK[job.experienceLevel] ?? 2;
     let experienceScore = 20;
@@ -82,6 +105,7 @@ export class MatchingService {
       reasons.push(`Meets ${job.experienceLevel} experience tier`);
     }
 
+    // Step 3: Score bid or rate alignment against the job's maximum budget or hourly target (up to 20 pts).
     let budgetScore = 15;
     if (proposalBidMinor !== undefined && proposalBidMinor !== null && job.budgetMaxMinor > 0n) {
       if (proposalBidMinor <= job.budgetMaxMinor) {
@@ -106,6 +130,7 @@ export class MatchingService {
       budgetScore = 16;
     }
 
+    // Step 4: Score availability, completed jobs, rating >= 4.5, and shared CAMPUS university trust (capped at 15 pts).
     let trustScore = 0;
     if (candidate.availability === 'AVAILABLE' || candidate.availability === 'FULL_TIME') {
       trustScore += 6;
@@ -129,6 +154,7 @@ export class MatchingService {
       reasons.push('Verified campus peer');
     }
 
+    // Step 5: Clamp combined score to [0, 100] and return the explainable breakdown.
     const total = Math.max(0, Math.min(100, skillScore + experienceScore + budgetScore + trustScore));
 
     return {

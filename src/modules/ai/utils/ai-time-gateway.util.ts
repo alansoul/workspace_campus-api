@@ -1,12 +1,21 @@
+/**
+ * @file ai-time-gateway.util.ts
+ * @description Shared AI gateway utilities for model discovery, bounded per-key caching, cooldown tracking,
+ * live IST clock sync, DuckDuckGo/Wikipedia web search grounding, PDF text extraction, and LLM HTTP calls.
+ * @architecture Consumed by `AiService` (`src/modules/ai/services/ai.service.ts`) and any other backend
+ * workflows needing Gemini, Groq, or HuggingFace text/vision inference or PDF timetable parsing.
+ */
 import * as crypto from 'node:crypto';
 import * as zlib from 'node:zlib';
 
+/** Ordered default Gemini models tried as safe fallbacks when no cached working model is available. */
 export const GEMINI_SAFE_MODEL_CASCADE = [
   'gemini-2.5-flash',
   'gemini-3.8-flash',
   'gemini-2.5-flash-lite',
 ] as const;
 
+/** Maps legacy or UI-friendly model aliases (e.g. `auto`, `3.5-flash-lite`) to current Gemini API model IDs. */
 const LEGACY_GEMINI_MAP: Record<string, string> = {
   auto: 'gemini-2.5-flash',
   '3.5-flash-lite': 'gemini-2.5-flash-lite',
@@ -27,20 +36,24 @@ const LEGACY_GEMINI_MAP: Record<string, string> = {
   'gemini-2.5-pro': 'gemini-3.8-flash',
 };
 
+// In-memory cache lifetimes and bounded capacity per server process (prevents unbounded growth across BYO keys).
 const MODEL_CACHE_TTL_MS = 10 * 60 * 1000;
 const MODEL_UNAVAILABLE_COOLDOWN_MS = 10 * 60 * 1000;
 const MAX_KEY_CACHE_ENTRIES = 16;
 
+/** Cached list of discovered model IDs for a hashed API key with expiration timestamp. */
 interface CachedModelList {
   models: string[];
   expiresAt: number;
 }
 
+/** Cached last-known-working model ID for a hashed API key with expiration timestamp. */
 interface CachedWorkingModel {
   model: string;
   expiresAt: number;
 }
 
+// Per-key and per-model in-memory caches (keyed by truncated SHA-256 hashes so raw API keys stay out of maps).
 const geminiListCache = new Map<string, CachedModelList>();
 const geminiWorkingCache = new Map<string, CachedWorkingModel>();
 const geminiCooldownCache = new Map<string, number>();
@@ -48,11 +61,18 @@ const groqListCache = new Map<string, CachedModelList>();
 const hfListCache = new Map<string, CachedModelList>();
 const hfWorkingCache = new Map<string, CachedWorkingModel>();
 
+/**
+ * Hashes an API key to a 12-character SHA-256 hex prefix so caches never store raw secrets as keys.
+ */
 function hashKey(apiKey: string): string {
   return crypto.createHash('sha256').update(apiKey.trim()).digest('hex').slice(0, 12);
 }
 
+/**
+ * Inserts or refreshes a map entry while capping size at `MAX_KEY_CACHE_ENTRIES` via FIFO/LRU-style eviction.
+ */
 function setBounded<K, V>(map: Map<K, V>, key: K, val: V): void {
+  // Why: Deleting before re-inserting moves refreshed keys to the end of Map insertion order.
   if (map.has(key)) map.delete(key);
   while (map.size >= MAX_KEY_CACHE_ENTRIES) {
     const oldest = map.keys().next().value;
@@ -62,6 +82,9 @@ function setBounded<K, V>(map: Map<K, V>, key: K, val: V): void {
   map.set(key, val);
 }
 
+/**
+ * Assigns a preference score (lower = tried earlier) so fast, stable Flash models lead Gemini cascades.
+ */
 function rankGeminiModel(modelId: string): number {
   const m = modelId.toLowerCase();
   if (m === 'gemini-3.8-flash') return 1;
@@ -74,12 +97,16 @@ function rankGeminiModel(modelId: string): number {
   return 10;
 }
 
+/**
+ * Filters `/v1beta/models` entries down to active Gemini text/vision models supporting `generateContent`.
+ */
 function isUsableGeminiTextOrVisionModel(rawName: string, methods?: unknown): boolean {
   if (Array.isArray(methods) && !methods.includes('generateContent')) {
     return false;
   }
   const id = rawName.replace(/^models\//i, '').toLowerCase();
   if (!id.startsWith('gemini-')) return false;
+  // Why: Exclude embedding, audio, image/video-generation, robotics, and retired 1.0/1.5/2.0-exp models.
   if (
     /embedding|aqa|imagen|veo|tts|robotics|computer-use|native-audio|live|bisect|gemini-1\.0|gemini-1\.5|gemini-2\.0-flash-exp/.test(
       id,
@@ -90,6 +117,9 @@ function isUsableGeminiTextOrVisionModel(rawName: string, methods?: unknown): bo
   return true;
 }
 
+/**
+ * Records whether a Gemini model succeeded or failed for an API key, updating the working cache or cooldown map.
+ */
 export function markGeminiModelResult(
   apiKey: string,
   model: string,
@@ -97,6 +127,7 @@ export function markGeminiModelResult(
   status?: number,
 ): void {
   const kh = hashKey(apiKey);
+  // On success: promote this model as the key's working choice and clear any prior cooldown.
   if (ok) {
     setBounded(geminiWorkingCache, kh, {
       model,
@@ -105,6 +136,7 @@ export function markGeminiModelResult(
     geminiCooldownCache.delete(`${kh}:${model}`);
     return;
   }
+  // On failure: cool down rate-limited (429) models briefly (90s) and hard errors longer (10m).
   if (status === 401 || status === 403 || status === 404 || status === 400 || status === 429) {
     setBounded(
       geminiCooldownCache,
@@ -118,6 +150,10 @@ export function markGeminiModelResult(
   }
 }
 
+/**
+ * Returns `true` when `apiKey` is empty or all default Gemini fallback models are currently cooling down
+ * (with no valid cached working model), allowing `AiService` to route directly to HuggingFace/Groq.
+ */
 export function areAllGeminiDefaultsCooling(apiKey?: string | null): boolean {
   const cleanKey = (apiKey || '').trim();
   if (!cleanKey) return true;
@@ -133,15 +169,21 @@ export function areAllGeminiDefaultsCooling(apiKey?: string | null): boolean {
   });
 }
 
+/**
+ * Queries and caches up to 10 ranked Gemini `generateContent` models available for `apiKey`,
+ * falling back to `GEMINI_SAFE_MODEL_CASCADE` if the live catalog request fails or times out.
+ */
 export async function fetchAvailableGeminiModels(apiKey: string): Promise<string[]> {
   const cleanKey = (apiKey || '').trim();
   if (!cleanKey) return [...GEMINI_SAFE_MODEL_CASCADE];
   const kh = hashKey(cleanKey);
+  // Step 1: Return cached model list immediately if still within its 10-minute TTL.
   const cached = geminiListCache.get(kh);
   if (cached && cached.expiresAt > Date.now() && cached.models.length > 0) {
     return cached.models;
   }
 
+  // Step 2: Query `/v1beta/models` with a 4.5s timeout, then filter, deduplicate, rank, and cache.
   try {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`,
@@ -177,6 +219,10 @@ export async function fetchAvailableGeminiModels(apiKey: string): Promise<string
   return [...GEMINI_SAFE_MODEL_CASCADE];
 }
 
+/**
+ * Builds up to 6 Gemini candidate models without making a blocking network probe: prioritizes any cached
+ * working model, appends requested/default and cached models, and skips models currently cooling down.
+ */
 export function getCachedOrDefaultGeminiModels(
   apiKey: string,
   requestedModel?: string | null,
@@ -189,6 +235,7 @@ export function getCachedOrDefaultGeminiModels(
   const cachedWorking = geminiWorkingCache.get(kh);
   const validWorking =
     cachedWorking && cachedWorking.expiresAt > now ? cachedWorking.model : null;
+  // Step 1: Merge default/requested candidates with any fresh cached model list for this key.
   const cachedList = geminiListCache.get(kh);
   const pool =
     cachedList && cachedList.expiresAt > now && cachedList.models.length > 0
@@ -198,6 +245,7 @@ export function getCachedOrDefaultGeminiModels(
         ]
       : base;
 
+  // Step 2: Exclude models on active cooldown and clean up expired cooldown entries.
   const filtered = pool.filter((m) => {
     const until = geminiCooldownCache.get(`${kh}:${m}`);
     if (!until || until <= now) {
@@ -207,6 +255,7 @@ export function getCachedOrDefaultGeminiModels(
     return false;
   });
 
+  // Step 3: If all models are cooling, fall back to the full pool; put `validWorking` at index 0.
   const active = filtered.length > 0 ? filtered : pool;
   return [
     ...(validWorking ? [validWorking] : []),
@@ -226,6 +275,7 @@ export async function probeAndSelectGeminiModels(
   const cleanKey = (apiKey || '').trim();
   if (!cleanKey) return [...GEMINI_SAFE_MODEL_CASCADE];
   const kh = hashKey(cleanKey);
+  // Step 1: Discover live models on the key and filter out any currently on cooldown.
   const liveModels = await fetchAvailableGeminiModels(cleanKey);
 
   const now = Date.now();
@@ -239,6 +289,7 @@ export async function probeAndSelectGeminiModels(
   });
   const pool = notCooling.length > 0 ? notCooling : liveModels;
 
+  // Step 2: Order candidates (cached working -> requested model -> remaining pool) without duplicates.
   const preferred = opts?.requestedModel ? resolveGeminiModelId(opts.requestedModel) : null;
   const cachedWorking = geminiWorkingCache.get(kh);
   const validWorking =
@@ -252,10 +303,12 @@ export async function probeAndSelectGeminiModels(
     ...pool,
   ].filter((m, idx, arr) => arr.indexOf(m) === idx);
 
+  // Step 3: Skip live probing if we already have a proven cached model or probing is disabled.
   if (validWorking || !opts?.probeIfUncached) {
     return ordered.slice(0, 6);
   }
 
+  // Step 4: Probe up to 4 candidates with a tiny 4-token request and cache the first healthy model.
   for (const model of ordered.slice(0, 4)) {
     try {
       const res = await fetch(
@@ -286,6 +339,10 @@ export async function probeAndSelectGeminiModels(
   return ordered.slice(0, 6);
 }
 
+/**
+ * Fetches and caches available Groq chat/vision models for `apiKey`, filtering out non-chat models
+ * (Whisper, Guard, TTS) and ranking curated defaults and `requestedModel` first.
+ */
 export async function fetchAvailableGroqModels(
   apiKey: string,
   opts?: { visionOnly?: boolean; requestedModel?: string | null },
@@ -304,6 +361,7 @@ export async function fetchAvailableGroqModels(
     return opts?.visionOnly ? visionDefaults : textDefaults;
   }
 
+  // Step 1: Use cached Groq catalog when fresh, otherwise query `/openai/v1/models` with a 4s timeout.
   const kh = hashKey(cleanKey);
   const cached = groqListCache.get(kh);
   let liveIds: string[] =
@@ -317,6 +375,7 @@ export async function fetchAvailableGroqModels(
       });
       if (res.ok) {
         const json = (await res.json()) as { data?: Array<{ id?: string }> };
+        // Why: Filter out speech-to-text, text-to-speech, and safety-guard models unsuitable for chat.
         liveIds = (json.data || [])
           .map((m) => String(m?.id || '').trim())
           .filter(
@@ -340,6 +399,7 @@ export async function fetchAvailableGroqModels(
     return opts?.visionOnly ? visionDefaults : textDefaults;
   }
 
+  // Step 2: Partition into vision-capable vs text-only models and rank preferred/default IDs first.
   if (opts?.visionOnly) {
     const liveVision = liveIds.filter((id) =>
       /llama-4|vision|maverick|scout/i.test(id),
@@ -367,6 +427,9 @@ export async function fetchAvailableGroqModels(
   return rankedText.length > 0 ? rankedText.slice(0, 5) : textDefaults;
 }
 
+/**
+ * Normalizes a requested model name or legacy UI alias into a valid Gemini API model identifier.
+ */
 export function resolveGeminiModelId(requested?: string | null): string {
   const raw = (requested || '').trim();
   if (!raw) return 'gemini-2.5-flash';
@@ -376,11 +439,15 @@ export function resolveGeminiModelId(requested?: string | null): string {
   return 'gemini-2.5-flash';
 }
 
+/**
+ * Builds a deduplicated Gemini candidate list starting with the resolved requested model, then safe defaults.
+ */
 export function buildGeminiCandidateList(requested?: string | null): string[] {
   const primary = resolveGeminiModelId(requested);
   return [primary, ...GEMINI_SAFE_MODEL_CASCADE.filter((m) => m !== primary)];
 }
 
+// Hourly-synced millisecond offset (`remoteMs - Date.now()`) aligning local server time to Google's HTTP Date header.
 let cachedTimeOffsetMs = 0;
 let lastGoogleClockSyncMs = 0;
 
@@ -394,6 +461,7 @@ export async function getLiveCurrentDateContext(): Promise<{
   weekday: string;
   isoDate: string;
 }> {
+  // Step 1: Refresh clock offset against Google's HTTP `Date` header at most once per hour (1.2s abort timeout).
   const nowRaw = Date.now();
   if (nowRaw - lastGoogleClockSyncMs > 60 * 60 * 1000) {
     lastGoogleClockSyncMs = nowRaw;
@@ -417,6 +485,7 @@ export async function getLiveCurrentDateContext(): Promise<{
     }
   }
 
+  // Step 2: Format the adjusted timestamp in Asia/Kolkata (IST) along with weekday and ISO YYYY-MM-DD strings.
   const synced = new Date(Date.now() + cachedTimeOffsetMs);
   const istFormatted = new Intl.DateTimeFormat('en-IN', {
     weekday: 'long',
@@ -444,11 +513,15 @@ export async function getLiveCurrentDateContext(): Promise<{
   return { now: synced, istFormatted, weekday, isoDate };
 }
 
+/** Standard OpenAI-style chat turn message consumed by Groq and HuggingFace helpers. */
 export interface ChatTurnMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
 }
 
+/**
+ * Calls Groq's OpenAI-compatible chat completions endpoint across ranked candidate models until one succeeds.
+ */
 export async function callGroqChatCompletion(params: {
   apiKey: string;
   messages: ChatTurnMessage[];
@@ -456,11 +529,13 @@ export async function callGroqChatCompletion(params: {
   temperature?: number;
   maxTokens?: number;
 }): Promise<{ text: string; modelUsed: string }> {
+  // Step 1: Discover and rank eligible Groq text models for the provided API key.
   const candidateModels = await fetchAvailableGroqModels(params.apiKey, {
     visionOnly: false,
     requestedModel: params.requestedModel,
   });
 
+  // Step 2: Try each model in priority order, preserving the last error if every candidate fails.
   let lastErr: Error | null = null;
   for (const model of candidateModels) {
     try {
@@ -491,12 +566,16 @@ export async function callGroqChatCompletion(params: {
   throw lastErr || new Error('No working Groq models available.');
 }
 
+/** Normalized search result snippet returned by DuckDuckGo and Wikipedia grounding lookups. */
 export interface WebSearchSnippet {
   title: string;
   url: string;
   snippet: string;
 }
 
+/**
+ * Skips live web search for tiny inputs (<4 chars) or standalone greetings and acknowledgements.
+ */
 export function shouldUseWebSearch(query: string): boolean {
   const q = (query || '').trim().toLowerCase();
   if (!q || q.length < 4) return false;
@@ -506,6 +585,9 @@ export function shouldUseWebSearch(query: string): boolean {
   return true;
 }
 
+/**
+ * Strips inline HTML tags and decodes basic HTML entities from Wikipedia snippet text.
+ */
 function stripHtmlTags(raw: string): string {
   return raw
     .replace(/<[^>]+>/g, ' ')
@@ -533,6 +615,7 @@ export async function fetchLiveWebSearchContext(query: string): Promise<{
 
   const sources: WebSearchSnippet[] = [];
 
+  // Step 1: Query DuckDuckGo Instant Answer and Wikipedia Search concurrently within a 2.6s timeout each.
   const ddgPromise = (async () => {
     try {
       const res = await fetch(
@@ -591,6 +674,7 @@ export async function fetchLiveWebSearchContext(query: string): Promise<{
     }
   })();
 
+  // Step 2: Wait for both search providers, deduplicate by URL, keep top 4, and format numbered snippets.
   await Promise.allSettled([ddgPromise, wikiPromise]);
 
   const deduped = sources.filter(
@@ -607,6 +691,10 @@ export async function fetchLiveWebSearchContext(query: string): Promise<{
   return { summary, sources: top };
 }
 
+/**
+ * Fetches and ranks HuggingFace Router models (`/v1/models`) for vision or text inference,
+ * prioritizing previously successful models and curated open-weights defaults.
+ */
 export async function fetchAvailableHuggingFaceModels(
   apiKey: string,
   opts?: { visionOnly?: boolean; requestedModel?: string | null },
@@ -630,6 +718,7 @@ export async function fetchAvailableHuggingFaceModels(
     return opts?.visionOnly ? visionDefaults : textDefaults;
   }
 
+  // Step 1: Check per-mode (`vlm` vs `txt`) working cache and per-key model list cache.
   const kh = hashKey(cleanKey);
   const now = Date.now();
   const cacheKey = `${kh}:${opts?.visionOnly ? 'vlm' : 'txt'}`;
@@ -640,6 +729,7 @@ export async function fetchAvailableHuggingFaceModels(
   let liveIds: string[] =
     cachedList && cachedList.expiresAt > now ? cachedList.models : [];
 
+  // Step 2: Query HuggingFace Router `/v1/models` on cache miss and tag image-input models with `|vlm`.
   if (liveIds.length === 0) {
     try {
       const res = await fetch('https://router.huggingface.co/v1/models', {
@@ -657,6 +747,7 @@ export async function fetchAvailableHuggingFaceModels(
           .map((m) => {
             const id = String(m?.id || '').trim();
             if (!id) return '';
+            // Why: Tag multimodal models whose IDs lack obvious `vl`/`vision` keywords so visionOnly filtering keeps them.
             const hasVisionModality = Array.isArray(
               m?.architecture?.input_modalities,
             )
@@ -679,6 +770,7 @@ export async function fetchAvailableHuggingFaceModels(
     }
   }
 
+  // Step 3: Merge cached working model, explicit `org/model` override, defaults, and live IDs (max 6).
   const stripTag = (s: string) => s.replace(/\|vlm$/, '');
   if (opts?.visionOnly) {
     const liveVision = liveIds
@@ -716,6 +808,7 @@ export async function fetchAvailableHuggingFaceModels(
  */
 export function extractPdfOrDocumentReadableText(cleanBase64: string): string {
   try {
+    // Step 1: Decode base64 bytes as latin1 so PDF binary markers (`stream` / `endstream`) stay byte-accurate.
     const buf = Buffer.from(cleanBase64, 'base64');
     const rawLatin = buf.toString('latin1');
     const collected: string[] = [];
@@ -726,6 +819,7 @@ export function extractPdfOrDocumentReadableText(cleanBase64: string): string {
       if (collected.length > 800) break;
       const streamBytes = Buffer.from(match[1], 'latin1');
       let textBlock = '';
+      // Attempt zlib decompression for FlateDecode PDF streams; fall back to raw stream bytes otherwise.
       try {
         textBlock = zlib.inflateSync(streamBytes).toString('utf8');
       } catch {
@@ -741,6 +835,7 @@ export function extractPdfOrDocumentReadableText(cleanBase64: string): string {
           }
         }
       }
+      // Step 2: Also capture readable ASCII runs while skipping PDF structural keywords (`obj`, `xref`, etc.).
       const plain = textBlock.match(/[A-Za-z0-9][A-Za-z0-9\s.,:/()\-[\]&]{3,120}/g);
       if (plain) {
         for (const chunk of plain.slice(0, 200)) {
@@ -752,6 +847,7 @@ export function extractPdfOrDocumentReadableText(cleanBase64: string): string {
       }
     }
 
+    // Step 3: If compressed stream scanning yielded few tokens, scan the raw buffer directly as a fallback.
     if (collected.length < 15) {
       const rawChunks =
         rawLatin.match(/[A-Za-z0-9][A-Za-z0-9\s.,:/()\-[\]&]{3,120}/g) || [];
@@ -760,12 +856,17 @@ export function extractPdfOrDocumentReadableText(cleanBase64: string): string {
       }
     }
 
+    // Step 4: Deduplicate extracted fragments and cap output at 14,000 characters for LLM context budgets.
     return Array.from(new Set(collected)).join('\n').slice(0, 14000);
   } catch {
     return '';
   }
 }
 
+/**
+ * Routes an image or base64 PDF/document through HuggingFace Router: images use Vision-Language Models
+ * (`image_url` data URIs), while documents extract readable text in memory and query text LLMs.
+ */
 export async function callHuggingFaceVisionOrText(params: {
   apiKey: string;
   prompt: string;
@@ -779,6 +880,7 @@ export async function callHuggingFaceVisionOrText(params: {
   const kh = hashKey(cleanKey);
   const mime = (params.mimeType || 'application/pdf').toLowerCase();
 
+  // Branch A: Image uploads (`image/*`) are passed as base64 data URIs to Vision-Language Models (VLMs).
   if (mime.startsWith('image/') && params.cleanBase64) {
     const vlmModels = await fetchAvailableHuggingFaceModels(cleanKey, {
       visionOnly: true,
@@ -819,6 +921,7 @@ export async function callHuggingFaceVisionOrText(params: {
         const data = (await res.json()) as any;
         const text = data?.choices?.[0]?.message?.content;
         if (text && String(text).trim()) {
+          // Cache the working VLM so future image requests prioritize it first.
           setBounded(hfWorkingCache, `${kh}:vlm`, {
             model,
             expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
@@ -832,9 +935,11 @@ export async function callHuggingFaceVisionOrText(params: {
     return null;
   }
 
+  // Branch B: Non-image documents (e.g. PDFs) extract readable text before calling text-only HuggingFace models.
   const extracted = params.cleanBase64
     ? extractPdfOrDocumentReadableText(params.cleanBase64)
     : '';
+  // Why: Fewer than 40 characters usually means a scanned/image-only PDF that text models cannot parse.
   if (extracted.length < 40) {
     return null;
   }
@@ -870,6 +975,7 @@ export async function callHuggingFaceVisionOrText(params: {
       const data = (await res.json()) as any;
       const text = data?.choices?.[0]?.message?.content;
       if (text && String(text).trim()) {
+        // Cache the responsive text model under `:txt` for subsequent document or chat calls.
         setBounded(hfWorkingCache, `${kh}:txt`, {
           model,
           expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
@@ -883,6 +989,10 @@ export async function callHuggingFaceVisionOrText(params: {
   return null;
 }
 
+/**
+ * Runs a multi-turn chat completion via HuggingFace Router across ranked text models,
+ * caching the winning model ID and throwing the last error if all candidates fail.
+ */
 export async function callHuggingFaceChatCompletion(params: {
   apiKey: string;
   messages: ChatTurnMessage[];
@@ -892,11 +1002,13 @@ export async function callHuggingFaceChatCompletion(params: {
 }): Promise<{ text: string; modelUsed: string }> {
   const cleanKey = (params.apiKey || '').trim();
   const kh = hashKey(cleanKey);
+  // Step 1: Discover and rank candidate text models (honoring any explicit `org/model` request).
   const candidateModels = await fetchAvailableHuggingFaceModels(cleanKey, {
     visionOnly: false,
     requestedModel: params.requestedModel,
   });
 
+  // Step 2: Try each candidate model sequentially and cache the first one returning non-empty text.
   let lastErr: Error | null = null;
   for (const model of candidateModels) {
     try {
