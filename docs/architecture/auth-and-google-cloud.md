@@ -54,7 +54,7 @@ sequenceDiagram
   alt Access Token Expired (401)
     Web->>Auth: Concurrent 401s queued in Axios -> POST /api/auth/refresh
     Mob->>Auth: QueuedInterceptor uses separate _refreshDio -> POST /api/auth/refresh (x-refresh-token)
-    Auth->>Auth: Check 15s refreshGraceCache; outside grace, revoke-all on token reuse
+    Auth->>Auth: Check 15s refreshGraceCache (outside grace, revoke-all on token reuse)
     Auth->>DB: Rotate Session refreshTokenHash
     Auth-->>Web: New cookies + tokens (retry queued requests)
     Auth-->>Mob: Save tokens in SecureStorage + retry once

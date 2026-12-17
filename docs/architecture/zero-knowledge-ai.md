@@ -20,7 +20,7 @@ graph TD
     Client -->|1. Prompt + Screen Context + Optional Base64 Image| AICtrl
     AICtrl -->|2. Validates JWT & Routes Payload| AISvc
     AISvc -->|3. Injects System Directive & Thinking Directive| AISvc
-    AISvc -->|4. Regex Scrubber: Strips Emails to [PROTECTED_EMAIL]| Scrubber
+    AISvc -->|"4. Regex Scrubber: Strips Emails to PROTECTED_EMAIL"| Scrubber
     Scrubber -->|5. Structured Payload Dispatch| Fallback
 
     subgraph FallbackChain ["Cascading Fallback Ring"]
